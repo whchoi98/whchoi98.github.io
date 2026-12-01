@@ -1,0 +1,843 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AWS Elastic Disaster Recovery의 EBS Multi-AZ Volumes 지원</title>
+<meta name="description" content="EBS Multi-AZ 볼륨으로 AZ를 옮긴 인스턴스를 AWS Elastic Disaster Recovery가 같은 소스 서버로 계속 복제하는지 서울과 도쿄 리전에서 직접 테스트했습니다. 복제는 자동으로 이어졌지만 전환 뒤 새 복구 시점이 생기기까지 2분에서 6분이 걸렸습니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/aws-core/aws-drs-ebs-multi-az-volumes/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --good-bg:#e4f2ea; --warn-bg:#f7eedb; --bad-bg:#f8e5e3;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+.eyebrow{margin:0;font-family:var(--f-data);font-size:12px;letter-spacing:.04em;color:var(--muted)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:0;color:var(--muted);font-size:13.5px}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 언어 이름과 복사 버튼이 있는 상자 */
+.snippet{border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden;min-width:0}
+.snippet-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px 6px 14px;background:var(--soft);border-bottom:1px solid var(--line)}
+.snippet-bar .lang{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent}
+button.copy{font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);cursor:pointer}
+button.copy:hover{border-color:var(--accent);color:var(--accent)}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:var(--good);color:var(--good)}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;white-space:nowrap;line-height:1.6}
+.pill.good{background:var(--good-bg);color:var(--good)}
+.pill.warn{background:var(--warn-bg);color:var(--warn)}
+.pill.bad{background:var(--bad-bg);color:var(--bad)}
+.pill.info{background:var(--soft);color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-02</span><span class="l-en">Published 2026-12-02</span></span><span>AWS Core</span><span><span class="l-ko">읽는 시간 7분</span><span class="l-en">7 min read</span></span><span class="wide basis"><span class="l-ko">직접 테스트: 서울 리전(소스)과 도쿄 리전(복구), 소스 서버 1대와 Multi-AZ 볼륨 2개, AZ 전환 3회, 드릴 2회</span><span class="l-en">Tested first-hand: Seoul Region (source) and Tokyo Region (recovery), 1 source server with 2 Multi-AZ volumes, 3 AZ switches, 2 drills</span></span></div>
+<h1><span class="l-ko">AWS Elastic Disaster Recovery의 EBS Multi-AZ Volumes 지원</span><span class="l-en">EBS Multi-AZ Volumes support in AWS Elastic Disaster Recovery</span></h1>
+<p class="thesis"><span class="l-ko">EBS Multi-AZ 볼륨으로 AZ를 옮긴 인스턴스도 AWS Elastic Disaster Recovery(DRS)가 같은 소스 서버로 계속 복제합니다. 그래서 AZ 전환 뒤에 에이전트를 다시 설치하거나 초기 동기화를 다시 기다리지 않아도 됩니다. 하지만 전환 직후에는 재스캔이 끝나고 새 스냅샷이 생길 때까지 복구 리전의 복구 시점이 전환 전에 머뭅니다. 2026년 11월 30일에 발표된 이 지원을 서울 리전을 소스로, 도쿄 리전을 복구 리전으로 구성해 직접 테스트해 보았습니다. AZ를 세 번 전환하는 동안 DRS는 매번 재스캔을 거쳐 2분 21초에서 4분 48초 뒤에 연속 복제로 돌아왔고 그 직후에 시작한 드릴은 전환 전 스냅샷으로 복구됐습니다. AZ 장애와 리전 장애가 몇 분 간격으로 겹치는 경우까지 대비한다면 이 구간을 계획에 넣어야 합니다.</span><span class="l-en">AWS Elastic Disaster Recovery (DRS) keeps replicating an instance as the same source server after it moves to another AZ on EBS Multi-AZ volumes. So you do not reinstall the agent or wait for a new initial sync after an AZ switch. However, right after the switch the recovery point in the recovery Region stays before the switch until the rescan ends and a new snapshot exists. I tested this support, announced on November 30, 2026, with the Seoul Region as the source and the Tokyo Region as the recovery Region. Across three AZ switches DRS rescanned every time and returned to continuous replication after 2 minutes 21 seconds to 4 minutes 48 seconds, and a drill started right after that recovered from the snapshot taken before the switch. If you plan for an AZ failure and a Region failure a few minutes apart, this window belongs in the plan.</span></p>
+<div class="tags"><span>#AWS Elastic Disaster Recovery</span><span>#Amazon EBS</span><span>#Multi-AZ</span><span>#Disaster Recovery</span><span>#Failover</span></div>
+<ul class="facts"><li><span class="l-ko"><b>조건</b>: 루트 볼륨과 에이전트 파일이 있는 볼륨이 Multi-AZ여야 하고 대기 인스턴스가 그 루트 볼륨으로 부팅해야 합니다. 소스와 대기 인스턴스 모두 <code>drs:RebindSourceServer</code> 권한이 든 인스턴스 프로파일이 필요합니다.</span><span class="l-en"><b>Conditions</b>: the root volume and the volumes that hold agent files must be Multi-AZ, and the standby instance must boot from that root volume. Both the source and the standby instance need an instance profile with the <code>drs:RebindSourceServer</code> permission.</span></li><li><span class="l-ko"><b>전환 뒤의 DRS</b>: 소스 서버 ID와 시작 설정은 그대로이고 인스턴스 ID와 AZ만 바뀝니다. 정상 중지 뒤에 전환한 경우에도 재스캔이 일어났습니다.</span><span class="l-en"><b>DRS after the switch</b>: the source server ID and launch settings stay, and only the instance ID and the AZ change. A rescan ran even when the instance was stopped normally before the switch.</span></li><li><span class="l-ko"><b>보호 공백</b>: 전환 뒤 복구 리전에 새 스냅샷이 생기기까지 2분 19초에서 6분 20초가 걸렸습니다. 이 구간에 리전 복구를 시작하면 전환 뒤에 쓴 데이터는 복구되지 않습니다.</span><span class="l-en"><b>Protection gap</b>: a new snapshot appeared in the recovery Region 2 minutes 19 seconds to 6 minutes 20 seconds after the switch. A Region recovery started inside this window does not bring back the data written after the switch.</span></li><li><span class="l-ko"><b>데이터 연속성</b>: 새 스냅샷이 생긴 뒤의 드릴에서는 2a, 2b, 다시 2a에서 쓴 기록이 도쿄의 복구 인스턴스에 순서대로 이어져 있었습니다.</span><span class="l-en"><b>Data continuity</b>: in the drill after the new snapshot, the records written in 2a, in 2b and in 2a again were all on the recovery instance in Tokyo, in order.</span></li><li><span class="l-ko"><b>비용과 형태</b>: DRS 요금은 Multi-AZ 여부와 관계없이 소스 서버당 시간당 0.028달러이고 스테이징 리소스 요금이 더해집니다. 복구된 볼륨은 단일 AZ gp3로 생성됩니다.</span><span class="l-en"><b>Cost and shape</b>: the DRS rate is 0.028 USD per source server per hour with or without Multi-AZ, plus the staging resources. The recovered volumes are created as single-AZ gp3.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">AZ를 옮긴 인스턴스도 같은 소스 서버로 복제됩니다</a><a href="#ko-s2">준비물과 전제</a><a href="#ko-s3">루트 볼륨이 Multi-AZ인 소스 인스턴스 만들기</a><a href="#ko-s4">같은 루트 볼륨으로 부팅할 대기 인스턴스 준비</a><a href="#ko-s5">에이전트 설치와 Multi-AZ 지원 확인</a><a href="#ko-s6">AZ 전환 뒤 DRS는 재스캔을 거쳐 연속 복제로 돌아옵니다</a><a href="#ko-s7">전환 직후의 드릴은 전환 전 스냅샷으로 복구됐습니다</a><a href="#ko-s8">문서와 달랐던 점과 확인하지 못한 것</a><a href="#ko-s9">정리 방법과 비용, 적용 기준</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">An instance that moved to another AZ is still replicated as the same source server</a><a href="#en-s2">What you need and what is assumed</a><a href="#en-s3">Launching a source instance whose root volume is Multi-AZ</a><a href="#en-s4">Preparing a standby instance that boots from the same root volume</a><a href="#en-s5">Installing the agent and checking Multi-AZ support</a><a href="#en-s6">After an AZ switch DRS rescans and returns to continuous replication</a><a href="#en-s7">A drill right after the switch recovered from the snapshot taken before it</a><a href="#en-s8">Where the documentation differed, and what I did not verify</a><a href="#en-s9">Cleaning up, the cost, and when to apply it</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>AZ를 옮긴 인스턴스도 같은 소스 서버로 복제됩니다</h2></header><div class="prose">
+<p>EBS Multi-AZ 볼륨은 가용 영역(AZ) 장애에는 대비하지만 리전 전체의 장애에는 다른 리전으로 가는 복제가 따로 필요합니다. AWS는 2026년 11월 30일에 AWS Elastic Disaster Recovery(DRS)가 Multi-AZ 볼륨의 페일오버 뒤에도 같은 소스 서버를 계속 복제한다고 <a href="https://aws.amazon.com/ko/about-aws/whats-new/2026/11/aws-drs-supports-ebs-multi-az/" target="_blank" rel="noopener">발표</a>했습니다.</p>
+<p>이 지원으로 AZ 전환과 리전 DR을 한 구성으로 이을 수 있습니다. AZ 장애는 EBS의 동기 복제로 넘기고 리전 장애에는 DRS가 다른 리전에 쌓아 둔 복구 시점으로 대비합니다. 인스턴스가 다른 AZ의 대기 인스턴스로 바뀌어도 소스 서버 ID와 시작 설정이 유지되므로 에이전트를 다시 설치하거나 초기 동기화를 다시 기다리지 않습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="aws-drs-ebs-multi-az-volumes-assets/fig01-setup.png" alt="서울 리전의 두 AZ에 둔 소스 인스턴스와 중지된 대기 인스턴스, 두 AZ에 동기 복제되는 Multi-AZ 루트 볼륨과 데이터 볼륨, 소스 인스턴스의 DRS 에이전트가 도쿄 리전의 복제 서버로 연속 복제하는 경로, 도쿄의 스냅샷에서 시작하는 드릴 인스턴스를 그린 구성도와 두 계층의 보호를 비교한 표, 테스트 순서" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 서울의 두 AZ와 도쿄의 복구 구성, 두 계층의 보호, 테스트 순서</figcaption></figure>
+<p>하지만 두 계층이 이어지는 순간에는 공백이 있습니다. 전환 뒤에 DRS는 볼륨을 재스캔하고 재스캔이 끝나 새 스냅샷이 생길 때까지 복구 리전에서 복구할 수 있는 시점은 전환 전에 머뭅니다. 조건도 있습니다. 루트 볼륨이 Multi-AZ여야 하고 대기 인스턴스가 그 루트 볼륨으로 부팅해야 합니다.</p>
+<p>Multi-AZ 볼륨 자체의 동작과 지연 시간은 <a href="https://whchoi98.github.io/docs/techblog/aws-core/amazon-ebs-multi-az-volumes/" target="_blank" rel="noopener">앞선 글</a>에서 다뤘습니다. 이 글에서는 서울 리전의 인스턴스를 도쿄 리전으로 복제하는 구성을 만들고 AZ를 세 번 전환했습니다. 남은 것은 전환 뒤에 복구 리전의 보호가 얼마 만에 회복되는가입니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>준비물과 전제</h2></header><div class="prose">
+<p>DRS <a href="https://docs.aws.amazon.com/drs/latest/userguide/ebs-multi-az-requirements.html" target="_blank" rel="noopener">사용 설명서의 요건</a>과 이 테스트의 구성을 나란히 정리했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>문서의 요건</th><th>이 테스트</th></tr>
+</thead>
+<tbody>
+<tr><td>소스 인스턴스</td><td>Nitro 기반. 루트 볼륨과 에이전트 파일이 있는 볼륨(Linux는 설치 폴더, 드라이버 상태 폴더, <code>/boot</code>)이 Multi-AZ</td><td>m7i.large, Amazon Linux 2023(kernel 6.1). 루트와 데이터 볼륨 모두 gp3 Multi-AZ 10GiB</td></tr>
+<tr><td>대기 AZ</td><td>에이전트 파일이 있는 볼륨은 루트 볼륨과 같은 대기 AZ</td><td>두 볼륨 모두 활성 2a, 대기 2b</td></tr>
+<tr><td>권한</td><td>소스와 대기 인스턴스 모두 <code>AWSElasticDisasterRecoveryEc2InstancePolicy</code>가 연결된 인스턴스 프로파일</td><td>같은 프로파일을 두 인스턴스에 지정</td></tr>
+<tr><td>네트워크</td><td>소스에서 복구 리전의 DRS와 S3로 TCP 443, 복제 서버로 TCP 1500</td><td>AZ마다 NAT 게이트웨이. 복제 서버의 보안 그룹은 NAT 주소 두 개만 허용</td></tr>
+<tr><td>에이전트</td><td>설치 옵션 <code>--multi-az-enabled-volumes</code></td><td>AWS Replication Agent 6.47.24, 인스턴스 프로파일 자격 증명으로 설치</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> 문서의 요건과 테스트 구성. 인스턴스 정책에는 이번에 추가된 <code>drs:RebindSourceServer</code> 권한이 들어 있습니다</p>
+<p>NAT 게이트웨이를 AZ마다 둔 이유는 대기 AZ의 인스턴스도 도쿄로 나가는 경로를 따로 갖게 하기 위해서입니다. 한 AZ의 NAT에 의존하면 그 AZ에 장애가 났을 때 대기 인스턴스의 복제도 함께 끊깁니다.</p>
+<p>도쿄 리전에서 DRS를 처음 사용하는 계정이어서 CLI로 초기화했습니다. <code>initialize-service</code>는 역할이 없다는 오류로 실패했고 <a href="https://docs.aws.amazon.com/drs/latest/userguide/getting-started-initializing.html" target="_blank" rel="noopener">초기화 문서</a>대로 EC2용 역할 네 개를 만들자 성공했습니다. 문서는 에이전트용 역할 두 개도 만들라고 안내하지만 인스턴스 프로파일 자격 증명으로 설치한 이 구성은 그 두 역할 없이 동작했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 역할 네 개: ReplicationServer, ConversionServer, RecoveryInstance, RecoveryInstanceWithLaunchActions
+aws iam create-role --path "/service-role/" \
+  --role-name AWSElasticDisasterRecoveryReplicationServerRole \
+  --assume-role-policy-document '{"Version": "2012-10-17", "Statement":[{"Effect":"Allow","Principal": {"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+aws iam attach-role-policy --role-name AWSElasticDisasterRecoveryReplicationServerRole \
+  --policy-arn arn:aws:iam::aws:policy/service-role/AWSElasticDisasterRecoveryReplicationServerPolicy
+
+aws drs initialize-service --region ap-northeast-1
+
+aws drs create-replication-configuration-template --region ap-northeast-1 \
+  --staging-area-subnet-id subnet-0aaaaaaaaaaaaaaaa \
+  --no-associate-default-security-group \
+  --replication-servers-security-groups-ids sg-0aaaaaaaaaaaaaaaa \
+  --replication-server-instance-type t3.small --no-use-dedicated-replication-server \
+  --default-large-staging-disk-type GP3 --ebs-encryption DEFAULT --bandwidth-throttling 0 \
+  --data-plane-routing PUBLIC_IP --create-public-ip \
+  --staging-area-tags Project=drs-maz-lab \
+  --pit-policy '[{"ruleID":1,"units":"MINUTE","interval":10,"retentionDuration":60,"enabled":true},{"ruleID":2,"units":"HOUR","interval":1,"retentionDuration":24,"enabled":true},{"ruleID":3,"units":"DAY","interval":1,"retentionDuration":1,"enabled":true}]'</code></pre></div>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>루트 볼륨이 Multi-AZ인 소스 인스턴스 만들기</h2></header><div class="prose">
+<p>루트 볼륨을 Multi-AZ로 만들려면 인스턴스를 시작할 때 블록 디바이스 매핑에 Multi-AZ 설정을 넣습니다. <code>DeleteOnTermination</code>은 <code>false</code>로 지정했습니다. 소스 인스턴스를 종료해도 대기 인스턴스가 사용할 볼륨이 남아야 하기 때문입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># bdm-source.json (데이터 볼륨 /dev/sdf도 같은 형식)
+[
+  {
+    "DeviceName": "/dev/xvda",
+    "Ebs": {
+      "VolumeSize": 10, "VolumeType": "gp3", "DeleteOnTermination": false,
+      "MultiAvailabilityZoneConfiguration": {
+        "ConfigurationType": "multi-az-1",
+        "StandbyAvailabilityZones": [{"AvailabilityZone": "ap-northeast-2b"}]
+      }
+    }
+  }
+]
+
+aws ec2 run-instances --image-id ami-0123456789abcdef0 --instance-type m7i.large \
+  --subnet-id subnet-0bbbbbbbbbbbbbbbb --security-group-ids sg-0bbbbbbbbbbbbbbbb \
+  --iam-instance-profile Name=drs-maz-lab-ec2-profile \
+  --metadata-options HttpTokens=required,HttpEndpoint=enabled \
+  --block-device-mappings file://bdm-source.json</code></pre></div>
+<p>인스턴스는 17.8초 뒤에 실행 상태가 됐고 두 볼륨 모두 활성 AZ가 2a, 대기 AZ가 2b로 생성됐습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>+-----------------+----------------------+------------+-------+-------------------+-------------------------+
+|     Active      | DeleteOnTermination  |  Device    | Size  |      Standby      |         Volume          |
++-----------------+----------------------+------------+-------+-------------------+-------------------------+
+|  ap-northeast-2a|  False               |  /dev/xvda |  10   |  ap-northeast-2b  |  vol-0aaaaaaaaaaaaaaaa  |
+|  ap-northeast-2a|  False               |  /dev/sdf  |  10   |  ap-northeast-2b  |  vol-0bbbbbbbbbbbbbbbb  |
++-----------------+----------------------+------------+-------+-------------------+-------------------------+</code></pre></div>
+<p>데이터 볼륨에는 XFS를 만들고 초당 20건씩 레코드를 추가하는 저널 기록 서비스를 두었습니다. 레코드마다 순번, 시각, 기록한 인스턴스의 ID와 AZ가 들어 있어서 복구본에서 어느 인스턴스가 어디까지 썼는지 확인할 수 있습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>같은 루트 볼륨으로 부팅할 대기 인스턴스 준비</h2></header><div class="prose">
+<p>DRS가 복제를 이어 가려면 대기 인스턴스에 루트 볼륨과 에이전트 파일이 있는 볼륨이 연결돼 있어야 합니다. EBS 사용 설명서에는 루트 볼륨을 넘겨받을 대기 인스턴스를 만드는 절차가 따로 없어서 직접 구성했습니다. 같은 AMI와 인스턴스 유형으로 2b에 인스턴스를 만들어 중지하고 그 인스턴스의 루트 볼륨을 떼어 삭제한 뒤 Multi-AZ 루트 볼륨을 루트 장치 이름으로 연결했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>aws ec2 stop-instances --instance-ids i-0bbbbbbbbbbbbbbbb
+aws ec2 detach-volume --volume-id vol-0cccccccccccccccc --instance-id i-0bbbbbbbbbbbbbbbb   # 대기 인스턴스의 원래 루트
+aws ec2 delete-volume --volume-id vol-0cccccccccccccccc
+
+aws ec2 attach-volume --volume-id vol-0aaaaaaaaaaaaaaaa --instance-id i-0bbbbbbbbbbbbbbbb --device /dev/xvda
+aws ec2 attach-volume --volume-id vol-0bbbbbbbbbbbbbbbb --instance-id i-0bbbbbbbbbbbbbbbb --device /dev/sdf
+
+aws ec2 describe-instances --instance-ids i-0bbbbbbbbbbbbbbbb \
+  --query 'Reservations[0].Instances[0].{State:State.Name,RootDeviceName:RootDeviceName,Devices:BlockDeviceMappings[].[DeviceName,Ebs.VolumeId,Ebs.Status]}'
+{
+    "State": "stopped",
+    "RootDeviceName": "/dev/xvda",
+    "Devices": [
+        [ "/dev/xvda", "vol-0aaaaaaaaaaaaaaaa", "attached" ],
+        [ "/dev/sdf", "vol-0bbbbbbbbbbbbbbbb", "attached" ]
+    ]
+}</code></pre></div>
+<p>소스 인스턴스가 실행 중인 상태에서 두 볼륨을 대기 인스턴스에 연결했고 소스의 쓰기에는 영향이 없었습니다. 대기 인스턴스는 중지 상태로 두었습니다. 인스턴스 프로파일은 볼륨을 따라 옮겨지지 않으므로 대기 인스턴스에도 같은 프로파일을 미리 지정해야 합니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>에이전트 설치와 Multi-AZ 지원 확인</h2></header><div class="prose">
+<p>에이전트는 <code>--multi-az-enabled-volumes</code> 옵션으로 설치합니다. 이 옵션을 주면 DRS가 서버를 Multi-AZ 지원으로 등록하지 못할 때 설치가 오류로 멈추므로 요건을 빠뜨린 채 진행되는 일을 막습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>curl -sS -o aws-replication-installer-init \
+  https://aws-elastic-disaster-recovery-ap-northeast-1.s3.ap-northeast-1.amazonaws.com/latest/linux/aws-replication-installer-init
+chmod +x aws-replication-installer-init
+sudo ./aws-replication-installer-init --region ap-northeast-1 --no-prompt --multi-az-enabled-volumes
+
+# 출력에서 발췌
+  serviceEndpoint=https://drs.ap-northeast-1.amazonaws.com
+  useInstanceProfileCreds=true
+  mazEnabledVolume=True
+The following is the source server ID: s-1234567890abcdef0.
+The AWS Replication Agent was successfully installed.</code></pre></div>
+<p>등록 결과는 <code>describe-source-servers</code>의 <code>multiAzEnabledType</code>으로 확인합니다. 값이 <code>null</code>이면 Multi-AZ 지원 없이 등록된 것입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>aws drs describe-source-servers --region ap-northeast-1 \
+  --filters '{"sourceServerIDs": ["s-1234567890abcdef0"]}' \
+  --query 'items[0].[multiAzEnabledType, sourceProperties.identificationHints.awsInstanceID, sourceCloudProperties.originAvailabilityZone, dataReplicationInfo.dataReplicationState, dataReplicationInfo.lagDuration]'
+[
+    "MULTI_AZ_ENABLED_VOLUME",
+    "i-0aaaaaaaaaaaaaaaa",
+    "ap-northeast-2a",
+    "CONTINUOUS",
+    "P0D"
+]</code></pre></div>
+<p>설치는 3분 36초가 걸렸고 소스 서버가 등록된 뒤 <code>CONTINUOUS</code>가 되기까지 22분 28초가 걸렸습니다. 복제 서버 준비에 6분 46초, 볼륨 두 개의 전송에 5분, 첫 스냅샷 생성에 10분 42초였습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>AZ 전환 뒤 DRS는 재스캔을 거쳐 연속 복제로 돌아옵니다</h2></header><div class="prose">
+<p>AZ 전환은 세 번 했습니다. 계획한 전환은 소스 인스턴스를 정상 중지한 뒤 볼륨을 페일오버하고 대기 인스턴스를 시작합니다. 갑작스러운 전환은 인스턴스가 실행 중인 상태에서 볼륨을 페일오버하고 곧바로 대기 인스턴스를 시작했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 계획한 전환
+aws ec2 stop-instances --instance-ids i-0aaaaaaaaaaaaaaaa
+aws ec2 wait instance-stopped --instance-ids i-0aaaaaaaaaaaaaaaa
+aws ec2 failover-volumes --instance-id i-0aaaaaaaaaaaaaaaa --source-active-availability-zone ap-northeast-2a
+aws ec2 start-instances --instance-ids i-0bbbbbbbbbbbbbbbb
+
+# 전환 뒤 확인 (DRS 사용 설명서의 명령)
+aws drs describe-source-servers --region ap-northeast-1 \
+  --filters '{"sourceServerIDs": ["s-1234567890abcdef0"]}' \
+  --query 'items[0].[sourceProperties.identificationHints.awsInstanceID, sourceCloudProperties.originAvailabilityZone, dataReplicationInfo.dataReplicationState]'
+[
+    "i-0bbbbbbbbbbbbbbbb",
+    "ap-northeast-2b",
+    "RESCAN"
+]</code></pre></div>
+<p>대기 인스턴스는 같은 루트 볼륨으로 부팅했고 에이전트가 시작되자 DRS의 소스 서버가 대기 인스턴스의 ID와 AZ로 바뀌었습니다. 소스 서버 ID는 그대로였습니다. 그 뒤 상태가 <code>RESCAN</code>을 거쳐 <code>CONTINUOUS</code>로 돌아왔습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 계획한 전환 1. describe-source-servers를 5초 간격으로 조회한 값에서 발췌 (UTC)
+16:38:53  failover-volumes 호출
+16:39:58  i-0bbbbbbbbbbbbbbbb  ap-northeast-2b  CONTINUOUS  lagDuration PT1M33S
+16:40:03  i-0bbbbbbbbbbbbbbbb  ap-northeast-2b  INITIATING  lagDuration PT1M39S
+16:40:14  i-0bbbbbbbbbbbbbbbb  ap-northeast-2b  RESCAN      lagDuration PT1M49S
+16:41:14  i-0bbbbbbbbbbbbbbbb  ap-northeast-2b  BACKLOG     lagDuration PT2M49S
+16:43:20  i-0bbbbbbbbbbbbbbbb  ap-northeast-2b  BACKLOG     lagDuration PT4M55S
+16:43:41  i-0bbbbbbbbbbbbbbbb  ap-northeast-2b  CONTINUOUS  lagDuration P0D</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>계획한 전환 1 (2a에서 2b)</th><th>갑작스러운 전환 (2b에서 2a)</th><th>계획한 전환 2 (2a에서 2b)</th></tr>
+</thead>
+<tbody>
+<tr><td>저널 쓰기가 멈춘 시간</td><td class="num">57.0초</td><td class="num">25.5초</td><td class="num">56.1초</td></tr>
+<tr><td>소스 서버가 새 인스턴스로 표시</td><td class="num">65초</td><td class="num">66초</td><td class="num">62초</td></tr>
+<tr><td><code>RESCAN</code> 시작</td><td class="num">81초</td><td class="num">81초</td><td class="num">78초</td></tr>
+<tr><td><code>CONTINUOUS</code> 복귀</td><td class="num">4분 48초</td><td class="num">3분 23초</td><td class="num">2분 21초</td></tr>
+<tr><td>표시된 최대 지연(<code>lagDuration</code>)</td><td class="num">4분 55초</td><td class="num">3분 11초</td><td class="num">1분 47초</td></tr>
+<tr><td>전환 뒤 도쿄의 첫 스냅샷</td><td class="num">6분 20초</td><td class="num">3분 13초</td><td class="num">2분 19초</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> AZ 전환 세 번의 기록. 저널 쓰기가 멈춘 시간을 뺀 값은 페일오버 호출부터의 경과 시간이고 DRS 상태는 5초 간격으로 조회했습니다</p>
+<p>계획한 전환에서 쓰기가 멈춘 시간에는 운영체제를 정상 종료하는 32초가 들어 있습니다. 갑작스러운 전환에서는 페일오버와 대기 인스턴스의 부팅만 걸렸고, 부팅할 때 XFS가 로그를 복구했으며 저널에 무효 레코드는 없었습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="aws-drs-ebs-multi-az-volumes-assets/fig02-timeline.png" alt="페일오버 호출을 0초로 둔 두 개의 시간축. 계획한 전환에서는 저널 쓰기가 57초 멈추고 DRS 상태가 CONTINUOUS, INITIATING, RESCAN, BACKLOG를 거쳐 288초에 CONTINUOUS로 돌아오며 도쿄의 스냅샷은 중지 시점과 380초에 생긴다. 갑작스러운 전환에서는 쓰기가 25초 멈추고 DRS 상태가 203초에 CONTINUOUS로 돌아오며 스냅샷은 전환 순간과 193초에 생긴다. 두 스냅샷 사이에는 전환 뒤에 쓴 데이터의 복구 시점이 없다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 계획한 전환 1과 갑작스러운 전환에서 본 저널 쓰기, DRS 상태, 도쿄의 스냅샷</figcaption></figure>
+<p>재스캔은 세 번 모두 일어났습니다. 사용 설명서는 정상 중지 뒤의 전환이면 재스캔 없이 이어질 수 있다고 설명하지만 계획한 전환 두 번 모두 10GiB 볼륨 두 개를 처음부터 다시 훑었습니다. 초기 동기화가 다시 시작되지는 않았습니다. 재스캔 시간은 볼륨 크기에 따라 달라지므로 큰 볼륨에서는 이 표의 값보다 길어집니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s7"><header class="sec-head"><p class="eyebrow">06</p><h2>전환 직후의 드릴은 전환 전 스냅샷으로 복구됐습니다</h2></header><div class="prose">
+<p>리전 DR의 복구 시점은 복구 리전에 있는 스냅샷이 결정합니다. 첫 번째 드릴은 계획한 전환 1의 재스캔이 끝나 상태가 <code>CONTINUOUS</code>, 지연이 0으로 표시되고 21초 뒤에 시작했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>aws drs start-recovery --region ap-northeast-1 --is-drill \
+  --source-servers sourceServerID=s-1234567890abcdef0
+
+aws drs describe-job-log-items --region ap-northeast-1 --job-id drsjob-1234567890abcdef0 \
+  --query 'items[].[logDateTime,event,eventData.rawError]' --output text
+2026-12-01T16:44:02.100598+00:00	JOB_START	None
+2026-12-01T16:44:03.232098+00:00	SNAPSHOT_START	None
+2026-12-01T16:44:03.344758+00:00	SNAPSHOT_END	None
+2026-12-01T16:48:21.903745+00:00	USING_PREVIOUS_SNAPSHOT	Could not take up to date snapshot. Launching from snapshot taken on 2026-12-01T16:38:25.095137+00:00
+2026-12-01T16:48:22.456958+00:00	CONVERSION_START	None
+2026-12-01T16:53:29.706261+00:00	CONVERSION_END	None
+2026-12-01T16:54:04.493589+00:00	LAUNCH_START	None
+2026-12-01T16:56:27.753046+00:00	LAUNCH_END	None
+2026-12-01T16:56:28.973434+00:00	JOB_END	None</code></pre></div>
+<p>드릴 작업은 최신 스냅샷을 만들지 못했고 4분 18초를 기다린 뒤 소스 인스턴스를 중지하던 시점의 스냅샷으로 복구했습니다. 도쿄의 복구 인스턴스에서 저널을 읽자 2a에서 쓴 기록만 있었습니다. 드릴을 시작한 시점까지 2b에서 4분 43초 동안 쓴 기록은 복구본에 없었습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 첫 번째 드릴의 복구 인스턴스에서 읽은 저널 (마지막 줄은 복구 인스턴스가 부팅 뒤에 이어 쓴 기록)
+records 29629, invalid 0
+ap-northeast-2a i-0aaaaaaaaaaaaaaaa  seq 0..29463  16:12:06.951 .. 16:38:22.335 UTC
+ap-northeast-1a i-0dddddddddddddddd  seq 29464..29628  16:58:05.545 .. 16:58:14.291 UTC  gap after previous run 1183.2 s
+
+# 두 번째 드릴 (갑작스러운 전환 뒤 새 스냅샷이 생긴 다음에 시작)
+records 57556, invalid 0
+ap-northeast-2a i-0aaaaaaaaaaaaaaaa  seq 0..29469  16:12:06.951 .. 16:38:22.657 UTC
+ap-northeast-2b i-0bbbbbbbbbbbbbbbb  seq 29470..52132  16:39:19.634 .. 16:59:30.922 UTC  gap after previous run 57.0 s
+ap-northeast-2a i-0aaaaaaaaaaaaaaaa  seq 52133..57445  16:59:56.389 .. 17:04:41.780 UTC  gap after previous run 25.5 s
+ap-northeast-1a i-0eeeeeeeeeeeeeeee  seq 57446..57555  17:13:08.724 .. 17:13:14.417 UTC  gap after previous run 506.9 s</code></pre></div>
+<p>두 번째 드릴은 갑작스러운 전환 뒤의 재스캔이 끝나고 새 스냅샷이 생긴 다음에 시작했습니다. 이번에는 드릴 작업이 최신 스냅샷을 만들었고 복구된 저널에는 2a, 2b, 다시 2a에서 쓴 기록이 순서대로 이어져 있었습니다. 복구본의 마지막 기록은 스냅샷 시각보다 1.6초 앞이었습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>첫 번째 드릴</th><th>두 번째 드릴</th></tr>
+</thead>
+<tbody>
+<tr><td>시작 시점</td><td>계획한 전환 1 뒤, <code>CONTINUOUS</code> 복귀 21초 후</td><td>갑작스러운 전환 뒤, <code>CONTINUOUS</code> 복귀 1분 36초 후</td></tr>
+<tr><td>사용한 스냅샷</td><td>전환 전(시작 5분 37초 전)의 스냅샷</td><td>드릴이 새로 만든 스냅샷</td></tr>
+<tr><td>복구된 기록</td><td>전환 전 2a의 기록까지</td><td>세 구간의 기록 모두</td></tr>
+<tr><td>작업 시간</td><td class="num">12분 27초</td><td class="num">7분 2초</td></tr>
+<tr><td>복구된 볼륨</td><td>단일 AZ gp3 10GiB 두 개</td><td>단일 AZ gp3 10GiB 두 개</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> 도쿄 리전의 드릴 두 번. 작업 시간은 작업 시작부터 종료까지이고 그 뒤 SSM으로 접속할 수 있기까지 1분 40초가량이 더 걸렸습니다</p>
+<p>상태가 <code>CONTINUOUS</code>이고 지연이 0이어도 전환 뒤의 데이터가 복구 가능하다는 뜻은 아니었습니다. 전환 뒤에 쓴 데이터의 복구 시점은 재스캔 뒤의 첫 스냅샷부터 생깁니다. 첫 번째 드릴을 시작하고 71초 뒤에 그 스냅샷이 생겼지만 이미 시작한 드릴 작업은 그것을 사용하지 않았습니다. 스냅샷 시각은 복구 리전의 EBS 스냅샷 목록으로 확인했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>aws ec2 describe-snapshots --region ap-northeast-1 --owner-ids self \
+  --filters Name=tag-key,Values=AWSElasticDisasterRecoveryManaged \
+            Name=description,Values='AWS Elastic Disaster Recovery Snapshot' \
+  --query 'sort_by(Snapshots,&amp;StartTime)[].StartTime' --output text
+
+# 볼륨 두 개의 스냅샷이 같은 시각에 한 쌍씩 생긴다 (UTC, 설명은 직접 붙인 것)
+16:29:12  초기 동기화의 첫 스냅샷
+16:38:24  계획한 전환 1에서 소스 인스턴스를 중지한 시점
+16:45:13  계획한 전환 1 뒤의 첫 스냅샷
+16:59:31  갑작스러운 전환의 순간
+17:02:43  갑작스러운 전환 뒤의 첫 스냅샷
+17:04:43  두 번째 드릴이 만든 스냅샷
+17:13:39  계획한 전환 2에서 소스 인스턴스를 중지한 시점
+17:16:26  계획한 전환 2 뒤의 첫 스냅샷</code></pre></div>
+<p>전환 직전의 스냅샷은 세 번 모두 있었습니다. 정상 중지할 때는 중지 명령 4초가량 뒤에, 갑작스러운 전환에서는 페일오버 호출 1.6초 뒤에 스냅샷이 생겼습니다. 그래서 공백은 전환 뒤에 새 AZ에서 쓴 데이터에만 해당합니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s8"><header class="sec-head"><p class="eyebrow">07</p><h2>문서와 달랐던 점과 확인하지 못한 것</h2></header><div class="prose">
+<p>문서의 설명과 다르게 관찰한 것은 세 가지입니다.</p>
+<ul>
+<li>계획한 전환에서도 재스캔이 일어났습니다. 문서는 재스캔 없이 이어질 수 있다고 하면서 재스캔이 일어날 수도 있다고 덧붙입니다. 두 번 모두 뒤쪽에 해당했습니다.</li>
+<li>CLI 초기화는 문서의 역할 여섯 개 가운데 네 개만으로 성공했습니다. 액세스 키로 에이전트를 설치하는 구성에서는 나머지 두 역할이 필요한지 확인하지 않았습니다.</li>
+<li>소스 서버의 <code>lifeCycle.lastSnapshotDateTime</code>은 테스트 내내 비어 있었습니다. 스냅샷 시각은 다른 명령으로 확인해야 했습니다.</li>
+</ul>
+<p>대기 인스턴스가 부팅한 직후 에이전트의 로그에는 인스턴스 ID가 바뀌었다는 오류와 <code>DescribeRecoveryInstances</code> 권한이 없다는 오류가 한 번씩 남았습니다. 복제는 그 뒤에 정상으로 이어졌습니다.</p>
+<p>확인하지 못한 항목도 남았습니다.</p>
+<ul>
+<li>수백 GiB 이상인 볼륨의 재스캔 시간. 이 테스트의 볼륨은 합쳐서 20GiB입니다.</li>
+<li>Windows 인스턴스. 문서는 EC2Launch v1을 쓰는 인스턴스에 전환 전 준비 작업이 필요하다고 안내합니다.</li>
+<li>데이터 볼륨의 대기 AZ가 루트 볼륨과 다른 경우. 문서는 그 볼륨이 전환 뒤에 복제되지 않는다고 설명합니다.</li>
+<li>실제 AZ 장애와 리전 장애, 그리고 도쿄에서 서울로 되돌리는 페일백.</li>
+</ul>
+</div></section>
+
+<section class="sec" id="ko-s9"><header class="sec-head"><p class="eyebrow">08</p><h2>정리 방법과 비용, 적용 기준</h2></header><div class="prose">
+<p>테스트 뒤에는 소스 서버의 연결을 끊고 삭제한 다음 나머지를 지웠습니다. 복제 설정 템플릿은 작업 기록이 남아 있으면 삭제되지 않아 작업을 먼저 지웠습니다. 도쿄에 남은 변환용 볼륨과 스냅샷도 확인해 삭제했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>aws drs disconnect-source-server --region ap-northeast-1 --source-server-id s-1234567890abcdef0
+aws drs delete-source-server --region ap-northeast-1 --source-server-id s-1234567890abcdef0
+aws drs delete-job --region ap-northeast-1 --job-id drsjob-1234567890abcdef0        # 작업마다
+aws drs delete-replication-configuration-template --region ap-northeast-1 \
+  --replication-configuration-template-id rct-1234567890abcdef0
+
+aws ec2 terminate-instances --instance-ids i-0aaaaaaaaaaaaaaaa i-0bbbbbbbbbbbbbbbb
+aws ec2 delete-volume --volume-id vol-0aaaaaaaaaaaaaaaa    # DeleteOnTermination이 false이므로 직접 삭제
+aws ec2 delete-volume --volume-id vol-0bbbbbbbbbbbbbbbb</code></pre></div>
+<p>DRS 요금은 Multi-AZ 볼륨을 쓴다고 달라지지 않습니다. 도쿄 리전의 단가는 소스 서버당 시간당 0.028달러이고 <a href="https://aws.amazon.com/ko/disaster-recovery/pricing/" target="_blank" rel="noopener">요금 페이지</a>는 드릴과 복구 실행이 이 요금에 포함된다고 설명합니다. 스테이징 리소스는 따로 과금됩니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>이 테스트의 구성</th><th>월 요금(계산값)</th></tr>
+</thead>
+<tbody>
+<tr><td>DRS 복제</td><td>소스 서버 1대</td><td class="num">20.44 USD</td></tr>
+<tr><td>복제 서버</td><td>t3.small 1대 (여러 소스 서버가 함께 사용)</td><td class="num">19.86 USD</td></tr>
+<tr><td>스테이징 볼륨</td><td>마그네틱 10GiB 두 개</td><td class="num">1.60 USD</td></tr>
+<tr><td>스냅샷</td><td>변경량에 따라 달라짐</td><td>계산하지 않음</td></tr>
+<tr><td>서울의 Multi-AZ 볼륨</td><td>gp3 10GiB 두 개, 단일 AZ의 두 배</td><td class="num">3.65 USD</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 4.</b> 구성 요소별 월 요금. 2026년 12월 2일의 도쿄와 서울 리전 단가에 730시간을 곱한 계산값이고 NAT 게이트웨이와 리전 간 데이터 전송은 뺐습니다</p>
+<p>AZ 장애와 리전 장애에 함께 대비해야 하는 워크로드라면 이 구성은 쓸 만합니다. AZ를 옮길 때마다 DRS를 다시 구성하지 않아도 되고 추가되는 비용은 Multi-AZ 볼륨의 차액과 대기 인스턴스 정도입니다. 적용할 때는 세 가지를 계획에 넣습니다.</p>
+<ul>
+<li>루트 볼륨까지 Multi-AZ로 만들고 대기 인스턴스를 같은 루트 볼륨과 같은 인스턴스 프로파일로 미리 준비합니다. 데이터 볼륨만 Multi-AZ로 바꾼 인스턴스는 대상이 아닙니다.</li>
+<li>AZ 전환 뒤 몇 분 동안은 복구 리전의 복구 시점이 전환 전이라는 점을 복구 목표에 반영합니다. 볼륨이 크면 재스캔이 길어지므로 운영할 크기로 직접 측정합니다.</li>
+<li>전환 뒤에는 상태 값이 아니라 새 스냅샷의 시각을 확인하고 그 뒤에 드릴로 데이터를 읽어 봅니다.</li>
+</ul>
+<p>리전 장애 대비가 필요 없거나 애플리케이션이 이미 다른 리전으로 복제하고 있다면 Multi-AZ 볼륨만으로 충분합니다. 반대로 AZ 전환 직후에도 리전 복구 시점이 초 단위로 유지돼야 한다면 이 구성으로는 맞출 수 없었습니다.</p>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>An instance that moved to another AZ is still replicated as the same source server</h2></header><div class="prose">
+<p>EBS Multi-AZ volumes cover an Availability Zone (AZ) failure, but a failure of the whole Region still needs replication to another Region. On November 30, 2026, AWS <a href="https://aws.amazon.com/ko/about-aws/whats-new/2026/11/aws-drs-supports-ebs-multi-az/" target="_blank" rel="noopener">announced</a> that AWS Elastic Disaster Recovery (DRS) keeps replicating the same source server after a failover of Multi-AZ volumes.</p>
+<p>With this support an AZ switch and Region DR fit into one setup. An AZ failure is handled by the synchronous replication of EBS, and a Region failure by the recovery points DRS keeps in another Region. When the instance changes to the standby instance in another AZ, the source server ID and the launch settings stay, so you do not reinstall the agent or wait for a new initial sync.</p>
+<figure class="fig"><div class="canvas wide"><img src="aws-drs-ebs-multi-az-volumes-assets/fig01-setup-en.png" alt="A diagram of the source instance and the stopped standby instance in two AZs of the Seoul Region, the Multi-AZ root and data volumes replicated synchronously to both AZs, the path on which the DRS agent of the source instance replicates continuously to the replication server in the Tokyo Region, and the drill instance launched from a snapshot in Tokyo; a table comparing the two layers of protection; the order of the tests" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Two AZs in Seoul and the recovery side in Tokyo, the two layers of protection, the order of the tests</figcaption></figure>
+<p>However, there is a gap at the moment the two layers meet. After a switch DRS rescans the volumes, and until the rescan ends and a new snapshot exists, the point you can recover to in the recovery Region stays before the switch. There are conditions as well. The root volume must be Multi-AZ, and the standby instance must boot from that root volume.</p>
+<p>How Multi-AZ volumes behave and what they add in latency is in the <a href="https://whchoi98.github.io/docs/techblog/aws-core/amazon-ebs-multi-az-volumes/" target="_blank" rel="noopener">previous post</a>. For this post I built a setup that replicates an instance in the Seoul Region to the Tokyo Region and switched AZs three times. What remains is how soon the protection in the recovery Region is back after a switch.</p>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>What you need and what is assumed</h2></header><div class="prose">
+<p>The table puts the <a href="https://docs.aws.amazon.com/drs/latest/userguide/ebs-multi-az-requirements.html" target="_blank" rel="noopener">requirements in the DRS User Guide</a> next to the setup of this test.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Requirement in the docs</th><th>This test</th></tr>
+</thead>
+<tbody>
+<tr><td>Source instance</td><td>Nitro-based. The root volume and the volumes that hold agent files (on Linux the installation folder, the driver state folder and <code>/boot</code>) are Multi-AZ</td><td>m7i.large, Amazon Linux 2023 (kernel 6.1). Root and data volume both gp3 Multi-AZ, 10 GiB</td></tr>
+<tr><td>Standby AZ</td><td>Volumes that hold agent files use the same standby AZ as the root volume</td><td>Both volumes active in 2a, standby in 2b</td></tr>
+<tr><td>Permissions</td><td>An instance profile with <code>AWSElasticDisasterRecoveryEc2InstancePolicy</code> on both the source and the standby instance</td><td>The same profile on both instances</td></tr>
+<tr><td>Network</td><td>From the source, TCP 443 to DRS and S3 in the recovery Region and TCP 1500 to the replication servers</td><td>One NAT gateway per AZ. The security group of the replication server accepts only the two NAT addresses</td></tr>
+<tr><td>Agent</td><td>Installer option <code>--multi-az-enabled-volumes</code></td><td>AWS Replication Agent 6.47.24, installed with instance profile credentials</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> Requirements in the docs and the test setup. The instance policy includes the newly added <code>drs:RebindSourceServer</code> permission</p>
+<p>There is one NAT gateway per AZ so that the instance in the standby AZ has its own way out to Tokyo. With a NAT in one AZ only, a failure of that AZ would also cut the replication of the standby instance.</p>
+<p>The account had never used DRS in the Tokyo Region, so I initialized it with the CLI. <code>initialize-service</code> failed with an error that roles were missing and succeeded after I created the four EC2 roles as the <a href="https://docs.aws.amazon.com/drs/latest/userguide/getting-started-initializing.html" target="_blank" rel="noopener">initialization page</a> describes. The page also tells you to create two roles for the agent, but this setup, where the agent is installed with instance profile credentials, worked without them.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># four roles: ReplicationServer, ConversionServer, RecoveryInstance, RecoveryInstanceWithLaunchActions
+aws iam create-role --path "/service-role/" \
+  --role-name AWSElasticDisasterRecoveryReplicationServerRole \
+  --assume-role-policy-document '{"Version": "2012-10-17", "Statement":[{"Effect":"Allow","Principal": {"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+aws iam attach-role-policy --role-name AWSElasticDisasterRecoveryReplicationServerRole \
+  --policy-arn arn:aws:iam::aws:policy/service-role/AWSElasticDisasterRecoveryReplicationServerPolicy
+
+aws drs initialize-service --region ap-northeast-1
+
+aws drs create-replication-configuration-template --region ap-northeast-1 \
+  --staging-area-subnet-id subnet-0aaaaaaaaaaaaaaaa \
+  --no-associate-default-security-group \
+  --replication-servers-security-groups-ids sg-0aaaaaaaaaaaaaaaa \
+  --replication-server-instance-type t3.small --no-use-dedicated-replication-server \
+  --default-large-staging-disk-type GP3 --ebs-encryption DEFAULT --bandwidth-throttling 0 \
+  --data-plane-routing PUBLIC_IP --create-public-ip \
+  --staging-area-tags Project=drs-maz-lab \
+  --pit-policy '[{"ruleID":1,"units":"MINUTE","interval":10,"retentionDuration":60,"enabled":true},{"ruleID":2,"units":"HOUR","interval":1,"retentionDuration":24,"enabled":true},{"ruleID":3,"units":"DAY","interval":1,"retentionDuration":1,"enabled":true}]'</code></pre></div>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>Launching a source instance whose root volume is Multi-AZ</h2></header><div class="prose">
+<p>To make the root volume Multi-AZ, put the Multi-AZ configuration in the block device mapping when you launch the instance. I set <code>DeleteOnTermination</code> to <code>false</code>, because the volume the standby instance will use has to remain when the source instance is terminated.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># bdm-source.json (the data volume /dev/sdf has the same form)
+[
+  {
+    "DeviceName": "/dev/xvda",
+    "Ebs": {
+      "VolumeSize": 10, "VolumeType": "gp3", "DeleteOnTermination": false,
+      "MultiAvailabilityZoneConfiguration": {
+        "ConfigurationType": "multi-az-1",
+        "StandbyAvailabilityZones": [{"AvailabilityZone": "ap-northeast-2b"}]
+      }
+    }
+  }
+]
+
+aws ec2 run-instances --image-id ami-0123456789abcdef0 --instance-type m7i.large \
+  --subnet-id subnet-0bbbbbbbbbbbbbbbb --security-group-ids sg-0bbbbbbbbbbbbbbbb \
+  --iam-instance-profile Name=drs-maz-lab-ec2-profile \
+  --metadata-options HttpTokens=required,HttpEndpoint=enabled \
+  --block-device-mappings file://bdm-source.json</code></pre></div>
+<p>The instance was running after 17.8 seconds, and both volumes were created with 2a as the active AZ and 2b as the standby AZ.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>+-----------------+----------------------+------------+-------+-------------------+-------------------------+
+|     Active      | DeleteOnTermination  |  Device    | Size  |      Standby      |         Volume          |
++-----------------+----------------------+------------+-------+-------------------+-------------------------+
+|  ap-northeast-2a|  False               |  /dev/xvda |  10   |  ap-northeast-2b  |  vol-0aaaaaaaaaaaaaaaa  |
+|  ap-northeast-2a|  False               |  /dev/sdf  |  10   |  ap-northeast-2b  |  vol-0bbbbbbbbbbbbbbbb  |
++-----------------+----------------------+------------+-------+-------------------+-------------------------+</code></pre></div>
+<p>On the data volume I created XFS and ran a journal writer service that appends 20 records per second. Each record holds a sequence number, the time, and the ID and AZ of the instance that wrote it, so a recovered copy shows which instance wrote up to where.</p>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>Preparing a standby instance that boots from the same root volume</h2></header><div class="prose">
+<p>For DRS to continue the replication, the root volume and the volumes that hold agent files must be attached to the standby instance. The EBS User Guide has no procedure for a standby instance that takes over a root volume, so I built one myself. I launched an instance in 2b from the same AMI and instance type, stopped it, detached and deleted its own root volume, and attached the Multi-AZ root volume under the root device name.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>aws ec2 stop-instances --instance-ids i-0bbbbbbbbbbbbbbbb
+aws ec2 detach-volume --volume-id vol-0cccccccccccccccc --instance-id i-0bbbbbbbbbbbbbbbb   # the standby's own root
+aws ec2 delete-volume --volume-id vol-0cccccccccccccccc
+
+aws ec2 attach-volume --volume-id vol-0aaaaaaaaaaaaaaaa --instance-id i-0bbbbbbbbbbbbbbbb --device /dev/xvda
+aws ec2 attach-volume --volume-id vol-0bbbbbbbbbbbbbbbb --instance-id i-0bbbbbbbbbbbbbbbb --device /dev/sdf
+
+aws ec2 describe-instances --instance-ids i-0bbbbbbbbbbbbbbbb \
+  --query 'Reservations[0].Instances[0].{State:State.Name,RootDeviceName:RootDeviceName,Devices:BlockDeviceMappings[].[DeviceName,Ebs.VolumeId,Ebs.Status]}'
+{
+    "State": "stopped",
+    "RootDeviceName": "/dev/xvda",
+    "Devices": [
+        [ "/dev/xvda", "vol-0aaaaaaaaaaaaaaaa", "attached" ],
+        [ "/dev/sdf", "vol-0bbbbbbbbbbbbbbbb", "attached" ]
+    ]
+}</code></pre></div>
+<p>I attached the two volumes to the standby instance while the source instance was running, and the writes on the source were not affected. The standby instance stayed stopped. An instance profile does not move with the volumes, so the same profile has to be set on the standby instance in advance.</p>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>Installing the agent and checking Multi-AZ support</h2></header><div class="prose">
+<p>Install the agent with the <code>--multi-az-enabled-volumes</code> option. With it the installation stops with an error when DRS cannot register the server with Multi-AZ support, which keeps you from going on with a requirement missing.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>curl -sS -o aws-replication-installer-init \
+  https://aws-elastic-disaster-recovery-ap-northeast-1.s3.ap-northeast-1.amazonaws.com/latest/linux/aws-replication-installer-init
+chmod +x aws-replication-installer-init
+sudo ./aws-replication-installer-init --region ap-northeast-1 --no-prompt --multi-az-enabled-volumes
+
+# excerpt of the output
+  serviceEndpoint=https://drs.ap-northeast-1.amazonaws.com
+  useInstanceProfileCreds=true
+  mazEnabledVolume=True
+The following is the source server ID: s-1234567890abcdef0.
+The AWS Replication Agent was successfully installed.</code></pre></div>
+<p>You check the registration with <code>multiAzEnabledType</code> in <code>describe-source-servers</code>. A value of <code>null</code> means the server was registered without Multi-AZ support.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>aws drs describe-source-servers --region ap-northeast-1 \
+  --filters '{"sourceServerIDs": ["s-1234567890abcdef0"]}' \
+  --query 'items[0].[multiAzEnabledType, sourceProperties.identificationHints.awsInstanceID, sourceCloudProperties.originAvailabilityZone, dataReplicationInfo.dataReplicationState, dataReplicationInfo.lagDuration]'
+[
+    "MULTI_AZ_ENABLED_VOLUME",
+    "i-0aaaaaaaaaaaaaaaa",
+    "ap-northeast-2a",
+    "CONTINUOUS",
+    "P0D"
+]</code></pre></div>
+<p>The installation took 3 minutes 36 seconds, and it took 22 minutes 28 seconds from the registration of the source server to <code>CONTINUOUS</code>: 6 minutes 46 seconds to prepare the replication server, 5 minutes to transfer the two volumes and 10 minutes 42 seconds to create the first snapshot.</p>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>After an AZ switch DRS rescans and returns to continuous replication</h2></header><div class="prose">
+<p>I switched AZs three times. A planned switch stops the source instance normally, fails the volumes over and starts the standby instance. For the abrupt switch I failed the volumes over while the instance was running and started the standby instance at once.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># planned switch
+aws ec2 stop-instances --instance-ids i-0aaaaaaaaaaaaaaaa
+aws ec2 wait instance-stopped --instance-ids i-0aaaaaaaaaaaaaaaa
+aws ec2 failover-volumes --instance-id i-0aaaaaaaaaaaaaaaa --source-active-availability-zone ap-northeast-2a
+aws ec2 start-instances --instance-ids i-0bbbbbbbbbbbbbbbb
+
+# check after the switch (the command from the DRS User Guide)
+aws drs describe-source-servers --region ap-northeast-1 \
+  --filters '{"sourceServerIDs": ["s-1234567890abcdef0"]}' \
+  --query 'items[0].[sourceProperties.identificationHints.awsInstanceID, sourceCloudProperties.originAvailabilityZone, dataReplicationInfo.dataReplicationState]'
+[
+    "i-0bbbbbbbbbbbbbbbb",
+    "ap-northeast-2b",
+    "RESCAN"
+]</code></pre></div>
+<p>The standby instance booted from the same root volume, and once the agent started, the DRS source server changed to the ID and the AZ of the standby instance. The source server ID stayed the same. The state then went through <code>RESCAN</code> and back to <code>CONTINUOUS</code>.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># planned switch 1. excerpt of describe-source-servers polled every 5 seconds (UTC)
+16:38:53  failover-volumes call
+16:39:58  i-0bbbbbbbbbbbbbbbb  ap-northeast-2b  CONTINUOUS  lagDuration PT1M33S
+16:40:03  i-0bbbbbbbbbbbbbbbb  ap-northeast-2b  INITIATING  lagDuration PT1M39S
+16:40:14  i-0bbbbbbbbbbbbbbbb  ap-northeast-2b  RESCAN      lagDuration PT1M49S
+16:41:14  i-0bbbbbbbbbbbbbbbb  ap-northeast-2b  BACKLOG     lagDuration PT2M49S
+16:43:20  i-0bbbbbbbbbbbbbbbb  ap-northeast-2b  BACKLOG     lagDuration PT4M55S
+16:43:41  i-0bbbbbbbbbbbbbbbb  ap-northeast-2b  CONTINUOUS  lagDuration P0D</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Planned switch 1 (2a to 2b)</th><th>Abrupt switch (2b to 2a)</th><th>Planned switch 2 (2a to 2b)</th></tr>
+</thead>
+<tbody>
+<tr><td>Time the journal writes stopped</td><td class="num">57.0 s</td><td class="num">25.5 s</td><td class="num">56.1 s</td></tr>
+<tr><td>Source server shows the new instance</td><td class="num">65 s</td><td class="num">66 s</td><td class="num">62 s</td></tr>
+<tr><td><code>RESCAN</code> starts</td><td class="num">81 s</td><td class="num">81 s</td><td class="num">78 s</td></tr>
+<tr><td>Back to <code>CONTINUOUS</code></td><td class="num">4 min 48 s</td><td class="num">3 min 23 s</td><td class="num">2 min 21 s</td></tr>
+<tr><td>Largest lag shown (<code>lagDuration</code>)</td><td class="num">4 min 55 s</td><td class="num">3 min 11 s</td><td class="num">1 min 47 s</td></tr>
+<tr><td>First snapshot in Tokyo after the switch</td><td class="num">6 min 20 s</td><td class="num">3 min 13 s</td><td class="num">2 min 19 s</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> The three AZ switches. Except for the time the journal writes stopped, values are the time elapsed since the failover call, and the DRS state was polled every 5 seconds</p>
+<p>In a planned switch the time without writes includes the 32 seconds of a normal shutdown of the operating system. In the abrupt switch only the failover and the boot of the standby instance took time; XFS recovered its log at boot, and the journal had no invalid record.</p>
+<figure class="fig"><div class="canvas wide"><img src="aws-drs-ebs-multi-az-volumes-assets/fig02-timeline-en.png" alt="Two time axes with the failover call at 0 seconds. In the planned switch the journal writes stop for 57 seconds, the DRS state goes through CONTINUOUS, INITIATING, RESCAN and BACKLOG and returns to CONTINUOUS at 288 seconds, and the snapshots in Tokyo are at the stop and at 380 seconds. In the abrupt switch the writes stop for 25 seconds, the DRS state returns to CONTINUOUS at 203 seconds, and the snapshots are at the switch and at 193 seconds. Between the two snapshots there is no recovery point for the data written after the switch" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Journal writes, DRS state and snapshots in Tokyo in planned switch 1 and in the abrupt switch</figcaption></figure>
+<p>A rescan ran all three times. The User Guide says that a switch after a normal stop may continue without a rescan, but in both planned switches DRS went through the two 10 GiB volumes from the start. It did not start a new initial sync. Rescan time depends on the volume size, so larger volumes take longer than the values in this table.</p>
+</div></section>
+
+<section class="sec" id="en-s7"><header class="sec-head"><p class="eyebrow">06</p><h2>A drill right after the switch recovered from the snapshot taken before it</h2></header><div class="prose">
+<p>The recovery point of Region DR is set by the snapshots in the recovery Region. I started the first drill 21 seconds after the rescan of planned switch 1 had ended and the state showed <code>CONTINUOUS</code> with a lag of 0.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>aws drs start-recovery --region ap-northeast-1 --is-drill \
+  --source-servers sourceServerID=s-1234567890abcdef0
+
+aws drs describe-job-log-items --region ap-northeast-1 --job-id drsjob-1234567890abcdef0 \
+  --query 'items[].[logDateTime,event,eventData.rawError]' --output text
+2026-12-01T16:44:02.100598+00:00	JOB_START	None
+2026-12-01T16:44:03.232098+00:00	SNAPSHOT_START	None
+2026-12-01T16:44:03.344758+00:00	SNAPSHOT_END	None
+2026-12-01T16:48:21.903745+00:00	USING_PREVIOUS_SNAPSHOT	Could not take up to date snapshot. Launching from snapshot taken on 2026-12-01T16:38:25.095137+00:00
+2026-12-01T16:48:22.456958+00:00	CONVERSION_START	None
+2026-12-01T16:53:29.706261+00:00	CONVERSION_END	None
+2026-12-01T16:54:04.493589+00:00	LAUNCH_START	None
+2026-12-01T16:56:27.753046+00:00	LAUNCH_END	None
+2026-12-01T16:56:28.973434+00:00	JOB_END	None</code></pre></div>
+<p>The drill job could not take an up-to-date snapshot, waited 4 minutes 18 seconds and then recovered from the snapshot taken when the source instance was being stopped. The journal on the recovery instance in Tokyo held only the records written in 2a. The records written in 2b during the 4 minutes 43 seconds up to the start of the drill were not in the recovered copy.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># the journal read on the recovery instance of the first drill (the last line is what the recovery instance wrote after it booted)
+records 29629, invalid 0
+ap-northeast-2a i-0aaaaaaaaaaaaaaaa  seq 0..29463  16:12:06.951 .. 16:38:22.335 UTC
+ap-northeast-1a i-0dddddddddddddddd  seq 29464..29628  16:58:05.545 .. 16:58:14.291 UTC  gap after previous run 1183.2 s
+
+# the second drill (started after the abrupt switch, once a new snapshot existed)
+records 57556, invalid 0
+ap-northeast-2a i-0aaaaaaaaaaaaaaaa  seq 0..29469  16:12:06.951 .. 16:38:22.657 UTC
+ap-northeast-2b i-0bbbbbbbbbbbbbbbb  seq 29470..52132  16:39:19.634 .. 16:59:30.922 UTC  gap after previous run 57.0 s
+ap-northeast-2a i-0aaaaaaaaaaaaaaaa  seq 52133..57445  16:59:56.389 .. 17:04:41.780 UTC  gap after previous run 25.5 s
+ap-northeast-1a i-0eeeeeeeeeeeeeeee  seq 57446..57555  17:13:08.724 .. 17:13:14.417 UTC  gap after previous run 506.9 s</code></pre></div>
+<p>I started the second drill after the rescan of the abrupt switch had ended and a new snapshot existed. This time the drill job took an up-to-date snapshot, and the recovered journal held the records written in 2a, in 2b and in 2a again, in order. The last record in the recovered copy was 1.6 seconds before the time of the snapshot.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>First drill</th><th>Second drill</th></tr>
+</thead>
+<tbody>
+<tr><td>Started</td><td>After planned switch 1, 21 s after the return to <code>CONTINUOUS</code></td><td>After the abrupt switch, 1 min 36 s after the return to <code>CONTINUOUS</code></td></tr>
+<tr><td>Snapshot used</td><td>The one from before the switch (5 min 37 s before the start)</td><td>A new one taken by the drill</td></tr>
+<tr><td>Records recovered</td><td>Up to the records of 2a before the switch</td><td>All three runs</td></tr>
+<tr><td>Job time</td><td class="num">12 min 27 s</td><td class="num">7 min 2 s</td></tr>
+<tr><td>Recovered volumes</td><td>Two single-AZ gp3 volumes of 10 GiB</td><td>Two single-AZ gp3 volumes of 10 GiB</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> The two drills in the Tokyo Region. The job time runs from the start to the end of the job; it took about 1 minute 40 seconds more until the instance could be reached through SSM</p>
+<p>A state of <code>CONTINUOUS</code> with a lag of 0 did not mean that the data written after the switch could be recovered. The recovery point for that data begins with the first snapshot after the rescan. That snapshot appeared 71 seconds after the first drill had started, but the drill job, already running, did not use it. I read the snapshot times from the list of EBS snapshots in the recovery Region.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>aws ec2 describe-snapshots --region ap-northeast-1 --owner-ids self \
+  --filters Name=tag-key,Values=AWSElasticDisasterRecoveryManaged \
+            Name=description,Values='AWS Elastic Disaster Recovery Snapshot' \
+  --query 'sort_by(Snapshots,&amp;StartTime)[].StartTime' --output text
+
+# the snapshots of the two volumes come in pairs at the same time (UTC, the notes are mine)
+16:29:12  first snapshot of the initial sync
+16:38:24  the source instance being stopped in planned switch 1
+16:45:13  first snapshot after planned switch 1
+16:59:31  the moment of the abrupt switch
+17:02:43  first snapshot after the abrupt switch
+17:04:43  the snapshot taken by the second drill
+17:13:39  the source instance being stopped in planned switch 2
+17:16:26  first snapshot after planned switch 2</code></pre></div>
+<p>A snapshot from just before the switch existed all three times. With a normal stop it appeared about 4 seconds after the stop command, and in the abrupt switch 1.6 seconds after the failover call. So the gap concerns only the data written in the new AZ after the switch.</p>
+</div></section>
+
+<section class="sec" id="en-s8"><header class="sec-head"><p class="eyebrow">07</p><h2>Where the documentation differed, and what I did not verify</h2></header><div class="prose">
+<p>I observed three things that differ from what the documentation describes.</p>
+<ul>
+<li>A rescan ran in the planned switches too. The docs say a planned switch may continue without a rescan and add that a rescan may still happen. Both runs were the second case.</li>
+<li>The CLI initialization succeeded with four of the six roles in the docs. I did not check whether the other two are needed when the agent is installed with access keys.</li>
+<li><code>lifeCycle.lastSnapshotDateTime</code> of the source server was empty during the whole test. The snapshot times had to come from other commands.</li>
+</ul>
+<p>Right after the standby instance booted, the agent log held one error that the instance ID had changed and one that <code>DescribeRecoveryInstances</code> was not permitted. The replication continued normally afterwards.</p>
+<p>Some items were left unverified.</p>
+<ul>
+<li>The rescan time of volumes of hundreds of GiB or more. The volumes in this test add up to 20 GiB.</li>
+<li>Windows instances. The docs say that instances using EC2Launch v1 need a preparation step before a switch.</li>
+<li>A data volume whose standby AZ differs from that of the root volume. The docs say such a volume is not replicated after the switch.</li>
+<li>A real AZ failure and a real Region failure, and the failback from Tokyo to Seoul.</li>
+</ul>
+</div></section>
+
+<section class="sec" id="en-s9"><header class="sec-head"><p class="eyebrow">08</p><h2>Cleaning up, the cost, and when to apply it</h2></header><div class="prose">
+<p>After the test I disconnected and deleted the source server and then removed the rest. The replication configuration template cannot be deleted while job records remain, so I deleted the jobs first. I also checked for and deleted the conversion volumes and snapshots left in Tokyo.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>aws drs disconnect-source-server --region ap-northeast-1 --source-server-id s-1234567890abcdef0
+aws drs delete-source-server --region ap-northeast-1 --source-server-id s-1234567890abcdef0
+aws drs delete-job --region ap-northeast-1 --job-id drsjob-1234567890abcdef0        # for each job
+aws drs delete-replication-configuration-template --region ap-northeast-1 \
+  --replication-configuration-template-id rct-1234567890abcdef0
+
+aws ec2 terminate-instances --instance-ids i-0aaaaaaaaaaaaaaaa i-0bbbbbbbbbbbbbbbb
+aws ec2 delete-volume --volume-id vol-0aaaaaaaaaaaaaaaa    # deleted by hand, DeleteOnTermination is false
+aws ec2 delete-volume --volume-id vol-0bbbbbbbbbbbbbbbb</code></pre></div>
+<p>The DRS price does not change with Multi-AZ volumes. The rate in the Tokyo Region is 0.028 USD per source server per hour, and the <a href="https://aws.amazon.com/ko/disaster-recovery/pricing/" target="_blank" rel="noopener">pricing page</a> says that drills and recovery launches are included in it. The staging resources are billed separately.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>In this test</th><th>Monthly cost (calculated)</th></tr>
+</thead>
+<tbody>
+<tr><td>DRS replication</td><td>1 source server</td><td class="num">20.44 USD</td></tr>
+<tr><td>Replication server</td><td>1 t3.small (shared by several source servers)</td><td class="num">19.86 USD</td></tr>
+<tr><td>Staging volumes</td><td>Two magnetic volumes of 10 GiB</td><td class="num">1.60 USD</td></tr>
+<tr><td>Snapshots</td><td>Depends on the amount of change</td><td>Not calculated</td></tr>
+<tr><td>Multi-AZ volumes in Seoul</td><td>Two gp3 volumes of 10 GiB, twice the single-AZ price</td><td class="num">3.65 USD</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 4.</b> Monthly cost by component, calculated from the Tokyo and Seoul Region rates of December 2, 2026, times 730 hours. NAT gateways and inter-Region data transfer are left out</p>
+<p>For a workload that has to cover both an AZ failure and a Region failure, this setup is worth using. You do not set DRS up again each time the instance moves to another AZ, and the added cost is about the Multi-AZ price difference of the volumes and the standby instance. When you apply it, put three things in the plan.</p>
+<ul>
+<li>Make the root volume Multi-AZ as well, and prepare the standby instance in advance with the same root volume and the same instance profile. An instance where only the data volumes were changed to Multi-AZ does not qualify.</li>
+<li>Reflect in your recovery objectives that for a few minutes after an AZ switch the recovery point in the recovery Region is before the switch. Larger volumes rescan longer, so measure with the size you will run.</li>
+<li>After a switch, check the time of the new snapshot instead of the state value, and then read the data in a drill.</li>
+</ul>
+<p>If you do not need to cover a Region failure, or the application already replicates to another Region, Multi-AZ volumes alone are enough. Conversely, if the Region recovery point has to stay within seconds even right after an AZ switch, this setup could not meet that.</p>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://aws.amazon.com/ko/about-aws/whats-new/2026/11/aws-drs-supports-ebs-multi-az/" target="_blank" rel="noopener">AWS Elastic Disaster Recovery now supports Amazon EBS multi-AZ volumes</a></td><td class="nowrap"><span class="l-ko">What's New</span><span class="l-en">What's New</span></td><td class="nowrap num">2026-12-02</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://docs.aws.amazon.com/drs/latest/userguide/ebs-multi-az.html" target="_blank" rel="noopener">Continuing replication after an Amazon EBS Multi-AZ volume failover (AWS DRS User Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-02</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://docs.aws.amazon.com/drs/latest/userguide/ebs-multi-az-requirements.html" target="_blank" rel="noopener">Requirements for Amazon EBS Multi-AZ volumes (AWS DRS User Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-02</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://docs.aws.amazon.com/drs/latest/userguide/ebs-multi-az-how-it-works.html" target="_blank" rel="noopener">Understanding what happens after a failover (AWS DRS User Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-02</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://docs.aws.amazon.com/drs/latest/userguide/ebs-multi-az-failing-over.html" target="_blank" rel="noopener">Failing over and checking the source server (AWS DRS User Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-02</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://docs.aws.amazon.com/drs/latest/userguide/getting-started-initializing.html" target="_blank" rel="noopener">Initializing AWS Elastic Disaster Recovery (AWS DRS User Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-02</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://docs.aws.amazon.com/drs/latest/userguide/Network-Requirements.html" target="_blank" rel="noopener">Network requirements (AWS DRS User Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-02</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://docs.aws.amazon.com/ebs/latest/userguide/ebs-multi-az-volumes.html" target="_blank" rel="noopener">Amazon EBS multi-AZ volumes (Amazon EBS User Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-02</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://aws.amazon.com/ko/disaster-recovery/pricing/" target="_blank" rel="noopener">AWS Elastic Disaster Recovery pricing</a></td><td class="nowrap"><span class="l-ko">요금 페이지</span><span class="l-en">Pricing page</span></td><td class="nowrap num">2026-12-02</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://whchoi98.github.io/docs/techblog/aws-core/amazon-ebs-multi-az-volumes/" target="_blank" rel="noopener">Amazon EBS Multi-AZ Volumes (이 블로그의 앞선 글)</a></td><td class="nowrap"><span class="l-ko">이 블로그</span><span class="l-en">This blog</span></td><td class="nowrap num">2026-12-02</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">이 글의 수치는 2026년 12월 2일(한국 시간) 한 계정에서 서울 리전(ap-northeast-2)을 소스로, 도쿄 리전(ap-northeast-1)을 복구 리전으로 직접 테스트한 결과입니다. 소스와 대기 인스턴스는 m7i.large(Amazon Linux 2023, kernel 6.1)이고 볼륨은 gp3 Multi-AZ 10GiB 두 개입니다. 복제 서버는 t3.small, AWS Replication Agent는 6.47.24, AWS CLI는 2.43.0입니다. 본문의 시각은 UTC이고 DRS 상태는 5초 간격으로 조회했으므로 상태가 바뀐 시점에는 5초 안팎의 오차가 있습니다. AZ 전환은 계획한 전환 2회와 갑작스러운 전환 1회, 드릴은 2회이며 반복 횟수가 적어 값의 범위는 더 넓을 수 있습니다. 재스캔 시간은 볼륨 크기에 따라 달라집니다. AZ 장애와 리전 장애는 재현하지 못했고 전환은 모두 정상 상태에서 호출했습니다. 요금은 같은 날 Price List API로 조회한 도쿄 리전 단가이고 월 요금은 계산값입니다. AWS의 설명은 같은 날 확인한 What's New 게시물과 DRS, EBS 사용 설명서를 기준으로 합니다.</span><span class="l-en">The figures in this post come from my own test in one account on December 2, 2026 (Korea time), with the Seoul Region (ap-northeast-2) as the source and the Tokyo Region (ap-northeast-1) as the recovery Region. The source and standby instances were m7i.large (Amazon Linux 2023, kernel 6.1), the volumes two 10 GiB gp3 Multi-AZ volumes, the replication server a t3.small, the AWS Replication Agent 6.47.24 and the AWS CLI 2.43.0. Times in the text are UTC, and the DRS state was polled every 5 seconds, so the time of a state change is accurate to about 5 seconds. There were two planned switches, one abrupt switch and two drills; with so few runs the real range can be wider. Rescan time depends on the volume size. I could not reproduce an AZ failure or a Region failure; every switch was called in a healthy state. Prices are the Tokyo Region rates read from the Price List API on the same day, and monthly costs are calculated. Statements about AWS follow the What's New post and the DRS and EBS User Guides as read on the same day.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
