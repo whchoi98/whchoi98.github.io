@@ -1,0 +1,710 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Amazon Athena powered by DuckDB의 성능과 비용</title>
+<meta name="description" content="DuckDB 엔진으로 옮기면 비용은 데이터 크기와 관계없이 줄고 속도는 테라바이트 규모에서만 빨라집니다. Amazon Athena의 두 엔진을 도쿄 리전에서 같은 테이블과 같은 SQL로 직접 비교한 결과입니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/data-analytics/amazon-athena-powered-by-duckdb/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --good-bg:#e4f2ea; --warn-bg:#f7eedb; --bad-bg:#f8e5e3;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+.eyebrow{margin:0;font-family:var(--f-data);font-size:12px;letter-spacing:.04em;color:var(--muted)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:0;color:var(--muted);font-size:13.5px}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 언어 이름과 복사 버튼이 있는 상자 */
+.snippet{border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden;min-width:0}
+.snippet-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px 6px 14px;background:var(--soft);border-bottom:1px solid var(--line)}
+.snippet-bar .lang{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent}
+button.copy{font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);cursor:pointer}
+button.copy:hover{border-color:var(--accent);color:var(--accent)}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:var(--good);color:var(--good)}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;white-space:nowrap;line-height:1.6}
+.pill.good{background:var(--good-bg);color:var(--good)}
+.pill.warn{background:var(--warn-bg);color:var(--warn)}
+.pill.bad{background:var(--bad-bg);color:var(--bad)}
+.pill.info{background:var(--soft);color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-03</span><span class="l-en">Published 2026-12-03</span></span><span>Data Analytics</span><span><span class="l-ko">읽는 시간 11분</span><span class="l-en">11 min read</span></span><span class="wide basis"><span class="l-ko">직접 테스트: 도쿄 리전, TPC-H에서 가져온 쿼리 22개, 10GB와 100GB는 5회 실행, 3TB는 1회 실행</span><span class="l-en">Tested first-hand: Tokyo Region, 22 queries derived from TPC-H, 5 runs at 10GB and 100GB, 1 run at 3TB</span></span></div>
+<h1><span class="l-ko">Amazon Athena powered by DuckDB의 성능과 비용</span><span class="l-en">Performance and Cost of Amazon Athena powered by DuckDB</span></h1>
+<p class="thesis"><span class="l-ko">DuckDB 엔진으로 옮기면 요금의 기준이 스캔한 데이터에서 쿼리가 사용한 연산 시간으로 바뀌어 비용은 데이터 크기와 관계없이 줄지만 속도는 데이터가 클 때만 빨라집니다. 도쿄 리전에서 같은 Parquet 테이블과 같은 SQL 22개를 엔진 버전 3과 DuckDB 엔진에 실행해 직접 비교해 보았습니다. 비용은 세 규모 모두에서 60% 넘게 줄었습니다. 속도는 가장 큰 규모에서만 합계 기준 2.9배 빨랐고 그보다 작은 두 규모에서는 엔진 버전 3이 빠르거나 비슷했습니다. 가장 큰 규모는 한 번만 실행했고 AWS Glue 열 통계가 없는 테이블에서 나온 결과입니다.</span><span class="l-en">Moving to the DuckDB engine changes the billing basis from data scanned to the compute time a query uses, so the cost falls at every data size while speed improves only when the data is large. I ran the same 22 SQL texts on the same Parquet tables on engine version 3 and on the DuckDB engine in the Tokyo Region and compared them myself. Cost fell by more than 60% at all three scales. Speed was 2.9x faster in total only at the largest scale, and at the two smaller scales engine version 3 was faster or about the same. The largest scale was run only once, on tables without AWS Glue column statistics.</span></p>
+<div class="tags"><span>#Amazon Athena</span><span>#DuckDB</span><span>#Athena engine version 3</span><span>#DPU</span><span>#TPC-H</span><span>#Parquet</span></div>
+<ul class="facts"><li><span class="l-ko"><b>비용</b>: 세 규모 모두에서 60% 넘게 줄었습니다. 테이블을 ZSTD로 압축했을 때는 절감 폭이 56%로 좁아졌습니다.</span><span class="l-en"><b>Cost</b>: It fell by more than 60% at all three scales. With the tables compressed with ZSTD the saving narrowed to 56%.</span></li><li><span class="l-ko"><b>속도</b>: 테라바이트 규모의 조인과 하위 쿼리 집계만 빨라졌습니다. 그보다 작은 데이터에서는 엔진 버전 3이 빠르거나 비슷했습니다.</span><span class="l-en"><b>Speed</b>: Only joins and subquery aggregations at terabyte scale got faster. On smaller data engine version 3 was faster or about the same.</span></li><li><span class="l-ko"><b>DPU</b>: Athena가 쿼리에 배정하는 DPU 수가 비용을 좌우했습니다. 작은 데이터에서는 워크그룹의 DPU 상한을 낮추면 비용이 더 줄었습니다.</span><span class="l-en"><b>DPU</b>: The number of DPUs that Athena gives a query drove the cost. On small data a lower DPU cap in the workgroup lowered the cost further.</span></li><li><span class="l-ko"><b>결과</b>: 금액 열의 평균과 정수 나눗셈은 두 엔진의 결과가 달랐습니다. 옮기기 전에 결과 행을 비교해야 합니다.</span><span class="l-en"><b>Results</b>: The average of a money column and integer division returned different results on the two engines. Compare the result rows before moving.</span></li><li><span class="l-ko"><b>조건</b>: 프리뷰 기간의 도쿄 리전에서 측정했고 가장 큰 규모는 한 번만 실행했습니다. 비용은 API 통계로 계산한 값입니다.</span><span class="l-en"><b>Conditions</b>: Measured in the Tokyo Region during the preview, with the largest scale run only once. Cost is calculated from the API statistics.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">요금의 기준이 스캔한 데이터에서 사용한 연산 시간으로 바뀝니다</a><a href="#ko-s2">같은 테이블과 같은 SQL로 두 엔진을 비교한 방법</a><a href="#ko-s3">속도는 가장 큰 규모의 일부 쿼리에서만 빨라졌습니다</a><a href="#ko-s4">비용은 세 규모 모두에서 절반 아래였습니다</a><a href="#ko-s5">DuckDB 엔진의 비용은 Athena가 정한 DPU 수가 좌우했습니다</a><a href="#ko-s6">두 엔진의 결과가 달랐던 쿼리와 확인하지 못한 항목</a><a href="#ko-s7">쿼리 유형과 데이터 크기로 정리한 엔진 선택</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">The billing basis changes from data scanned to compute time used</a><a href="#en-s2">How I compared the two engines with the same tables and the same SQL</a><a href="#en-s3">Only some queries at the largest scale got faster</a><a href="#en-s4">Cost was less than half at all three scales</a><a href="#en-s5">The number of DPUs that Athena chose drove the cost of the DuckDB engine</a><a href="#en-s6">Queries where the two engines returned different results, and what I could not check</a><a href="#en-s7">Choosing the engine by query type and data size</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>요금의 기준이 스캔한 데이터에서 사용한 연산 시간으로 바뀝니다</h2></header><div class="prose">
+<p>AWS는 2026년 12월 1일에 Amazon Athena의 새 쿼리 엔진인 DuckDB 엔진을 프리뷰로 발표했습니다. <a href="https://aws.amazon.com/about-aws/whats-new/2026/12/amazon-athena-now-powered-by-duckdb/" target="_blank" rel="noopener">발표문</a>은 큰 데이터에서 기존 엔진 버전 3보다 쿼리가 최대 2배 빠르고 비용이 최대 50% 적다고 소개합니다.</p>
+<p>DuckDB 엔진으로 옮기면 쿼리 요금을 계산하는 기준부터 달라집니다. 두 엔진을 직접 비교해 보니 이 변화로 비용은 데이터 크기와 관계없이 줄었습니다. 속도는 그렇지 않았습니다. 테라바이트 규모에서는 DuckDB 엔진이 빨랐고 그보다 작은 데이터에서는 엔진 버전 3이 빨랐습니다. 응답 시간이 중요한 작은 쿼리와 비용이 중요한 큰 쿼리는 따로 판단해야 합니다.</p>
+<p>엔진 버전 3은 쿼리가 스캔한 데이터의 양으로 요금을 계산합니다. 그래서 비용을 줄이는 방법은 스캔을 줄이는 것이었습니다. 파티션을 나누고 Parquet 같은 열 형식으로 저장하고 압축률을 높였습니다. 조인이 많아 오래 걸리는 쿼리도 읽은 데이터가 같으면 요금이 같았습니다.</p>
+<p>DuckDB 엔진은 쿼리가 사용한 연산 시간으로 요금을 계산합니다. 단위는 DPU(Data Processing Unit) 시간입니다. DPU는 쿼리를 처리하는 CPU와 메모리를 묶은 단위입니다. 쿼리에 DPU를 몇 개 쓸지는 Athena가 쿼리마다 정하고 사용자는 워크그룹에서 상한과 하한만 지정합니다. 같은 데이터를 읽어도 오래 계산하는 쿼리는 요금이 늘고 많이 읽고 짧게 끝나는 쿼리는 요금이 줄어듭니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-athena-powered-by-duckdb-assets/fig01-setup.png" alt="전체 시험 구성. 측정 클라이언트가 같은 SQL 22개를 엔진 버전 3 워크그룹과 DuckDB 워크그룹에 보내고 두 엔진이 AWS Glue Data Catalog의 같은 테이블 정의로 Amazon S3의 Parquet 파일을 읽는 구조" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 전체 시험 구성. 두 워크그룹이 같은 Parquet 테이블을 조회하고 과금 기준만 다릅니다</figcaption></figure>
+<p>발표문의 수치에는 "큰 데이터"와 "최대"라는 조건이 붙어 있고 측정 방법은 나와 있지 않습니다. 남은 것은 데이터가 얼마나 커야 빨라지는지와 어떤 쿼리에서 비용이 줄고 어떤 쿼리에서 늘어나는지입니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>같은 테이블과 같은 SQL로 두 엔진을 비교한 방법</h2></header><div class="prose">
+<p>데이터는 AWS가 <a href="https://github.com/awslabs/amazon-redshift-utils/tree/master/src/CloudDataWarehouseBenchmark/Cloud-DWB-Derived-from-TPCH" target="_blank" rel="noopener">공개 S3 버킷에 올려 둔 TPC-H 텍스트 데이터</a>를 사용했습니다. 10GB, 100GB, 3TB 세 규모를 엔진 버전 3의 CTAS(<code>CREATE TABLE AS SELECT</code>)로 읽어 도쿄 리전 버킷에 Parquet(SNAPPY 압축)로 변환했습니다. 테이블 8개는 파티션 없이 만들었고 AWS Glue 열 통계는 만들지 않았습니다. 변환 뒤에 두 엔진에서 테이블별 행 수를 세어 TPC-H 규격의 행 수와 같은지 확인했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>create table adb_tpch_sf100.lineitem
+with (format = 'PARQUET', write_compression = 'SNAPPY',
+      external_location = 's3://athena-duckdb-lab-&lt;account-id&gt;-apne1/tpch/sf100/lineitem/')
+as select l_orderkey, l_partkey, l_suppkey, l_linenumber, l_quantity, l_extendedprice,
+          l_discount, l_tax, l_returnflag, l_linestatus, l_shipdate, l_commitdate,
+          l_receiptdate, l_shipinstruct, l_shipmode, l_comment
+from adb_src.sf100_lineitem</code></pre></div>
+<p>워크그룹은 엔진마다 하나씩 만들었습니다. DuckDB 워크그룹은 엔진 이름만 지정하고 나머지는 기본값으로 두었습니다. 기본값에서는 Athena가 쿼리마다 DPU 수를 정하고 결과는 Athena가 관리하는 저장소(managed query results)에 보관됩니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 엔진 버전 3 워크그룹: 결과를 내 버킷에 저장
+aws athena create-work-group --name adb-lab-v3 --region ap-northeast-1 \
+  --configuration '{"EngineVersion":{"SelectedEngineVersion":"Athena engine version 3"},
+    "ResultConfiguration":{"OutputLocation":"s3://athena-duckdb-lab-&lt;account-id&gt;-apne1/results/v3/"},
+    "EnforceWorkGroupConfiguration":true,"PublishCloudWatchMetricsEnabled":true}'
+
+# DuckDB 워크그룹: 엔진만 지정
+aws athena create-work-group --name adb-lab-duckdb --region ap-northeast-1 \
+  --configuration '{"EngineVersion":{"SelectedEngineVersion":"DuckDB"}}'</code></pre></div>
+<p>쿼리는 <a href="https://www.tpc.org/tpch/" target="_blank" rel="noopener">TPC-H</a>의 22개 쿼리에 규격의 검증용 매개변수를 넣어 사용했습니다. 날짜 연산은 계산한 날짜 값으로 바꿔 적어 두 엔진에 같은 SQL 문장을 보냈습니다. 엔진마다 Q1부터 Q22까지 한 번에 하나씩 순서대로 실행했고 두 엔진의 실행은 같은 시간에 진행했습니다. 10GB와 100GB는 5회, 3TB는 비용 때문에 1회 실행했습니다. 아래에서는 이 실행을 본 측정이라고 부릅니다. 이 글의 수치는 TPC-H에서 가져온 데이터와 쿼리로 한 비교이고 TPC-H 공식 결과와 비교할 수 없습니다.</p>
+<p>속도는 <code>GetQueryExecution</code>이 돌려주는 전체 실행 시간(<code>TotalExecutionTimeInMillis</code>)으로 비교했습니다. 대기, 계획, 실행, 결과 처리 시간이 모두 들어간 값이고 Athena가 기록한 시간이어서 클라이언트의 위치는 영향을 주지 않습니다. 비용은 청구서가 아닌 같은 응답의 통계로 계산했습니다. 엔진 버전 3은 스캔한 바이트(<code>DataScannedInBytes</code>)를 MB 단위로 올림하고 최소 10MB를 적용해 1TB당 5.00달러를 곱했습니다. DuckDB 엔진은 DPU 사용 시간(<code>DpuConsumedInMillis</code>)에 DPU 시간당 0.35달러를 곱했습니다. 두 단가는 2026년 12월 3일에 AWS Price List API에서 조회한 도쿄 리전 값입니다. <a href="https://aws.amazon.com/athena/pricing/" target="_blank" rel="noopener">요금 페이지</a>는 1 DPU를 보통 4 vCPU와 메모리 16GB로 설명합니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>// 엔진 버전 3, 10GB의 Q5
+"Statistics": {
+  "DataScannedInBytes": 843951569,
+  "EngineExecutionTimeInMillis": 2234,
+  "QueryPlanningTimeInMillis": 452,
+  "QueryQueueTimeInMillis": 57,
+  "TotalExecutionTimeInMillis": 2370
+}
+
+// DuckDB 엔진, 같은 쿼리
+"EngineConfiguration": { "Classifications": [ { "Name": "athena-execution-properties",
+  "Properties": { "max-dpu-count": "124", "min-dpu-count": "0.25" } } ] },
+"Statistics": {
+  "DataScannedInBytes": 6947375,
+  "DpuConsumedInMillis": 51112,
+  "DpuCount": 20.0,
+  "EngineExecutionTimeInMillis": 3563,
+  "QueryPlanningTimeInMillis": 598,
+  "QueryQueueTimeInMillis": 114,
+  "TotalExecutionTimeInMillis": 3807
+}</code></pre></div>
+<p>이 응답으로 계산하면 엔진 버전 3은 805MB를 스캔해 0.00384달러, DuckDB 엔진은 51.1 DPU초를 사용해 0.00497달러입니다. <code>DpuCount</code>는 쿼리가 실행되는 동안 동시에 사용한 DPU의 최대값이고 <code>DpuConsumedInMillis</code>는 사용량의 합계입니다.</p>
+<p>설치되어 있던 AWS CLI 2.42.1은 응답에서 DPU 필드를 보여 주지 않았습니다. <a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-access.html" target="_blank" rel="noopener">사용 설명서</a>도 2026년 12월 1일 전에 나온 CLI와 SDK에는 새 매개변수와 새 API가 없다고 안내합니다. 그래서 Athena API를 SigV4 서명으로 직접 호출해 응답을 그대로 저장했습니다. DPU 통계는 쿼리가 끝난 직후에는 비어 있었고 2분쯤 뒤에 다시 조회하면 채워져 있었습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>속도는 가장 큰 규모의 일부 쿼리에서만 빨라졌습니다</h2></header><div class="prose">
+<p>DuckDB 엔진은 3TB에서만 엔진 버전 3보다 빨랐습니다. 10GB에서는 두 엔진이 비슷했고 100GB에서는 엔진 버전 3이 빨랐습니다. 표 1은 쿼리마다 구한 실행 시간을 22개 더한 값입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>규모</th><th>엔진 버전 3 (초)</th><th>DuckDB 엔진 (초)</th><th>속도 배율</th><th>쿼리별 기하평균</th><th>쿼리별 범위</th><th>2배 이상 빠른 쿼리</th><th>빨라진 쿼리</th><th>느려진 쿼리</th></tr>
+</thead>
+<tbody>
+<tr><td>10GB</td><td class="num">52.1</td><td class="num">54.1</td><td class="num">0.96</td><td class="num">0.99</td><td class="num">0.55~1.74</td><td class="num">0</td><td class="num">11</td><td class="num">11</td></tr>
+<tr><td>100GB</td><td class="num">99.5</td><td class="num">138.2</td><td class="num">0.72</td><td class="num">0.69</td><td class="num">0.39~1.48</td><td class="num">0</td><td class="num">4</td><td class="num">18</td></tr>
+<tr><td>3TB</td><td class="num">3,150.9</td><td class="num">1,101.8</td><td class="num">2.86</td><td class="num">1.15</td><td class="num">0.28~12.92</td><td class="num">6</td><td class="num">11</td><td class="num">11</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> 22개 쿼리의 실행 시간 합계와 속도 배율(엔진 버전 3의 시간 ÷ DuckDB 엔진의 시간). 10GB와 100GB는 5회 실행의 중앙값, 3TB는 1회 실행</p>
+<p>100GB에서는 22개 가운데 18개가 느려졌고 2배 넘게 빨라진 쿼리는 없었습니다. 가장 많이 느려진 쿼리는 <code>lineitem</code> 테이블 하나만 읽는 Q6으로, 1.94초가 4.93초가 됐습니다.</p>
+<p>3TB의 합계는 2.86배이지만 이 값은 쿼리 두 개가 만들었습니다. 엔진 버전 3은 Q17에 1,291초, Q18에 621초가 걸렸고 두 쿼리가 전체 시간의 61%입니다. DuckDB 엔진은 같은 쿼리를 100초와 53초에 끝냈습니다. 두 쿼리를 빼면 배율은 1.30배이고 쿼리별 기하평균은 1.15배입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ python3 scripts/bench.py run --engine v3 --scale sf3000 --runs 1 --label main --budget 30
+  run 1 q17 SUCCEEDED total=1291346ms engine=1291149ms scanned=242625219831 spent&lt;=18.22
+  run 1 q18 SUCCEEDED total=620857ms engine=620666ms scanned=149294226581 spent&lt;=18.90
+
+$ python3 scripts/bench.py run --engine duckdb --scale sf3000 --runs 1 --label main --budget 30
+  run 1 q17 SUCCEEDED total=99911ms engine=99628ms scanned=3230208403 spent&lt;=4.66
+  run 1 q18 SUCCEEDED total=52536ms engine=52291ms scanned=149294226581 spent&lt;=4.97</code></pre></div>
+<p>로그의 <code>scanned</code>는 스캔한 바이트이고 <code>spent</code>는 측정 스크립트가 그때까지 누적한 비용의 상한(달러)입니다.</p>
+<p>3TB에서도 22개 가운데 11개는 DuckDB 엔진이 느렸습니다. 2배 넘게 빨라진 6개(Q3, Q5, Q13, Q17, Q18, Q21)는 큰 테이블끼리 조인하거나 하위 쿼리로 <code>lineitem</code>을 다시 집계하는 쿼리입니다. <code>lineitem</code> 하나를 훑어 집계하는 Q1과 Q6은 엔진 버전 3이 각각 1.9배, 2.0배 빨랐습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-athena-powered-by-duckdb-assets/fig02-distribution.png" alt="규모별 쿼리 22개의 속도 배율과 비용 비율 분포. 10GB에서는 점이 속도 배율 1의 양쪽에, 100GB에서는 왼쪽에 모여 있고 3TB에서는 속도 배율 0.28에서 12.9까지 퍼져 있음. 세 규모 모두 대부분의 점이 비용 비율 0.5 아래에 있음" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 쿼리별 속도 배율과 비용 비율. 오른쪽 아래가 DuckDB 엔진이 빠르고 저렴한 영역이고 주황색 점선이 발표문의 기준입니다</figcaption></figure>
+<p>그림 2에서 10GB의 점은 세로선 1의 양쪽에, 100GB의 점은 왼쪽에 모여 있고 3TB에서만 오른쪽으로 넓게 퍼집니다. 세로 방향으로는 세 규모 모두 대부분의 점이 0.5 아래에 있습니다. 속도는 규모와 쿼리에 따라 갈렸고 비용은 거의 모든 쿼리에서 줄었다는 뜻입니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>비용은 세 규모 모두에서 절반 아래였습니다</h2></header><div class="prose">
+<p>22개 쿼리를 한 번씩 실행한 비용은 10GB와 100GB에서 64%, 3TB에서 74% 줄었습니다. 발표문의 "최대 50%"보다 큰 폭이고 데이터가 작을 때도 같았습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>규모</th><th>엔진 버전 3 스캔 (GiB)</th><th>엔진 버전 3 비용 (USD)</th><th>DuckDB DPU 시간</th><th>DuckDB 비용 (USD)</th><th>비용 비율</th><th>1달러당 쿼리 수 (엔진 버전 3)</th><th>1달러당 쿼리 수 (DuckDB)</th><th>50% 이상 저렴한 쿼리</th><th>더 비싼 쿼리</th></tr>
+</thead>
+<tbody>
+<tr><td>10GB</td><td class="num">14.2</td><td class="num">0.0694</td><td class="num">0.070</td><td class="num">0.0247</td><td class="num">0.36</td><td class="num">317.0</td><td class="num">892.1</td><td class="num">18</td><td class="num">2</td></tr>
+<tr><td>100GB</td><td class="num">158.8</td><td class="num">0.7753</td><td class="num">0.806</td><td class="num">0.2821</td><td class="num">0.36</td><td class="num">28.4</td><td class="num">78.0</td><td class="num">16</td><td class="num">1</td></tr>
+<tr><td>3TB</td><td class="num">4,948.1</td><td class="num">24.1606</td><td class="num">17.787</td><td class="num">6.2254</td><td class="num">0.26</td><td class="num">0.9</td><td class="num">3.5</td><td class="num">20</td><td class="num">0</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> 22개 쿼리를 한 번씩 실행한 비용과 1달러당 쿼리 수. API 통계에 도쿄 리전 단가를 곱한 계산값이고 청구서와 대조하지 않았습니다. 비용 비율은 DuckDB 엔진 ÷ 엔진 버전 3</p>
+<p>100GB에서 DuckDB 엔진은 39% 더 오래 걸렸지만 같은 1달러로 2.7배 많은 쿼리를 실행했습니다. 3TB에서는 더 빠르면서 1달러당 쿼리 수가 3.9배였습니다.</p>
+<p>두 요금제의 손익분기는 단가에서 나옵니다. 엔진 버전 3이 1GiB를 스캔하면 0.0049달러입니다. DuckDB 엔진은 이 금액으로 50.2 DPU초를 사용합니다. 스캔한 1GiB당 DPU 사용량이 이보다 적으면 DuckDB 엔진이 저렴합니다. 측정한 쿼리의 중앙값은 10GB에서 3.7 DPU초, 100GB에서 16.6 DPU초, 3TB에서 12.7 DPU초였습니다.</p>
+<p>DuckDB 엔진이 더 비쌌던 쿼리는 66개 가운데 3개입니다. 10GB의 Q5와 Q8, 100GB의 Q16이고 비용은 1.29배에서 1.75배였습니다. 세 쿼리 모두 스캔량이 작은데 Athena가 12 DPU에서 24 DPU를 배정한 경우입니다. 반대로 많이 읽고 짧게 끝나는 쿼리는 차이가 큽니다. 3TB의 Q15는 엔진 버전 3에서 480GiB를 스캔해 2.34달러였고 DuckDB 엔진에서는 0.20달러였습니다.</p>
+<p>두 엔진의 비용 차이는 Parquet 파일을 어떻게 압축했는지에 따라 달라집니다. 엔진 버전 3은 스캔한 바이트로 요금을 계산하므로 같은 데이터를 더 작게 압축하면 요금도 줄어듭니다. 이 차이를 확인하려고 100GB 테이블을 ZSTD로 다시 만들어 22개 쿼리를 3회씩 실행했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>압축 (100GB)</th><th>Parquet 크기 (GiB)</th><th>엔진 버전 3 스캔 (GiB)</th><th>엔진 버전 3 비용 (USD)</th><th>DuckDB 비용 (USD)</th><th>비용 비율</th><th>엔진 버전 3 시간 (초)</th><th>DuckDB 시간 (초)</th></tr>
+</thead>
+<tbody>
+<tr><td>SNAPPY (본 측정)</td><td class="num">35.35</td><td class="num">158.8</td><td class="num">0.7753</td><td class="num">0.2821</td><td class="num">0.36</td><td class="num">99.5</td><td class="num">138.2</td></tr>
+<tr><td>ZSTD</td><td class="num">23.15</td><td class="num">97.5</td><td class="num">0.4760</td><td class="num">0.2076</td><td class="num">0.44</td><td class="num">119.7</td><td class="num">131.5</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> 100GB 테이블을 SNAPPY와 ZSTD로 압축했을 때 22개 쿼리의 비용과 시간. SNAPPY는 본 측정 5회, ZSTD는 3회 실행이고 비용 비율은 DuckDB 엔진 ÷ 엔진 버전 3</p>
+<p>ZSTD 테이블은 Parquet 크기가 35% 작았고 엔진 버전 3의 비용은 39% 줄었습니다. DuckDB 엔진의 비용도 26% 줄었습니다. 22개 가운데 13개 쿼리가 SNAPPY 테이블에서보다 적은 DPU를 받았습니다. 본 측정의 100GB에서 한 번도 없던 1 DPU 실행도 Q2, Q11, Q22에서 나왔습니다. 사용 설명서는 워커 구성이 SQL 문, 쿼리가 읽는 데이터, Athena가 고른 연산 크기에 따라 정해진다고 설명하고 크기를 고르는 기준은 밝히지 않습니다. 이 결과를 보면 읽을 파일의 크기가 그 기준에 들어가는 것으로 추정합니다.</p>
+<p>두 엔진의 비용 차이는 64%에서 56%로 좁아졌습니다. 지금 쓰는 테이블이 ZSTD처럼 압축률이 높은 방식이라면 엔진을 옮겨 줄어드는 비용의 폭은 표 2보다 작습니다. 엔진 버전 3의 합계 시간은 같은 SNAPPY 파일로 다시 측정했을 때도 13%까지 달라졌습니다. ZSTD 테이블에서 20% 늘어난 시간이 압축 때문인지는 구분하지 못했습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>DuckDB 엔진의 비용은 Athena가 정한 DPU 수가 좌우했습니다</h2></header><div class="prose">
+<p>DuckDB 엔진에서 같은 쿼리의 비용은 Athena가 그 실행에 배정한 DPU 수에 따라 달라졌습니다. DPU를 많이 받은 실행이 그만큼 빨리 끝나지는 않았습니다. 표 4는 본 측정에서 쿼리가 받은 DPU 수(<code>DpuCount</code>)의 분포입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>쿼리가 받은 DPU 수</th><th>10GB (실행 수)</th><th>100GB (실행 수)</th><th>3TB (실행 수)</th></tr>
+</thead>
+<tbody>
+<tr><td>1 DPU</td><td class="num">75</td><td class="num">0</td><td class="num">0</td></tr>
+<tr><td>4 DPU</td><td class="num">15</td><td class="num">45</td><td class="num">0</td></tr>
+<tr><td>8~28 DPU</td><td class="num">20</td><td class="num">14</td><td class="num">0</td></tr>
+<tr><td>32~56 DPU</td><td class="num">0</td><td class="num">30</td><td class="num">0</td></tr>
+<tr><td>60 DPU</td><td class="num">0</td><td class="num">21</td><td class="num">22</td></tr>
+<tr><td>합계</td><td class="num">110</td><td class="num">110</td><td class="num">22</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 4.</b> 본 측정에서 쿼리가 받은 DPU 수의 분포. DPU 상한을 지정하지 않은 워크그룹</p>
+<p>10GB에서는 대부분의 실행이 1 DPU였고 3TB에서는 22개 쿼리가 모두 도쿄 리전의 최대값인 60 DPU를 받았습니다. <a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-query-execution.html" target="_blank" rel="noopener">문서</a>에 따르면 워커 하나는 4 DPU까지 사용하고 그보다 큰 크기에서는 4 DPU짜리 워커가 더해져 여러 워커가 쿼리를 나눠 처리합니다.</p>
+<p>100GB에서는 같은 쿼리가 실행마다 다른 크기를 받았습니다. 22개 가운데 10개 쿼리는 5회 중 일부가 워커 하나로, 나머지가 여러 워커로 실행됐습니다. Q21은 워커 하나일 때 8.38초, 60 DPU일 때 9.25초였고 비용은 13.9배였습니다. 10개 쿼리에서 여러 워커로 실행한 쪽의 시간은 워커 하나의 0.92배에서 1.55배였고 비용은 4.6배에서 13.9배였습니다. 원인은 확인하지 못했습니다. 문서에는 추가 워커가 제때 준비되지 않으면 쿼리가 워커 하나로 실행될 수 있다는 설명이 있습니다. 프리뷰 기간에는 같은 쿼리의 DPU 통계가 달라질 수 있다는 <a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-usage-and-costs.html" target="_blank" rel="noopener">안내</a>도 있습니다.</p>
+<p>그래서 DPU 상한(<code>max-dpu-count</code>)을 4, 16, 32로 정한 워크그룹에서 100GB를 3회씩 다시 실행했습니다. 아래는 상한을 4로 정하는 명령이고 16과 32는 값만 바꿨습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>aws athena create-work-group --name adb-lab-duckdb-dpu4 --region ap-northeast-1 \
+  --configuration '{"EngineVersion":{"SelectedEngineVersion":"DuckDB"},
+    "EngineConfiguration":{"Classifications":[{"Name":"athena-execution-properties",
+      "Properties":{"max-dpu-count":"4"}}]}}'</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>조건 (100GB)</th><th>실행 횟수</th><th>22개 쿼리 합계 (초)</th><th>비용 (USD)</th><th>DPU 시간</th><th>가장 큰 DPU 수</th></tr>
+</thead>
+<tbody>
+<tr><td>엔진 버전 3, 본 측정</td><td class="num">5</td><td class="num">99.5</td><td class="num">0.7753</td><td class="num">-</td><td class="num">-</td></tr>
+<tr><td>엔진 버전 3, 단독 실행</td><td class="num">3</td><td class="num">102.1</td><td class="num">0.7753</td><td class="num">-</td><td class="num">-</td></tr>
+<tr><td>DuckDB, 본 측정 (상한 없음)</td><td class="num">5</td><td class="num">138.2</td><td class="num">0.2821</td><td class="num">0.806</td><td class="num">60</td></tr>
+<tr><td>DuckDB, 단독 실행 (상한 없음)</td><td class="num">3</td><td class="num">135.9</td><td class="num">0.2583</td><td class="num">0.738</td><td class="num">60</td></tr>
+<tr><td>DuckDB, 상한 32 DPU</td><td class="num">3</td><td class="num">140.1</td><td class="num">0.2194</td><td class="num">0.627</td><td class="num">32</td></tr>
+<tr><td>DuckDB, 상한 16 DPU</td><td class="num">3</td><td class="num">154.9</td><td class="num">0.1532</td><td class="num">0.438</td><td class="num">16</td></tr>
+<tr><td>DuckDB, 상한 4 DPU</td><td class="num">3</td><td class="num">157.3</td><td class="num">0.0578</td><td class="num">0.165</td><td class="num">4</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 5.</b> 100GB에서 DPU 상한을 바꿔 실행한 22개 쿼리의 합계. 시간은 쿼리별 중앙값을 더한 값이고 비용은 22개를 한 번씩 실행한 금액</p>
+<p>상한을 낮출수록 비용은 줄었고 시간은 그만큼 늘지 않았습니다. 상한 4에서는 본 측정보다 합계 시간이 14% 늘고 비용이 80% 줄었습니다. 엔진 버전 3과 비교하면 58% 느리고 비용은 93% 적습니다. 상한 16은 시간이 상한 4와 비슷한데 비용은 2.7배였습니다. 쿼리별로는 방향이 갈렸습니다. 상한 4에서 Q4와 Q16은 2배 넘게 빨라졌고 Q14와 Q19는 2배 가까이 느려졌습니다. 그림 2에서 워커 하나로 실행된 쿼리(속이 빈 점)가 비용 비율이 낮은 쪽에 모여 있는 것과 같은 결과입니다.</p>
+<p>두 엔진을 같은 시간에 실행한 것이 결과를 바꿨는지도 표 5의 단독 실행 행으로 확인했습니다. 엔진을 하나씩 따로 실행한 합계는 본 측정과 3% 안에서 같았습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>두 엔진의 결과가 달랐던 쿼리와 확인하지 못한 항목</h2></header><div class="prose">
+<p>결과 행은 규모마다 22개씩 66건을 비교했고 63건이 같았습니다. 3TB의 Q3과 Q18은 정렬 기준의 값이 같은 행끼리 순서만 달랐고 행의 내용은 같았습니다. 값이 달랐던 것은 100GB의 Q22 하나입니다. Q22는 계좌 잔액이 평균보다 큰 고객을 세는 쿼리여서 두 엔진에서 평균만 따로 구해 보았습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>select avg(c_acctbal) as avg_bal, typeof(avg(c_acctbal)) as avg_type, count(*) as customers
+from customer
+where c_acctbal &gt; 0.00
+  and substr(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17')
+
+-- 엔진 버전 3
+['4998.77', 'decimal(15,2)', '3819172']
+-- DuckDB 엔진
+['4998.769056963132', 'DOUBLE', '3819172']</code></pre></div>
+<p>금액 열의 평균을 조건에 쓰는 쿼리는 엔진을 바꾸기 전에 결과를 비교해야 합니다. 엔진 버전 3은 <code>decimal(15,2)</code> 열의 평균을 같은 자릿수로 반올림하고 DuckDB 엔진은 <code>DOUBLE</code>로 돌려줍니다. 잔액이 정확히 4,998.77인 고객은 DuckDB 엔진에서만 평균보다 큰 고객이 됩니다. Q22의 결과도 고객 1명과 잔액 4,998.77만큼 차이 났습니다.</p>
+<p>SQL 방언도 다릅니다. <code>select 5/2</code>는 엔진 버전 3에서 2, DuckDB 엔진에서 2.5입니다. Athena는 두 엔진 사이에서 SQL을 변환하지 않으므로 쿼리를 그대로 옮기면 오류 없이 다른 값이 나올 수 있습니다.</p>
+<p>문서와 다르게 동작했거나 문서에 없던 점도 있었습니다.</p>
+<ul>
+<li><a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-glue-catalog.html" target="_blank" rel="noopener">문서</a>는 DuckDB 엔진이 다른 리전의 S3 버킷을 읽지 못한다고 안내합니다. 하지만 버지니아 북부 리전의 공개 버킷에 있는 25행짜리 텍스트 테이블은 도쿄의 DuckDB 워크그룹에서 조회됐습니다. 큰 테이블은 시도하지 않았습니다.</li>
+<li>DuckDB 엔진의 <code>DataScannedInBytes</code>는 엔진 버전 3의 값과 같은 기준으로 비교할 수 없었습니다. 3TB의 Q3은 엔진 버전 3이 224.7GiB, DuckDB 엔진이 1.8GiB였고 Q20은 281.2GiB와 1,182.4GiB였습니다.</li>
+</ul>
+<p>아래 항목은 확인하지 못했습니다.</p>
+<ul>
+<li>3TB는 1회만 실행했습니다. 100GB에서 같은 쿼리의 DPU 수가 실행마다 달랐으므로 3TB의 쿼리별 값도 다시 실행하면 달라질 수 있습니다.</li>
+<li>3TB에서는 AWS Glue 열 통계를 만든 테이블, ZSTD로 압축한 테이블, DPU 상한을 바꾼 워크그룹으로 측정하지 않았습니다. 100GB에서는 열 통계를 만들어도 두 엔진의 합계 시간이 줄지 않았습니다. 엔진 버전 3은 통계가 없을 때 99.5초, 있을 때 112.1초였고 DuckDB 엔진은 138.2초와 138.4초였습니다. 3TB의 Q17과 Q18에서 엔진 버전 3이 통계로 얼마나 빨라지는지는 확인하지 못했습니다.</li>
+<li>여러 쿼리를 동시에 실행하는 부하, 파티션 테이블, Apache Iceberg 테이블은 측정하지 않았습니다.</li>
+<li>도쿄 리전은 쿼리 하나가 받는 최대값이 60 DPU입니다. <a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-usage-and-costs.html" target="_blank" rel="noopener">문서</a>에 124 DPU로 나와 있는 리전에서는 3TB의 결과가 다를 수 있습니다.</li>
+<li>비용은 API 통계로 계산한 값이고 청구서와 대조하지 않았습니다. 프리뷰 기간이어서 동작과 요금이 바뀔 수 있습니다.</li>
+</ul>
+</div></section>
+
+<section class="sec" id="ko-s7"><header class="sec-head"><p class="eyebrow">06</p><h2>쿼리 유형과 데이터 크기로 정리한 엔진 선택</h2></header><div class="prose">
+<p>발표문의 두 수치 가운데 비용은 이 시험에서 발표보다 큰 폭으로 확인됐고 속도에는 조건이 붙었습니다. 비용은 데이터가 작아도 줄었습니다. 속도는 테라바이트 규모에서 조인과 하위 쿼리가 무거운 쿼리만 빨라졌고 나머지는 엔진 버전 3과 비슷하거나 느렸습니다. 표 6에 이 결과를 워크로드별로 옮겼습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>워크로드</th><th>시험 결과</th><th>조건</th></tr>
+</thead>
+<tbody>
+<tr><td>100GB 이하의 대화형 쿼리</td><td>엔진 버전 3이 빨랐습니다. DuckDB 엔진으로 옮기면 비용은 줄고 응답은 느려집니다</td><td>수 초의 지연을 받아들일 수 있을 때 옮깁니다</td></tr>
+<tr><td>100GB 이하의 배치 쿼리</td><td>DuckDB 엔진이 저렴했고 DPU 상한을 낮추면 더 저렴했습니다</td><td>상한이 없으면 같은 쿼리의 비용이 실행마다 달라집니다</td></tr>
+<tr><td>테라바이트 규모의 조인과 하위 쿼리 집계</td><td>DuckDB 엔진이 빠르고 저렴했습니다</td><td>1회 실행, 열 통계가 없는 테이블, 도쿄 리전의 DPU 최대값에서 나온 결과입니다</td></tr>
+<tr><td>테라바이트 규모에서 테이블 하나를 훑는 집계</td><td>비용은 DuckDB 엔진이 적었고 속도는 엔진 버전 3이 빨랐습니다</td><td>응답 시간과 비용 가운데 중요한 쪽으로 고릅니다</td></tr>
+<tr><td>스캔량이 작고 조인이 많은 쿼리</td><td>DuckDB 엔진이 더 비싼 경우가 있었습니다</td><td>스캔한 1GiB당 DPU 사용량이 손익분기를 넘는지 확인합니다</td></tr>
+<tr><td>ZSTD처럼 압축률이 높은 테이블</td><td>두 엔진 모두 비용이 줄었고 두 엔진의 비용 차이는 좁아졌습니다</td><td>지금 테이블의 압축 방식으로 엔진 버전 3의 스캔량을 다시 확인합니다</td></tr>
+<tr><td>금액 열의 평균이나 정수 나눗셈을 쓰는 쿼리</td><td>두 엔진의 결과가 달랐습니다</td><td>옮기기 전에 결과 행을 비교합니다</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 6.</b> 워크로드별 시험 결과와 조건</p>
+<p>쿼리를 하나씩 비교할 때는 워크그룹을 새로 만들지 않아도 됩니다. 설정을 강제하지 않는 엔진 버전 3 워크그룹에서는 <code>StartQueryExecution</code> 요청에 <code>EngineVersion</code>을 넣으면 그 쿼리만 DuckDB 엔진으로 실행됩니다. <a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-engine-override.html" target="_blank" rel="noopener">문서</a>가 설명하는 엔진 재정의 기능입니다. 설정을 강제하는 워크그룹에서는 문서대로 요청이 거절됐습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>// StartQueryExecution 요청 본문
+{ "QueryString": "select version() as v", "WorkGroup": "adb-lab-load", "EngineVersion": "DuckDB" }
+
+// 설정을 강제하지 않는 워크그룹 adb-lab-load: GetQueryExecution 응답과 결과 행
+"EngineVersion": { "EffectiveEngineVersion": "DuckDB", "SelectedEngineVersion": "DuckDB" }
+[['v'], ['v2.0-cyanoptera']]
+
+// 설정을 강제하는 워크그룹 adb-lab-v3
+InvalidRequestException: EngineVersion 'DuckDB' is not supported for workgroups that enforce workgroup configuration.</code></pre></div>
+<p>운영 데이터에서는 옮길 쿼리를 두 엔진에서 실행해 시간, 비용, 결과 행을 직접 비교해야 합니다. 3TB의 속도 결과는 한 번의 실행과 열 통계가 없는 테이블에서 나온 값이기 때문입니다. 비용만 보면 스캔량이 큰 쿼리부터 옮길 때 절감액이 큽니다.</p>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>The billing basis changes from data scanned to compute time used</h2></header><div class="prose">
+<p>On December 1, 2026, AWS announced a new query engine for Amazon Athena, the DuckDB engine, in preview. The <a href="https://aws.amazon.com/about-aws/whats-new/2026/12/amazon-athena-now-powered-by-duckdb/" target="_blank" rel="noopener">announcement</a> says that on large datasets queries run up to 2x faster and cost up to 50% less than on engine version 3.</p>
+<p>Moving to the DuckDB engine changes what a query is billed for. When I compared the two engines myself, that change lowered the cost at every data size. Speed did not follow. At terabyte scale the DuckDB engine was faster, and on smaller data engine version 3 was faster. Small queries where response time matters and large queries where cost matters need separate decisions.</p>
+<p>Engine version 3 bills a query for the amount of data it scans. So the way to lower the cost was to scan less. Tables were partitioned, stored in a columnar format such as Parquet, and compressed at a higher ratio. A query with many joins that ran for a long time cost the same as a short one when both read the same data.</p>
+<p>The DuckDB engine bills a query for the compute time it uses. The unit is the DPU-hour. A DPU (Data Processing Unit) is a bundle of CPU and memory that processes a query. Athena decides how many DPUs each query gets, and the user only sets an upper and a lower limit in the workgroup. For the same data read, a query that computes for a long time costs more and a query that reads a lot and finishes quickly costs less.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-athena-powered-by-duckdb-assets/fig01-setup-en.png" alt="The whole test setup. A test client sends the same 22 SQL texts to an engine version 3 workgroup and a DuckDB workgroup, and both engines read the Parquet files in Amazon S3 through the same table definitions in the AWS Glue Data Catalog" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> The whole test setup. Two workgroups query the same Parquet tables and only the billing basis differs</figcaption></figure>
+<p>The numbers in the announcement come with the conditions "large datasets" and "up to", and the announcement does not say how they were measured. What remains is how large the data has to be before queries get faster, and for which queries the cost falls and for which it rises.</p>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>How I compared the two engines with the same tables and the same SQL</h2></header><div class="prose">
+<p>The data is the <a href="https://github.com/awslabs/amazon-redshift-utils/tree/master/src/CloudDataWarehouseBenchmark/Cloud-DWB-Derived-from-TPCH" target="_blank" rel="noopener">TPC-H text data that AWS keeps in a public S3 bucket</a>. I read three scales, 10GB, 100GB and 3TB, with CTAS (<code>CREATE TABLE AS SELECT</code>) on engine version 3 and converted them to Parquet (SNAPPY compression) in a bucket in the Tokyo Region. The 8 tables have no partitions, and I did not create AWS Glue column statistics. After the conversion I counted the rows of every table on both engines and checked them against the row counts in the TPC-H specification.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>create table adb_tpch_sf100.lineitem
+with (format = 'PARQUET', write_compression = 'SNAPPY',
+      external_location = 's3://athena-duckdb-lab-&lt;account-id&gt;-apne1/tpch/sf100/lineitem/')
+as select l_orderkey, l_partkey, l_suppkey, l_linenumber, l_quantity, l_extendedprice,
+          l_discount, l_tax, l_returnflag, l_linestatus, l_shipdate, l_commitdate,
+          l_receiptdate, l_shipinstruct, l_shipmode, l_comment
+from adb_src.sf100_lineitem</code></pre></div>
+<p>I created one workgroup per engine. For the DuckDB workgroup I set only the engine name and left everything else at the default. With the defaults Athena decides the number of DPUs for each query, and results are kept in storage that Athena manages (managed query results).</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Engine version 3 workgroup: results go to my bucket
+aws athena create-work-group --name adb-lab-v3 --region ap-northeast-1 \
+  --configuration '{"EngineVersion":{"SelectedEngineVersion":"Athena engine version 3"},
+    "ResultConfiguration":{"OutputLocation":"s3://athena-duckdb-lab-&lt;account-id&gt;-apne1/results/v3/"},
+    "EnforceWorkGroupConfiguration":true,"PublishCloudWatchMetricsEnabled":true}'
+
+# DuckDB workgroup: only the engine is set
+aws athena create-work-group --name adb-lab-duckdb --region ap-northeast-1 \
+  --configuration '{"EngineVersion":{"SelectedEngineVersion":"DuckDB"}}'</code></pre></div>
+<p>The queries are the 22 queries of <a href="https://www.tpc.org/tpch/" target="_blank" rel="noopener">TPC-H</a> with the validation parameters from the specification. I wrote date arithmetic as the computed date values so that both engines received the same SQL text. Each engine ran Q1 through Q22 one at a time in order, and the two engines ran at the same time. I ran 10GB and 100GB 5 times, and 3TB once because of the cost. Below I call this the main run. The numbers in this post come from data and queries derived from TPC-H and are not comparable to published TPC-H results.</p>
+<p>I compared speed with the total execution time that <code>GetQueryExecution</code> returns (<code>TotalExecutionTimeInMillis</code>). It includes queue, planning, execution and result processing time, and Athena records it, so the location of the client has no effect. I calculated cost from the statistics in the same response, not from the bill. For engine version 3 I rounded the bytes scanned (<code>DataScannedInBytes</code>) up to the next MB, applied the 10 MB minimum and multiplied by 5.00 USD per TB. For the DuckDB engine I multiplied the DPU time used (<code>DpuConsumedInMillis</code>) by 0.35 USD per DPU-hour. Both prices are the Tokyo Region values that I got from the AWS Price List API on December 3, 2026. The <a href="https://aws.amazon.com/athena/pricing/" target="_blank" rel="noopener">pricing page</a> describes 1 DPU as typically 4 vCPU and 16 GB of memory.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>// Engine version 3, Q5 at 10GB
+"Statistics": {
+  "DataScannedInBytes": 843951569,
+  "EngineExecutionTimeInMillis": 2234,
+  "QueryPlanningTimeInMillis": 452,
+  "QueryQueueTimeInMillis": 57,
+  "TotalExecutionTimeInMillis": 2370
+}
+
+// DuckDB engine, the same query
+"EngineConfiguration": { "Classifications": [ { "Name": "athena-execution-properties",
+  "Properties": { "max-dpu-count": "124", "min-dpu-count": "0.25" } } ] },
+"Statistics": {
+  "DataScannedInBytes": 6947375,
+  "DpuConsumedInMillis": 51112,
+  "DpuCount": 20.0,
+  "EngineExecutionTimeInMillis": 3563,
+  "QueryPlanningTimeInMillis": 598,
+  "QueryQueueTimeInMillis": 114,
+  "TotalExecutionTimeInMillis": 3807
+}</code></pre></div>
+<p>Calculated from these responses, engine version 3 scanned 805 MB for 0.00384 USD and the DuckDB engine used 51.1 DPU-seconds for 0.00497 USD. <code>DpuCount</code> is the peak number of DPUs in use at the same time while the query ran, and <code>DpuConsumedInMillis</code> is the total usage.</p>
+<p>The AWS CLI 2.42.1 that was installed did not show the DPU fields in the response. The <a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-access.html" target="_blank" rel="noopener">user guide</a> also says that the CLI and SDK versions released before December 1, 2026 do not include the new parameter and the new API. So I called the Athena API directly with SigV4 signing and saved the responses as they were. The DPU statistics were empty right after a query finished and were filled in when I asked again about 2 minutes later.</p>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>Only some queries at the largest scale got faster</h2></header><div class="prose">
+<p>The DuckDB engine was faster than engine version 3 only at 3TB. At 10GB the two engines were about the same, and at 100GB engine version 3 was faster. Table 1 is the sum of the execution times of the 22 queries.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Scale</th><th>Engine version 3 (s)</th><th>DuckDB engine (s)</th><th>Speed ratio</th><th>Geometric mean per query</th><th>Range per query</th><th>Queries 2x faster or more</th><th>Faster queries</th><th>Slower queries</th></tr>
+</thead>
+<tbody>
+<tr><td>10GB</td><td class="num">52.1</td><td class="num">54.1</td><td class="num">0.96</td><td class="num">0.99</td><td class="num">0.55~1.74</td><td class="num">0</td><td class="num">11</td><td class="num">11</td></tr>
+<tr><td>100GB</td><td class="num">99.5</td><td class="num">138.2</td><td class="num">0.72</td><td class="num">0.69</td><td class="num">0.39~1.48</td><td class="num">0</td><td class="num">4</td><td class="num">18</td></tr>
+<tr><td>3TB</td><td class="num">3,150.9</td><td class="num">1,101.8</td><td class="num">2.86</td><td class="num">1.15</td><td class="num">0.28~12.92</td><td class="num">6</td><td class="num">11</td><td class="num">11</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> Sum of the execution times of the 22 queries and the speed ratio (engine version 3 time ÷ DuckDB engine time). Median of 5 runs at 10GB and 100GB, 1 run at 3TB</p>
+<p>At 100GB, 18 of the 22 queries got slower and none got more than 2x faster. The query that slowed down the most was Q6, which reads only the <code>lineitem</code> table. It went from 1.94 seconds to 4.93 seconds.</p>
+<p>The total at 3TB is 2.86x, but two queries made that number. Engine version 3 took 1,291 seconds for Q17 and 621 seconds for Q18, and the two queries are 61% of its total time. The DuckDB engine finished the same queries in 100 seconds and 53 seconds. Without the two queries the ratio is 1.30x, and the geometric mean per query is 1.15x.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ python3 scripts/bench.py run --engine v3 --scale sf3000 --runs 1 --label main --budget 30
+  run 1 q17 SUCCEEDED total=1291346ms engine=1291149ms scanned=242625219831 spent&lt;=18.22
+  run 1 q18 SUCCEEDED total=620857ms engine=620666ms scanned=149294226581 spent&lt;=18.90
+
+$ python3 scripts/bench.py run --engine duckdb --scale sf3000 --runs 1 --label main --budget 30
+  run 1 q17 SUCCEEDED total=99911ms engine=99628ms scanned=3230208403 spent&lt;=4.66
+  run 1 q18 SUCCEEDED total=52536ms engine=52291ms scanned=149294226581 spent&lt;=4.97</code></pre></div>
+<p>In the log, <code>scanned</code> is the bytes scanned and <code>spent</code> is the upper bound of the cost (USD) that the test script had accumulated up to that point.</p>
+<p>Even at 3TB the DuckDB engine was slower for 11 of the 22 queries. The 6 queries that got more than 2x faster (Q3, Q5, Q13, Q17, Q18, Q21) join large tables or aggregate <code>lineitem</code> again in a subquery. For Q1 and Q6, which scan <code>lineitem</code> alone and aggregate it, engine version 3 was 1.9x and 2.0x faster.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-athena-powered-by-duckdb-assets/fig02-distribution-en.png" alt="Distribution of the speed ratio and the cost ratio of the 22 queries at each scale. At 10GB the points sit on both sides of speed ratio 1, at 100GB they gather to its left, and at 3TB they spread from speed ratio 0.28 to 12.9. At all three scales most points are below cost ratio 0.5" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Speed ratio and cost ratio per query. The lower right is where the DuckDB engine is faster and cheaper, and the orange dotted lines are the numbers from the announcement</figcaption></figure>
+<p>In Figure 2 the points at 10GB sit on both sides of the vertical line at 1, the points at 100GB gather to its left, and only at 3TB do they spread far to the right. Vertically, most points are below 0.5 at all three scales. Speed depended on the scale and the query, and cost fell for almost every query.</p>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>Cost was less than half at all three scales</h2></header><div class="prose">
+<p>The cost of running the 22 queries once fell by 64% at 10GB and 100GB and by 74% at 3TB. That is more than the "up to 50%" in the announcement, and it held when the data was small.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Scale</th><th>Engine version 3 scanned (GiB)</th><th>Engine version 3 cost (USD)</th><th>DuckDB DPU-hours</th><th>DuckDB cost (USD)</th><th>Cost ratio</th><th>Queries per USD (engine version 3)</th><th>Queries per USD (DuckDB)</th><th>Queries 50% cheaper or more</th><th>Dearer queries</th></tr>
+</thead>
+<tbody>
+<tr><td>10GB</td><td class="num">14.2</td><td class="num">0.0694</td><td class="num">0.070</td><td class="num">0.0247</td><td class="num">0.36</td><td class="num">317.0</td><td class="num">892.1</td><td class="num">18</td><td class="num">2</td></tr>
+<tr><td>100GB</td><td class="num">158.8</td><td class="num">0.7753</td><td class="num">0.806</td><td class="num">0.2821</td><td class="num">0.36</td><td class="num">28.4</td><td class="num">78.0</td><td class="num">16</td><td class="num">1</td></tr>
+<tr><td>3TB</td><td class="num">4,948.1</td><td class="num">24.1606</td><td class="num">17.787</td><td class="num">6.2254</td><td class="num">0.26</td><td class="num">0.9</td><td class="num">3.5</td><td class="num">20</td><td class="num">0</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Cost of running the 22 queries once and queries per USD. Calculated from the API statistics and the Tokyo Region prices, not checked against the bill. The cost ratio is DuckDB engine ÷ engine version 3</p>
+<p>At 100GB the DuckDB engine took 39% longer but ran 2.7x as many queries for the same 1 USD. At 3TB it was faster and ran 3.9x as many queries per USD.</p>
+<p>The break-even point between the two pricing models follows from the prices. Scanning 1 GiB on engine version 3 costs 0.0049 USD. For that amount the DuckDB engine uses 50.2 DPU-seconds. When a query uses fewer DPU-seconds than that per GiB scanned, the DuckDB engine is cheaper. The median of the queries I measured was 3.7 DPU-seconds at 10GB, 16.6 DPU-seconds at 100GB and 12.7 DPU-seconds at 3TB.</p>
+<p>The DuckDB engine cost more for 3 of the 66 queries. They are Q5 and Q8 at 10GB and Q16 at 100GB, at 1.29x to 1.75x the cost. In all three the scan is small and Athena gave the query 12 to 24 DPUs. In the other direction, the gap is large for queries that read a lot and finish quickly. Q15 at 3TB scanned 480 GiB for 2.34 USD on engine version 3 and cost 0.20 USD on the DuckDB engine.</p>
+<p>The cost gap between the two engines depends on how the Parquet files are compressed. Engine version 3 bills by the bytes it scans, so compressing the same data into fewer bytes lowers its charge. To check this I rewrote the 100GB tables with ZSTD and ran the 22 queries 3 times.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Compression (100GB)</th><th>Parquet size (GiB)</th><th>Engine version 3 scanned (GiB)</th><th>Engine version 3 cost (USD)</th><th>DuckDB cost (USD)</th><th>Cost ratio</th><th>Engine version 3 time (s)</th><th>DuckDB time (s)</th></tr>
+</thead>
+<tbody>
+<tr><td>SNAPPY (main run)</td><td class="num">35.35</td><td class="num">158.8</td><td class="num">0.7753</td><td class="num">0.2821</td><td class="num">0.36</td><td class="num">99.5</td><td class="num">138.2</td></tr>
+<tr><td>ZSTD</td><td class="num">23.15</td><td class="num">97.5</td><td class="num">0.4760</td><td class="num">0.2076</td><td class="num">0.44</td><td class="num">119.7</td><td class="num">131.5</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> Cost and time of the 22 queries with the 100GB tables compressed with SNAPPY and with ZSTD. SNAPPY is the main run of 5 runs and ZSTD is 3 runs. The cost ratio is DuckDB engine ÷ engine version 3</p>
+<p>The ZSTD tables were 35% smaller as Parquet, and the cost on engine version 3 fell by 39%. The cost on the DuckDB engine also fell, by 26%. Of the 22 queries, 13 got fewer DPUs than on the SNAPPY tables. Executions with 1 DPU, which never occurred at 100GB in the main run, appeared for Q2, Q11 and Q22. The user guide says that whether a query runs on one worker or on several depends on the statement, the data that the query reads and the compute that Athena chooses, and it does not say how Athena chooses the size. From these results my guess is that the size of the files to read is part of that choice.</p>
+<p>The cost gap between the two engines narrowed from 64% to 56%. If your tables already use a compression with a high ratio such as ZSTD, moving engines saves less than Table 2 shows. The total time on engine version 3 varied by up to 13% when I measured the same SNAPPY files again. I could not tell whether the 20% longer time on the ZSTD tables came from the compression.</p>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>The number of DPUs that Athena chose drove the cost of the DuckDB engine</h2></header><div class="prose">
+<p>On the DuckDB engine the cost of the same query changed with the number of DPUs that Athena gave that execution. An execution that got more DPUs did not finish that much sooner. Table 4 is the distribution of the number of DPUs (<code>DpuCount</code>) that the queries got in the main run.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>DPUs given to the query</th><th>10GB (executions)</th><th>100GB (executions)</th><th>3TB (executions)</th></tr>
+</thead>
+<tbody>
+<tr><td>1 DPU</td><td class="num">75</td><td class="num">0</td><td class="num">0</td></tr>
+<tr><td>4 DPU</td><td class="num">15</td><td class="num">45</td><td class="num">0</td></tr>
+<tr><td>8~28 DPU</td><td class="num">20</td><td class="num">14</td><td class="num">0</td></tr>
+<tr><td>32~56 DPU</td><td class="num">0</td><td class="num">30</td><td class="num">0</td></tr>
+<tr><td>60 DPU</td><td class="num">0</td><td class="num">21</td><td class="num">22</td></tr>
+<tr><td>Total</td><td class="num">110</td><td class="num">110</td><td class="num">22</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 4.</b> Distribution of the number of DPUs that the queries got in the main run. Workgroup with no DPU cap</p>
+<p>At 10GB most executions ran on 1 DPU, and at 3TB all 22 queries got 60 DPUs, the largest size in the Tokyo Region. According to the <a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-query-execution.html" target="_blank" rel="noopener">documentation</a>, a single worker uses up to 4 DPUs, and larger sizes add workers of 4 DPUs each so that several workers share the query.</p>
+<p>At 100GB the same query got a different size from one run to the next. For 10 of the 22 queries, some of the 5 runs used a single worker and the others used several workers. Q21 took 8.38 seconds on a single worker and 9.25 seconds on 60 DPUs, at 13.9x the cost. Across the 10 queries, the executions on several workers took 0.92x to 1.55x the time of the single worker and cost 4.6x to 13.9x as much. I could not confirm the cause. The documentation says that a query can run on a single worker when additional workers are not available in time. The <a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-usage-and-costs.html" target="_blank" rel="noopener">page on usage</a> also says that during the preview the DPU statistics of the same query can vary.</p>
+<p>So I ran 100GB again, 3 times each, in workgroups with the DPU cap (<code>max-dpu-count</code>) set to 4, 16 and 32. Below is the command that sets the cap to 4, and for 16 and 32 only the value changes.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>aws athena create-work-group --name adb-lab-duckdb-dpu4 --region ap-northeast-1 \
+  --configuration '{"EngineVersion":{"SelectedEngineVersion":"DuckDB"},
+    "EngineConfiguration":{"Classifications":[{"Name":"athena-execution-properties",
+      "Properties":{"max-dpu-count":"4"}}]}}'</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Condition (100GB)</th><th>Runs</th><th>Sum of the 22 queries (s)</th><th>Cost (USD)</th><th>DPU-hours</th><th>Largest DPU count</th></tr>
+</thead>
+<tbody>
+<tr><td>Engine version 3, main run</td><td class="num">5</td><td class="num">99.5</td><td class="num">0.7753</td><td class="num">-</td><td class="num">-</td></tr>
+<tr><td>Engine version 3, alone</td><td class="num">3</td><td class="num">102.1</td><td class="num">0.7753</td><td class="num">-</td><td class="num">-</td></tr>
+<tr><td>DuckDB, main run (no cap)</td><td class="num">5</td><td class="num">138.2</td><td class="num">0.2821</td><td class="num">0.806</td><td class="num">60</td></tr>
+<tr><td>DuckDB, alone (no cap)</td><td class="num">3</td><td class="num">135.9</td><td class="num">0.2583</td><td class="num">0.738</td><td class="num">60</td></tr>
+<tr><td>DuckDB, cap of 32 DPUs</td><td class="num">3</td><td class="num">140.1</td><td class="num">0.2194</td><td class="num">0.627</td><td class="num">32</td></tr>
+<tr><td>DuckDB, cap of 16 DPUs</td><td class="num">3</td><td class="num">154.9</td><td class="num">0.1532</td><td class="num">0.438</td><td class="num">16</td></tr>
+<tr><td>DuckDB, cap of 4 DPUs</td><td class="num">3</td><td class="num">157.3</td><td class="num">0.0578</td><td class="num">0.165</td><td class="num">4</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 5.</b> Totals of the 22 queries at 100GB with different DPU caps. Time is the sum of the per-query medians and cost is for running the 22 queries once</p>
+<p>The lower the cap, the lower the cost, and the time did not grow by as much. With a cap of 4 the total time was 14% longer than in the main run and the cost was 80% lower. Against engine version 3 that is 58% slower and 93% cheaper. A cap of 16 took about as long as a cap of 4 and cost 2.7x as much. Per query the direction varied. With a cap of 4, Q4 and Q16 got more than 2x faster and Q14 and Q19 got almost 2x slower. This matches Figure 2, where the queries that ran on one worker (the hollow dots) gather where the cost ratio is low.</p>
+<p>I also checked, with the rows for each engine alone in Table 5, whether running the two engines at the same time had changed the results. The totals with each engine running alone were within 3% of the main run.</p>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>Queries where the two engines returned different results, and what I could not check</h2></header><div class="prose">
+<p>I compared the result rows of 66 queries, 22 at each scale, and 63 matched. For Q3 and Q18 at 3TB only the order of rows with equal sort keys differed, and the rows themselves were the same. The only different value was in Q22 at 100GB. Q22 counts the customers whose account balance is above the average, so I computed just the average on both engines.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>select avg(c_acctbal) as avg_bal, typeof(avg(c_acctbal)) as avg_type, count(*) as customers
+from customer
+where c_acctbal &gt; 0.00
+  and substr(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17')
+
+-- Engine version 3
+['4998.77', 'decimal(15,2)', '3819172']
+-- DuckDB engine
+['4998.769056963132', 'DOUBLE', '3819172']</code></pre></div>
+<p>A query that uses the average of a money column in a condition needs its results compared before the engine is changed. Engine version 3 rounds the average of a <code>decimal(15,2)</code> column to the same scale, and the DuckDB engine returns a <code>DOUBLE</code>. A customer whose balance is exactly 4,998.77 is above the average only on the DuckDB engine. The Q22 results also differed by 1 customer and a balance of 4,998.77.</p>
+<p>The SQL dialect differs too. <code>select 5/2</code> returns 2 on engine version 3 and 2.5 on the DuckDB engine. Athena does not translate SQL between the two engines, so a query moved as it is can return a different value without an error.</p>
+<p>Some things behaved differently from the documentation or were not in it.</p>
+<ul>
+<li>The <a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-glue-catalog.html" target="_blank" rel="noopener">documentation</a> says that the DuckDB engine cannot read S3 buckets in other Regions. But a 25-row text table in a public bucket in the N. Virginia Region could be queried from the DuckDB workgroup in Tokyo. I did not try a large table.</li>
+<li>The <code>DataScannedInBytes</code> of the DuckDB engine could not be compared with the value from engine version 3 on the same basis. For Q3 at 3TB engine version 3 reported 224.7 GiB and the DuckDB engine 1.8 GiB, and for Q20 the values were 281.2 GiB and 1,182.4 GiB.</li>
+</ul>
+<p>I could not check the items below.</p>
+<ul>
+<li>I ran 3TB only once. At 100GB the number of DPUs of the same query changed from run to run, so the per-query values at 3TB can also change in another run.</li>
+<li>At 3TB I did not measure with tables that have AWS Glue column statistics, with tables compressed with ZSTD or with workgroups that have a different DPU cap. At 100GB column statistics did not shorten the total time of either engine. Engine version 3 took 99.5 seconds without them and 112.1 seconds with them, and the DuckDB engine took 138.2 seconds and 138.4 seconds. I could not check how much faster engine version 3 gets on Q17 and Q18 at 3TB with statistics.</li>
+<li>I did not measure a load of several queries running at the same time, partitioned tables or Apache Iceberg tables.</li>
+<li>In the Tokyo Region the largest size that a single query gets is 60 DPUs. In Regions where the <a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-usage-and-costs.html" target="_blank" rel="noopener">documentation</a> lists 124 DPUs, the 3TB results can be different.</li>
+<li>Cost is calculated from the API statistics and not checked against the bill. This is a preview, so the behavior and the pricing can change.</li>
+</ul>
+</div></section>
+
+<section class="sec" id="en-s7"><header class="sec-head"><p class="eyebrow">06</p><h2>Choosing the engine by query type and data size</h2></header><div class="prose">
+<p>Of the two numbers in the announcement, cost held in this test by a wider margin than announced and speed came with conditions. Cost fell even when the data was small. Speed improved only for queries heavy on joins and subqueries at terabyte scale, and the rest were about the same as engine version 3 or slower. Table 6 puts these results by workload.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Workload</th><th>Test result</th><th>Condition</th></tr>
+</thead>
+<tbody>
+<tr><td>Interactive queries at 100GB or less</td><td>Engine version 3 was faster. Moving to the DuckDB engine lowers the cost and slows the response</td><td>Move when a delay of a few seconds is acceptable</td></tr>
+<tr><td>Batch queries at 100GB or less</td><td>The DuckDB engine was cheaper, and cheaper still with a lower DPU cap</td><td>Without a cap the cost of the same query changes from run to run</td></tr>
+<tr><td>Joins and subquery aggregations at terabyte scale</td><td>The DuckDB engine was faster and cheaper</td><td>The result comes from 1 run, tables without column statistics and the largest DPU size of the Tokyo Region</td></tr>
+<tr><td>Aggregations that scan a single table at terabyte scale</td><td>The DuckDB engine cost less and engine version 3 was faster</td><td>Choose by which matters more, response time or cost</td></tr>
+<tr><td>Queries with a small scan and many joins</td><td>The DuckDB engine cost more in some cases</td><td>Check whether the DPU usage per GiB scanned is above the break-even point</td></tr>
+<tr><td>Tables with a high compression ratio such as ZSTD</td><td>The cost fell on both engines and the gap between the two engines narrowed</td><td>Check the scan volume on engine version 3 again with the compression your tables use</td></tr>
+<tr><td>Queries that use the average of a money column or integer division</td><td>The two engines returned different results</td><td>Compare the result rows before moving</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 6.</b> Test results and conditions by workload</p>
+<p>To compare one query at a time, there is no need to create a new workgroup. In an engine version 3 workgroup that does not enforce its configuration, adding <code>EngineVersion</code> to the <code>StartQueryExecution</code> request runs just that query on the DuckDB engine. This is the engine override that the <a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-engine-override.html" target="_blank" rel="noopener">documentation</a> describes. In a workgroup that enforces its configuration, the request was rejected as documented.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>// StartQueryExecution request body
+{ "QueryString": "select version() as v", "WorkGroup": "adb-lab-load", "EngineVersion": "DuckDB" }
+
+// adb-lab-load, a workgroup that does not enforce its configuration: GetQueryExecution response and result rows
+"EngineVersion": { "EffectiveEngineVersion": "DuckDB", "SelectedEngineVersion": "DuckDB" }
+[['v'], ['v2.0-cyanoptera']]
+
+// adb-lab-v3, a workgroup that enforces its configuration
+InvalidRequestException: EngineVersion 'DuckDB' is not supported for workgroups that enforce workgroup configuration.</code></pre></div>
+<p>On production data, run the queries you plan to move on both engines and compare the time, the cost and the result rows yourself. The speed result at 3TB comes from a single run on tables without column statistics. On cost alone, the savings are largest when you start with the queries that scan the most.</p>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://aws.amazon.com/about-aws/whats-new/2026/12/amazon-athena-now-powered-by-duckdb/" target="_blank" rel="noopener">Amazon Athena powered by DuckDB, now available in preview</a></td><td class="nowrap"><span class="l-ko">What's New</span><span class="l-en">What's New</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://docs.aws.amazon.com/athena/latest/ug/use-duckdb.html" target="_blank" rel="noopener">Use Amazon Athena, powered by DuckDB</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-query-execution.html" target="_blank" rel="noopener">Query execution</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-usage-and-costs.html" target="_blank" rel="noopener">Monitor usage and control costs</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-workgroups.html" target="_blank" rel="noopener">Workgroups and query controls</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-glue-catalog.html" target="_blank" rel="noopener">Work with the AWS Glue Data Catalog</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-access.html" target="_blank" rel="noopener">Ways to work with DuckDB</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://docs.aws.amazon.com/athena/latest/ug/duckdb-engine-override.html" target="_blank" rel="noopener">Override the engine for a single query</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://aws.amazon.com/athena/pricing/" target="_blank" rel="noopener">Amazon Athena pricing</a></td><td class="nowrap"><span class="l-ko">요금</span><span class="l-en">Pricing</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://github.com/awslabs/amazon-redshift-utils/tree/master/src/CloudDataWarehouseBenchmark/Cloud-DWB-Derived-from-TPCH" target="_blank" rel="noopener">Cloud Data Warehouse Benchmark Derived from TPC-H</a></td><td class="nowrap"><span class="l-ko">데이터 출처</span><span class="l-en">Data source</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://www.tpc.org/tpch/" target="_blank" rel="noopener">TPC-H</a></td><td class="nowrap"><span class="l-ko">벤치마크 규격</span><span class="l-en">Benchmark specification</span></td><td class="nowrap num">2026-12-03</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">이 글의 수치는 2026년 12월 3일 도쿄 리전(ap-northeast-1)의 계정 하나에서 프리뷰 기능을 직접 테스트한 결과입니다. 데이터는 AWS가 공개 버킷에 둔 TPC-H 텍스트 데이터(10GB, 100GB, 3TB)를 엔진 버전 3의 CTAS로 Parquet(SNAPPY)로 변환한 것이고 파티션은 없습니다. 쿼리는 TPC-H의 22개에 규격의 검증용 매개변수를 넣었고 두 엔진에 같은 SQL을 보냈습니다. TPC-H에서 가져온 데이터와 쿼리로 한 비교이며 TPC-H 공식 결과와 비교할 수 없습니다. 본 측정은 10GB와 100GB 5회, 3TB 1회이고 쿼리별 중앙값을 더했습니다. 100GB의 추가 측정(엔진별 단독 실행, DPU 상한 4, 16, 32, AWS Glue 열 통계, ZSTD 압축)은 3회씩 실행했습니다. 시간은 GetQueryExecution이 돌려주는 TotalExecutionTimeInMillis입니다. 비용은 같은 응답의 통계에 도쿄 리전 단가를 곱한 계산값이고 청구서와 대조하지 않았습니다. 단가는 같은 날 Price List API로 조회했고 엔진 버전 3은 1TB당 5.00달러, DuckDB 엔진은 DPU 시간당 0.35달러입니다. Amazon S3 요청 요금과 AWS Glue Data Catalog 요금은 넣지 않았습니다. 결과 행은 10GB는 전체, 100GB와 3TB는 앞 200행을 비교했습니다. 측정 클라이언트는 서울 리전의 Amazon EC2 한 대입니다. 설치된 AWS CLI 2.42.1이 DPU 통계를 보여 주지 않아 Athena API를 직접 호출했습니다. 사용 설명서는 프리뷰 기간에 같은 쿼리의 DPU 통계가 달라질 수 있다고 안내합니다. 본문의 버킷 이름에서 계정 ID는 가렸습니다. AWS의 설명은 같은 날 확인한 What's New 게시물, Athena 사용 설명서, 요금 페이지를 기준으로 합니다.</span><span class="l-en">The numbers in this post come from my own test of the preview in one account in the Tokyo Region (ap-northeast-1) on December 3, 2026. The data is the TPC-H text data that AWS keeps in a public bucket (10GB, 100GB, 3TB), converted to Parquet (SNAPPY) with CTAS on engine version 3, without partitions. The queries are the 22 TPC-H queries with the validation parameters from the specification, and both engines received the same SQL. The comparison uses data and queries derived from TPC-H and is not comparable to published TPC-H results. The main run is 5 runs at 10GB and 100GB and 1 run at 3TB, and the totals are sums of per-query medians. The extra measurements at 100GB (each engine alone, DPU caps of 4, 16 and 32, AWS Glue column statistics, ZSTD compression) ran 3 times each. Time is the TotalExecutionTimeInMillis that GetQueryExecution returns. Cost is calculated from the statistics in the same response and the Tokyo Region prices, and it is not checked against the bill. The prices are what the Price List API returned on the same day, 5.00 USD per TB for engine version 3 and 0.35 USD per DPU-hour for the DuckDB engine. Amazon S3 request charges and AWS Glue Data Catalog charges are not included. For the result rows I compared all rows at 10GB and the first 200 rows at 100GB and 3TB. The test client is one Amazon EC2 instance in the Seoul Region. The installed AWS CLI 2.42.1 does not show the DPU statistics, so I called the Athena API directly. The user guide says that during the preview the DPU statistics of the same query can vary. The account ID is masked in the bucket names in this post. Statements about AWS follow the What's New post, the Athena user guide and the pricing page as I read them on the same day.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
