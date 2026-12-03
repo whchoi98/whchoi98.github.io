@@ -1,0 +1,718 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Amazon EKS의 Stateful 파드와 EBS Multi-AZ Volumes</title>
+<meta name="description" content="EBS Multi-AZ 볼륨을 쓰는 Stateful 파드가 다른 AZ로 옮겨 가 다시 서비스할 수 있는지 Amazon EKS에서 PostgreSQL로 직접 테스트했습니다. EBS CSI 드라이버가 페일오버를 대신 호출해 계획한 이동은 12초에서 23초 만에 끝났습니다. 노드가 응답하지 않는 경우에는 운영자가 그 노드를 포기한다고 알려야 파드가 옮겨 갔습니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/container/amazon-eks-stateful-pod-ebs-multi-az-volumes/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --good-bg:#e4f2ea; --warn-bg:#f7eedb; --bad-bg:#f8e5e3;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+.eyebrow{margin:0;font-family:var(--f-data);font-size:12px;letter-spacing:.04em;color:var(--muted)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:0;color:var(--muted);font-size:13.5px}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 언어 이름과 복사 버튼이 있는 상자 */
+.snippet{border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden;min-width:0}
+.snippet-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px 6px 14px;background:var(--soft);border-bottom:1px solid var(--line)}
+.snippet-bar .lang{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent}
+button.copy{font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);cursor:pointer}
+button.copy:hover{border-color:var(--accent);color:var(--accent)}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:var(--good);color:var(--good)}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;white-space:nowrap;line-height:1.6}
+.pill.good{background:var(--good-bg);color:var(--good)}
+.pill.warn{background:var(--warn-bg);color:var(--warn)}
+.pill.bad{background:var(--bad-bg);color:var(--bad)}
+.pill.info{background:var(--soft);color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-03</span><span class="l-en">Published 2026-12-03</span></span><span>Container</span><span><span class="l-ko">읽는 시간 7분</span><span class="l-en">7 min read</span></span><span class="wide basis"><span class="l-ko">직접 테스트: 서울 리전의 Amazon EKS 1.37, EBS CSI 드라이버 v1.69.0, PostgreSQL StatefulSet 1개, 계획한 이동 7회, 인스턴스 종료 2회, 노드 무응답 3회</span><span class="l-en">Tested first-hand: Amazon EKS 1.37 in the Seoul Region, EBS CSI driver v1.69.0, one PostgreSQL StatefulSet, 7 planned moves, 2 instance terminations, 3 runs with an unresponsive node</span></span></div>
+<h1><span class="l-ko">Amazon EKS의 Stateful 파드와 EBS Multi-AZ Volumes</span><span class="l-en">Stateful pods on Amazon EKS with EBS Multi-AZ Volumes</span></h1>
+<p class="thesis"><span class="l-ko">Amazon EKS의 Stateful 파드는 EBS Multi-AZ 볼륨과 EBS CSI 드라이버 v1.69.0을 함께 사용하면 볼륨 때문에 한 가용 영역(AZ)에 묶이지 않습니다. 파드가 대기 AZ의 노드에 배정되면 드라이버가 볼륨을 페일오버한 뒤 연결하므로 운영자가 페일오버 API를 호출하지 않아도 됩니다. 하지만 노드가 응답하지 않을 때 그 노드를 포기하는 결정은 자동으로 내려지지 않았고 그 결정 전에는 파드가 옮겨 가지 않았습니다. 서울 리전의 EKS 클러스터에서 PostgreSQL StatefulSet으로 직접 테스트해 보았습니다. 계획한 이동에서 쓰기는 12초에서 23초 동안 멈췄고 확인받은 쓰기는 한 건도 유실되지 않았습니다. 실제 AZ 장애는 재현하지 못했으므로 장애가 난 AZ의 인스턴스에서 볼륨이 분리되는 시간은 이 결과에 없습니다.</span><span class="l-en">A stateful pod on Amazon EKS is no longer tied to one Availability Zone (AZ) by its volume when EBS Multi-AZ volumes are used with the EBS CSI driver v1.69.0. When the pod is scheduled to a node in the standby AZ, the driver fails the volume over and then attaches it, so the operator does not call the failover API. However, when a node stopped responding, nothing decided to give that node up, and the pod did not move before that decision was made. I tested this with a PostgreSQL StatefulSet on an EKS cluster in the Seoul Region. In planned moves writes stopped for 12 to 23 seconds, and not one acknowledged write was lost. I could not reproduce a real AZ failure, so the time to detach the volume from an instance in a failed AZ is not in these results.</span></p>
+<div class="tags"><span>#Amazon EKS</span><span>#Amazon EBS</span><span>#Multi-AZ</span><span>#EBS CSI Driver</span><span>#StatefulSet</span><span>#Karpenter</span><span>#Failover</span></div>
+<ul class="facts"><li><span class="l-ko"><b>설정</b>: StorageClass에 <code>configurationType: multi-az-1</code>을 넣으면 됩니다. 대기 AZ는 드라이버가 지연이 가장 낮은 AZ로 고르고 PV는 두 AZ의 노드만 허용합니다.</span><span class="l-en"><b>Setup</b>: add <code>configurationType: multi-az-1</code> to the StorageClass. The driver picks the standby AZ with the lowest latency, and the PV allows nodes of those two AZs only.</span></li><li><span class="l-ko"><b>권한</b>: 관리형 정책에 없는 <code>ec2:GetAwsNetworkPerformanceData</code>와 <code>ec2:FailoverVolumes</code>를 드라이버 역할에 넣어야 합니다. 페일오버 권한이 빠지면 원인이 파드 이벤트에 나오지 않습니다.</span><span class="l-en"><b>Permissions</b>: the driver role needs <code>ec2:GetAwsNetworkPerformanceData</code> and <code>ec2:FailoverVolumes</code>, which the managed policy does not have. Without the failover permission the cause does not show up in the pod events.</span></li><li><span class="l-ko"><b>계획한 이동</b>: 노드를 막고 파드를 지우면 드라이버가 연결 전에 페일오버를 호출합니다. 페일오버는 0.8초대였고 시간은 이전 노드에서 볼륨을 분리하는 데 가장 많이 들었습니다.</span><span class="l-en"><b>Planned move</b>: cordon the node and delete the pod, and the driver calls the failover before the attach. The failover took 0.8 seconds; most of the time went to detaching the volume from the old node.</span></li><li><span class="l-ko"><b>인스턴스 종료</b>: Karpenter가 노드를 비워 파드는 자동으로 옮겨 갔습니다. 하지만 종료 중인 인스턴스에서 볼륨이 분리되기를 기다려 쓰기 중단이 1분을 넘었습니다.</span><span class="l-en"><b>Instance terminated</b>: Karpenter drained the node and the pod moved by itself. However, it waited for the volume to detach from the terminating instance, and the write interruption was over a minute.</span></li><li><span class="l-ko"><b>노드 무응답</b>: 파드는 Terminating에 머물고 StatefulSet은 새 파드를 만들지 않습니다. <code>out-of-service</code> taint를 넣은 뒤 26초에서 32초 만에 쓰기가 재개됐습니다.</span><span class="l-en"><b>Node not responding</b>: the pod stays in Terminating and the StatefulSet creates no new pod. Writes resumed 26 to 32 seconds after the <code>out-of-service</code> taint.</span></li><li><span class="l-ko"><b>비용과 적용</b>: 볼륨 요금은 두 배입니다. 복제본을 여러 개 두기 어려운 워크로드에서 AZ를 옮길 때 1분 안팎의 중단을 받아들일 수 있으면 맞습니다.</span><span class="l-en"><b>Cost and fit</b>: the volume costs twice as much. It fits a workload that is hard to run with several replicas and can accept about a minute of interruption when it changes AZ.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">Stateful 파드를 한 AZ에 묶지 않게 된 볼륨</a><a href="#ko-s2">테스트 구성과 측정 방법</a><a href="#ko-s3">드라이버 설치와 Multi-AZ용 권한</a><a href="#ko-s4">StorageClass 파라미터 하나로 만드는 Multi-AZ 볼륨</a><a href="#ko-s5">계획한 이동: 연결 전에 드라이버가 호출하는 페일오버</a><a href="#ko-s6">노드가 종료된 경우와 응답하지 않는 경우</a><a href="#ko-s7">페일오버 권한이 빠지면 파드 이벤트에 나오지 않는 원인</a><a href="#ko-s8">확인하지 못한 것</a><a href="#ko-s9">정리 방법, 비용, 적용 기준</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">A volume that no longer ties a stateful pod to one AZ</a><a href="#en-s2">Test setup and how it was measured</a><a href="#en-s3">Installing the driver and the permissions for Multi-AZ</a><a href="#en-s4">A Multi-AZ volume from one StorageClass parameter</a><a href="#en-s5">A planned move: the failover the driver calls before the attach</a><a href="#en-s6">A terminated node and a node that stops responding</a><a href="#en-s7">A missing failover permission: a cause that is not in the pod events</a><a href="#en-s8">What I did not verify</a><a href="#en-s9">Cleaning up, the cost, and when to apply it</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>Stateful 파드를 한 AZ에 묶지 않게 된 볼륨</h2></header><div class="prose">
+<p>EBS 볼륨은 한 가용 영역(AZ)에만 있어서 EBS를 쓰는 Stateful 파드는 그 AZ의 노드에서만 다시 뜰 수 있었습니다. AWS는 2026년 11월 30일에 두 AZ에 동기 복제되는 <a href="https://aws.amazon.com/ko/about-aws/whats-new/2026/11/ebs-multi-az-volumes/" target="_blank" rel="noopener">EBS Multi-AZ 볼륨</a>을 발표했고 12월 1일에 나온 <a href="https://github.com/kubernetes-sigs/aws-ebs-csi-driver/releases/tag/v1.69.0" target="_blank" rel="noopener">EBS CSI 드라이버 v1.69.0</a>이 이 볼륨을 지원합니다.</p>
+<p>이 조합에서는 PersistentVolume(PV)이 두 AZ의 노드를 허용합니다. 파드가 대기 AZ의 노드에 배정되면 드라이버가 볼륨의 활성 AZ를 그 AZ로 바꾸는 페일오버를 호출한 뒤 볼륨을 연결합니다. 운영자가 페일오버 API를 직접 호출하지 않아도 되고 복제본을 여러 개 두기 어려운 단일 인스턴스 데이터베이스도 AZ를 옮겨 다시 뜰 수 있습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-eks-stateful-pod-ebs-multi-az-volumes-assets/fig01-setup.png" alt="infra 노드의 클라이언트와 EBS CSI 컨트롤러, 네 AZ에 한 대씩 둔 데이터 노드, 2a 노드의 PostgreSQL 파드와 활성 복제본, 2d의 대기 복제본과 동기 복제, PV의 노드 어피니티 밖인 2b와 2c 노드를 그린 구성도. 오른쪽에는 드라이버가 볼륨을 만들 때 정한 값, 아래에는 테스트 순서" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 테스트 구성, 드라이버가 볼륨을 만들 때 정한 값, 테스트 순서</figcaption></figure>
+<p>하지만 자동으로 처리되는 범위는 볼륨까지입니다. 노드가 응답하지 않을 때 그 노드를 포기하는 결정은 Kubernetes도 드라이버도 내려 주지 않았고 그 결정이 내려지기 전에는 파드가 옮겨 가지 않았습니다.</p>
+<p>Multi-AZ 볼륨 자체의 지연 시간과 페일오버는 <a href="https://whchoi98.github.io/docs/techblog/aws-core/amazon-ebs-multi-az-volumes/" target="_blank" rel="noopener">앞선 글</a>에서 다뤘습니다. 이 글에서는 Amazon EKS 클러스터에 PostgreSQL StatefulSet을 올리고 파드가 있는 노드를 세 가지 방식으로 없애 보았습니다. 확인하려는 것은 파드가 다른 AZ에서 다시 쓰기를 받기까지 걸리는 시간과 그 과정에서 사람이 해야 하는 일입니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>테스트 구성과 측정 방법</h2></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>구성</th></tr>
+</thead>
+<tbody>
+<tr><td>클러스터</td><td>Amazon EKS 1.37(서울 리전), Karpenter 1.15.2</td></tr>
+<tr><td>노드</td><td>c7g.large 5대. 데이터 노드는 AZ마다 1대(2a, 2b, 2c, 2d), 드라이버 컨트롤러와 클라이언트를 두는 infra 노드 1대</td></tr>
+<tr><td>드라이버</td><td>EKS 애드온 <code>aws-ebs-csi-driver</code> v1.69.0-eksbuild.1, 컨트롤러 1개, EKS Pod Identity</td></tr>
+<tr><td>워크로드</td><td>PostgreSQL 17.12 StatefulSet(복제본 1), PVC 20GiB, gp3 Multi-AZ 볼륨</td></tr>
+<tr><td>클라이언트</td><td>약 0.1초마다 새 연결로 INSERT 한 건을 커밋. 정상일 때 초당 약 7건</td></tr>
+<tr><td>쓰기 중단</td><td>클라이언트가 마지막으로 확인받은 INSERT부터 다음에 확인받은 INSERT까지의 시간</td></tr>
+<tr><td>단계 시각</td><td>파드, VolumeAttachment, 노드의 watch 이벤트 수신 시각(ms), 드라이버 컨트롤러 로그, 0.25초 간격의 <code>DescribeVolumes</code></td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> 테스트 구성과 측정 방법</p>
+<p>다른 워크로드가 떠 있는 클러스터여서 테스트용 NodePool 두 개와 전용 네임스페이스로 분리했고 드라이버의 노드 플러그인은 데이터 노드에만 배치했습니다. 데이터 노드를 AZ마다 한 대씩 미리 둔 것은 새 노드가 뜨는 시간을 빼고 재기 위해서입니다. 드라이버 컨트롤러와 클라이언트는 테스트로 없어지는 노드와 겹치지 않도록 infra 노드에 따로 두었습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>드라이버 설치와 Multi-AZ용 권한</h2></header><div class="prose">
+<p>애드온이 권장하는 관리형 정책 <code>AmazonEBSCSIDriverPolicyV2</code>에는 Multi-AZ 볼륨에 필요한 권한 두 가지가 없었습니다. 드라이버의 <a href="https://github.com/kubernetes-sigs/aws-ebs-csi-driver/blob/v1.69.0/docs/install.md" target="_blank" rel="noopener">설치 문서</a>는 관리형 정책에 추가되기 전까지 두 권한을 별도 정책으로 넣으라고 안내합니다. <code>ec2:GetAwsNetworkPerformanceData</code>는 대기 AZ를 고를 때, <code>ec2:FailoverVolumes</code>는 볼륨을 페일오버할 때 사용합니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 드라이버용 역할 (EKS Pod Identity)
+aws iam create-role --role-name ebs-csi-multi-az \
+  --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"pods.eks.amazonaws.com"},"Action":["sts:AssumeRole","sts:TagSession"]}]}'
+aws iam attach-role-policy --role-name ebs-csi-multi-az \
+  --policy-arn arn:aws:iam::aws:policy/AmazonEBSCSIDriverPolicyV2
+
+# Multi-AZ 볼륨용 추가 권한 (multi-az.json)
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Action": "ec2:GetAwsNetworkPerformanceData", "Resource": "*"},
+    {"Effect": "Allow", "Action": "ec2:FailoverVolumes",
+     "Resource": "arn:aws:ec2:*:*:volume/*",
+     "Condition": {"StringEquals": {"ec2:ResourceTag/ebs.csi.aws.com/cluster": "true"}}}
+  ]
+}
+aws iam put-role-policy --role-name ebs-csi-multi-az --policy-name multi-az \
+  --policy-document file://multi-az.json
+
+aws eks create-addon --cluster-name my-cluster --addon-name aws-ebs-csi-driver \
+  --addon-version v1.69.0-eksbuild.1 \
+  --pod-identity-associations serviceAccount=ebs-csi-controller-sa,roleArn=arn:aws:iam::111122223333:role/ebs-csi-multi-az</code></pre></div>
+<p>추가 정책 없이 먼저 배포해 보았습니다. PVC는 Pending에 머물렀고 이벤트에 원인이 나왔습니다. 정책을 넣자 프로비저너가 다음 재시도에서 볼륨을 만들었습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ kubectl -n ebs-maz describe pvc data-pg-0
+Warning  ProvisioningFailed  ebs.csi.aws.com_ebs-csi-controller-...
+  rpc error: code = Internal desc = Could not create volume "pvc-...":
+  could not select standby availability zones: could not get network performance data:
+  operation error EC2: GetAwsNetworkPerformanceData, https response error StatusCode: 403,
+  api error UnauthorizedOperation: You are not authorized to perform this operation.</code></pre></div>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>StorageClass 파라미터 하나로 만드는 Multi-AZ 볼륨</h2></header><div class="prose">
+<p>StorageClass에 <code>configurationType: multi-az-1</code>을 넣으면 드라이버가 Multi-AZ 볼륨을 만듭니다. 나머지는 기존 EBS StorageClass와 같습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ebs-maz-gp3
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+parameters:
+  type: gp3
+  configurationType: multi-az-1</code></pre></div>
+<p>파드가 2a 노드에 배정되자 드라이버는 활성 AZ가 2a이고 대기 AZ가 2d인 볼륨을 만들었습니다. PV의 노드 어피니티에는 두 AZ가 함께 기록됐습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ kubectl get pv pvc-11111111-2222-3333-4444-555555555555 \
+    -o jsonpath='{.spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions[*].values}'
+["ap-northeast-2a"] ["ap-northeast-2d"]
+
+$ aws ec2 describe-volumes --volume-ids vol-0aaaaaaaaaaaaaaaa \
+    --query 'Volumes[0].{Az:AvailabilityZone,Type:VolumeType,Size:Size,MultiAz:MultiAvailabilityZoneConfiguration}'
+{
+    "Az": "ap-northeast-2a",
+    "Type": "gp3",
+    "Size": 20,
+    "MultiAz": {
+        "ConfigurationType": "multi-az-1",
+        "StandbyAvailabilityZones": [
+            {"AvailabilityZone": "ap-northeast-2d", "AvailabilityZoneId": "apne2-az4"}
+        ]
+    }
+}</code></pre></div>
+<p>드라이버의 <a href="https://github.com/kubernetes-sigs/aws-ebs-csi-driver/blob/v1.69.0/docs/parameters.md" target="_blank" rel="noopener">파라미터 문서</a>에 따르면 대기 AZ는 볼륨을 만들 수 있는 AZ 가운데 활성 AZ에서 네트워크 지연이 가장 낮은 곳입니다. 이 테스트에서는 드라이버의 노드 플러그인이 있는 네 AZ가 후보였습니다. 드라이버가 사용하는 <code>GetAwsNetworkPerformanceData</code>를 같은 조건으로 호출해 보았습니다. 2a에서 본 지연은 2b 0.62ms, 2c 0.92ms, 2d 0.52ms였고 드라이버가 고른 2d가 가장 낮았습니다.</p>
+<p>AZ 쌍을 직접 정하려면 StorageClass의 <code>allowedTopologies</code>에 두 AZ만 적습니다. 2b와 2c만 허용한 StorageClass에서는 드라이버가 활성 2b, 대기 2c인 볼륨을 만들었습니다. 볼륨의 두 AZ 밖으로는 파드가 가지 못합니다. 2a와 2d 노드를 모두 막고 파드를 지우자 2b와 2c 노드가 남아 있는데도 파드는 Pending에 머물렀습니다. 스케줄러가 남긴 이벤트는 <code>2 node(s) didn't match PersistentVolume's node affinity</code>였습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>계획한 이동: 연결 전에 드라이버가 호출하는 페일오버</h2></header><div class="prose">
+<p>노드 교체처럼 미리 계획한 이동을 먼저 확인했습니다. 파드가 있는 노드에 새 파드가 배정되지 않게 막고(cordon) 파드를 지웠습니다. 새 파드는 대기 AZ의 노드에 배정됐고 드라이버 컨트롤러의 로그에는 연결하기 전에 페일오버를 호출한 기록이 남았습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ kubectl cordon ip-10-200-70-10.ap-northeast-2.compute.internal
+$ kubectl -n ebs-maz delete pod pg-0 --wait=false
+
+$ kubectl -n kube-system logs deploy/ebs-csi-controller -c ebs-plugin \
+    | grep -E 'ControllerUnpublishVolume: det|ControllerPublishVolume: att|MAZ volume'
+I1203 05:58:04.798047 controller.go:640] "ControllerUnpublishVolume: detaching" volumeID="vol-0aaaaaaaaaaaaaaaa" nodeID="i-0dddddddddddddddd"
+I1203 05:58:07.974143 controller.go:648] "ControllerUnpublishVolume: detached" volumeID="vol-0aaaaaaaaaaaaaaaa" nodeID="i-0dddddddddddddddd"
+I1203 05:58:08.425088 controller.go:539] "ControllerPublishVolume: attaching" volumeID="vol-0aaaaaaaaaaaaaaaa" nodeID="i-0aaaaaaaaaaaaaaaa"
+I1203 05:58:09.607308 cloud.go:3370] "AttachDisk: MAZ volume failover required" volumeID="vol-0aaaaaaaaaaaaaaaa" currentPrimaryAZ="ap-northeast-2d" targetAZ="ap-northeast-2a"
+I1203 05:58:10.429970 cloud.go:3374] "AttachDisk: MAZ volume failover completed" volumeID="vol-0aaaaaaaaaaaaaaaa" newPrimaryAZ="ap-northeast-2a"
+I1203 05:58:13.228495 controller.go:554] "ControllerPublishVolume: attached" volumeID="vol-0aaaaaaaaaaaaaaaa" nodeID="i-0aaaaaaaaaaaaaaaa" devicePath="/dev/xvdaa"</code></pre></div>
+<figure class="fig"><div class="canvas wide"><img src="amazon-eks-stateful-pod-ebs-multi-az-volumes-assets/fig02-sequence.png" alt="이전 파드가 사라지는 세 가지 경우(계획한 이동, 인스턴스 종료, 노드 무응답)와 다음 단계가 자동으로 진행되는지 여부, 새 파드가 대기 AZ에서 뜨는 여섯 단계와 단계별 담당 구성 요소, 드라이버가 하는 일과 운영자가 정할 일을 그린 그림" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 파드가 대기 AZ로 옮겨 갈 때의 순서와 단계별 담당 구성 요소</figcaption></figure>
+<p>2a와 2d 사이를 일곱 번 오갔고 쓰기 중단은 11.8초에서 22.7초, 중앙값은 15.5초였습니다. 단계별 시각을 기록한 여섯 번을 구간으로 나누면 페일오버는 매번 0.8초대였고 시간은 이전 노드에서 볼륨을 분리하는 데 가장 많이 들었습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구간</th><th>담당</th><th class="num">걸린 시간 (6회)</th></tr>
+</thead>
+<tbody>
+<tr><td>이전 파드 종료와 삭제</td><td>kubelet, PostgreSQL</td><td class="num">0.7~1.4초</td></tr>
+<tr><td>이전 노드에서 볼륨 분리</td><td>attach-detach 컨트롤러, 드라이버</td><td class="num">4.0~11.9초</td></tr>
+<tr><td>페일오버와 새 노드 연결</td><td>드라이버 컨트롤러</td><td class="num">3.5~5.2초</td></tr>
+<tr><td>그중 페일오버 호출부터 완료까지</td><td>드라이버 컨트롤러</td><td class="num">0.82~0.87초</td></tr>
+<tr><td>컨테이너 시작과 Ready</td><td>kubelet, PostgreSQL</td><td class="num">1.7~2.4초</td></tr>
+<tr><td>Service를 거친 첫 INSERT</td><td>kube-proxy, 클라이언트</td><td class="num">0.4~1.5초</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> 계획한 이동의 구간별 시간. 단계 시각을 기록한 6회의 범위이고 첫 번째 이동은 쓰기 중단만 측정했습니다</p>
+<p>볼륨 분리와 연결, 파드 시작은 단일 AZ 볼륨을 쓰는 파드가 같은 AZ의 다른 노드로 옮겨 갈 때도 거치는 단계입니다. AZ를 넘는 이동에 더해진 것은 1초가 안 되는 페일오버였습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>노드가 종료된 경우와 응답하지 않는 경우</h2></header><div class="prose">
+<p>파드가 있는 노드의 인스턴스를 예고 없이 종료했습니다. Karpenter가 <a href="https://karpenter.sh/docs/concepts/disruption/" target="_blank" rel="noopener">종료 이벤트</a>를 받아 노드를 비웠고 새 파드는 약 2초 뒤에 대기 AZ의 노드에 배정됐습니다. 하지만 종료 중인 인스턴스에서 볼륨이 분리될 때까지 약 55초를 기다렸고 쓰기 중단은 두 번 모두 1분을 조금 넘었습니다.</p>
+<p>AZ 장애에서는 종료 이벤트가 오지 않고 노드가 응답만 하지 않습니다. 이 상황은 노드의 kubelet을 멈춰서 만들었고 인스턴스와 PostgreSQL 컨테이너는 계속 실행됩니다. 48초쯤 뒤에 노드가 NotReady가 되면서 쓰기가 실패하기 시작했고 5분 48초 뒤에 파드에 삭제 표시가 생겼습니다. 그 뒤로는 진행되지 않았습니다. 8분 17초가 지날 때까지 파드는 Terminating에 머물렀고 StatefulSet은 새 파드를 만들지 않았습니다. Kubernetes 문서의 <a href="https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/#non-graceful-node-shutdown" target="_blank" rel="noopener">비정상 노드 종료 처리</a>가 설명하는 동작과 같습니다.</p>
+<p>문서는 노드에 <code>out-of-service</code> taint를 넣어 그 노드를 포기한다고 알리라고 안내합니다. taint를 넣자 이전 파드가 강제로 삭제되고 볼륨이 분리된 뒤 새 파드가 대기 AZ에서 떴습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ kubectl taint nodes ip-10-200-20-10.ap-northeast-2.compute.internal \
+    node.kubernetes.io/out-of-service=nodeshutdown:NoExecute
+
+# 측정 기록을 taint를 넣은 시각 기준으로 정리
+  +9.9s  old pod: object deleted
+ +10.0s  new pod: scheduled to ip-10-200-70-10
+ +15.4s  VolumeAttachment for ip-10-200-20-10 deleted (detached)
+ +17.0s  CSI controller: failover required (ap-northeast-2a -> ap-northeast-2d)
+ +17.9s  CSI controller: failover completed
+ +20.6s  CSI controller: attached
+ +31.5s  new pod: Ready=True
+ +32.1s  client: first INSERT after the outage acknowledged</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>경우</th><th class="num">횟수</th><th>쓰기 중단</th><th>사람이 한 일</th><th>가장 오래 걸린 구간</th></tr>
+</thead>
+<tbody>
+<tr><td>계획한 이동</td><td class="num">7</td><td>12초에서 23초 (04 챕터)</td><td>cordon과 파드 삭제</td><td>이전 노드에서 볼륨 분리</td></tr>
+<tr><td>인스턴스 종료</td><td class="num">2</td><td>64.2초, 65.5초</td><td>없음</td><td>종료 중인 인스턴스에서 볼륨 분리, 약 55초</td></tr>
+<tr><td>노드 무응답</td><td class="num">3</td><td>taint 뒤 25.7초, 31.5초, 32.1초</td><td><code>out-of-service</code> taint</td><td>taint를 넣기 전까지의 시간. 넣지 않으면 복구되지 않음</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> 세 경우의 쓰기 중단. 노드 무응답의 값은 taint를 넣은 시각부터 잰 것이고 노드가 NotReady로 바뀔 때까지 걸린 48초 안팎과 사람이 판단한 시간은 들어 있지 않습니다</p>
+<p>노드 무응답의 첫 실행에서는 새 파드가 같은 AZ로 갔습니다. 응답하지 않는 노드에 있던 다른 파드가 축출되자 Karpenter가 같은 AZ에 새 노드를 띄웠기 때문입니다. AZ 장애에서는 그 AZ에 새 노드가 뜨지 않으므로 나머지 두 실행에서는 NodePool에서 해당 AZ를 임시로 제외했고 파드는 대기 AZ로 갔습니다.</p>
+<p>Kubernetes 문서는 이 taint를 넣기 전에 노드가 꺼져 있는지 확인하라고 안내합니다. 이 테스트의 노드는 켜져 있었고 PostgreSQL도 실행 중이었습니다. taint 뒤에 이전 노드를 보니 볼륨 장치가 사라져 있었고 파일시스템은 중단돼 있었습니다. 이전 파드가 같은 볼륨에 계속 쓰는 일은 없었습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 이전 노드, taint를 넣고 43초 뒤
+$ lsblk -dn -o NAME,SIZE
+nvme0n1  20G
+$ dmesg | tail -4
+[  453.399276] EXT4-fs (nvme1n1): shut down requested (2)
+[  453.399898] Aborting journal on device nvme1n1-8.
+[  453.400536] Buffer I/O error on dev nvme1n1, logical block 2655236, lost sync page write
+[  453.401693] JBD2: I/O error when updating journal superblock for nvme1n1-8.</code></pre></div>
+<p>테스트 전체에서 클라이언트가 확인받은 INSERT는 11,327건이었고 마지막에 테이블과 대조했을 때 빠진 행은 없었습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s7"><header class="sec-head"><p class="eyebrow">06</p><h2>페일오버 권한이 빠지면 파드 이벤트에 나오지 않는 원인</h2></header><div class="prose">
+<p><code>ec2:FailoverVolumes</code> 권한을 뺀 상태에서 계획한 이동을 실행했습니다. 연결은 실패했고 파드는 ContainerCreating에 머물렀습니다. 원인은 드라이버 컨트롤러의 로그에만 있었습니다. 오류 메시지가 VolumeAttachment에 기록할 수 있는 1,024바이트를 넘어 저장되지 못했고 파드 이벤트에는 시간 초과만 나왔습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># kubectl -n kube-system logs deploy/ebs-csi-controller -c ebs-plugin
+"GRPC error" err="rpc error: code = Internal desc = Could not attach volume \"vol-0aaaaaaaaaaaaaaaa\"
+  to node \"i-0aaaaaaaaaaaaaaaa\": could not failover volume \"vol-0aaaaaaaaaaaaaaaa\" to AZ \"ap-northeast-2a\"
+  before attach: ... operation error EC2: FailoverVolumes, https response error StatusCode: 403,
+  api error UnauthorizedOperation ... because no identity-based policy allows the ec2:FailoverVolumes action."
+
+# kubectl -n kube-system logs deploy/ebs-csi-controller -c csi-attacher
+"Failed to save attach error to VolumeAttachment" err="... status.attachError.message: Too long:
+  may not be more than 1024 bytes"
+
+# kubectl -n ebs-maz describe pod pg-0
+Warning  FailedAttachVolume  AttachVolume.Attach failed for volume "pvc-..." : timed out waiting for
+  external-attacher of ebs.csi.aws.com CSI driver to attach volume vol-0aaaaaaaaaaaaaaaa</code></pre></div>
+<p>연결 재시도의 간격은 2초에서 시작해 130초까지 벌어졌습니다. 그래서 87초 만에 권한을 되돌렸는데도 다음에 성공한 시도는 271초에 시작됐고 쓰기 중단은 286초였습니다.</p>
+<p>이 권한 누락은 볼륨을 만들 때 드러나지 않을 수 있습니다. 대기 AZ 후보가 하나뿐이면 드라이버가 지연을 조회하지 않기 때문입니다. <code>allowedTopologies</code>에 두 AZ만 적은 StorageClass는 <code>GetAwsNetworkPerformanceData</code> 권한이 없어도 볼륨을 만들었습니다. 이런 구성에서는 권한 문제를 첫 AZ 이동 때 처음 만나게 됩니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s8"><header class="sec-head"><p class="eyebrow">07</p><h2>확인하지 못한 것</h2></header><div class="prose">
+<ul>
+<li><b>실제 AZ 장애</b>: 이 테스트의 볼륨 분리는 정상인 인스턴스에서 일어났습니다. 장애가 난 AZ의 인스턴스에서 <code>DetachVolume</code>이 끝나는지는 확인하지 못했습니다. Kubernetes는 이전 노드의 분리가 끝나야 새 노드에 연결하므로 이 부분이 복구 시간을 좌우합니다.</li>
+<li><b>대기 AZ에 노드가 없는 경우</b>: 데이터 노드를 미리 두었으므로 Karpenter가 새 노드를 띄우는 시간은 결과에 없습니다.</li>
+<li><b>드라이버 컨트롤러가 장애 노드에 있던 경우</b>: 컨트롤러를 따로 두었으므로 리더가 바뀌는 시간은 재지 않았습니다.</li>
+<li><b>다른 구성</b>: io2 볼륨, 큰 데이터베이스의 복구 시간, 볼륨이 여러 개인 파드, EKS Auto Mode의 내장 EBS 드라이버는 테스트하지 않았습니다.</li>
+<li><b>다른 처리 방법</b>: 파드를 강제로 삭제하는 방법과 노드 객체를 지우는 방법은 재지 않았습니다.</li>
+<li><b>횟수</b>: 경우마다 2회에서 7회를 실행했습니다. 분포를 말할 수 있는 횟수가 아닙니다.</li>
+</ul>
+</div></section>
+
+<section class="sec" id="ko-s9"><header class="sec-head"><p class="eyebrow">08</p><h2>정리 방법, 비용, 적용 기준</h2></header><div class="prose">
+<p>PVC를 지우면 드라이버가 볼륨을 삭제하므로 드라이버보다 PVC를 먼저 지웁니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>kubectl -n ebs-maz delete statefulset pg
+kubectl -n ebs-maz delete pvc --all            # 볼륨 삭제까지 기다립니다
+kubectl delete storageclass ebs-maz-gp3
+aws eks delete-addon --cluster-name my-cluster --addon-name aws-ebs-csi-driver
+aws iam delete-role-policy --role-name ebs-csi-multi-az --policy-name multi-az
+aws iam detach-role-policy --role-name ebs-csi-multi-az \
+  --policy-arn arn:aws:iam::aws:policy/AmazonEBSCSIDriverPolicyV2
+aws iam delete-role --role-name ebs-csi-multi-az</code></pre></div>
+<p>비용은 볼륨에서 늘어납니다. Multi-AZ 볼륨의 요금은 단일 AZ 볼륨의 두 배이고 서울 리전의 gp3 20GiB는 월 1.82달러에서 3.65달러가 됩니다. 쓰기 지연도 대기 AZ까지 다녀오는 만큼 늘어납니다. 그 값은 앞선 글에 있습니다. 파드가 넘어갈 AZ에는 노드 용량이 있어야 합니다.</p>
+<p>이 구성은 복제본을 여러 개 두기 어려운 Stateful 워크로드에서 AZ를 옮길 때 수십 초에서 1분 안팎의 중단을 받아들일 수 있으면 맞습니다. 노드 교체나 AZ를 비우는 작업처럼 계획한 이동은 이 테스트에서 23초 안에 끝났습니다. 몇 초 안에 넘어가야 하는 서비스는 애플리케이션 수준의 복제를 그대로 두는 편이 맞습니다. 이 테스트의 가장 짧은 중단도 10초를 넘었기 때문입니다.</p>
+<p>적용하기 전에 정해 둘 항목입니다.</p>
+<ul>
+<li><b>권한</b>: 드라이버 역할에 권한 두 가지를 넣고 설치 직후에 계획한 이동을 한 번 실행해 페일오버가 되는지 확인합니다.</li>
+<li><b>무응답 노드</b>: <code>out-of-service</code> taint를 누가 어떤 조건에서 넣는지 정합니다. 이 결정이 없으면 파드는 옮겨 가지 않습니다.</li>
+<li><b>AZ 쌍</b>: 드라이버에 맡기면 지연이 가장 낮은 AZ가 대기 AZ가 됩니다. 정해 두려면 <code>allowedTopologies</code>를 사용합니다.</li>
+<li><b>노드 용량</b>: 볼륨의 두 AZ 모두에 파드를 받을 노드가 있거나 뜰 수 있어야 합니다.</li>
+</ul>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>A volume that no longer ties a stateful pod to one AZ</h2></header><div class="prose">
+<p>An EBS volume lives in one Availability Zone (AZ), so a stateful pod on EBS could only come back on a node in that AZ. On November 30, 2026 AWS announced <a href="https://aws.amazon.com/ko/about-aws/whats-new/2026/11/ebs-multi-az-volumes/" target="_blank" rel="noopener">EBS Multi-AZ volumes</a>, which are replicated synchronously to two AZs, and the <a href="https://github.com/kubernetes-sigs/aws-ebs-csi-driver/releases/tag/v1.69.0" target="_blank" rel="noopener">EBS CSI driver v1.69.0</a>, released on December 1, supports them.</p>
+<p>With the two together, the PersistentVolume (PV) allows nodes of two AZs. When the pod is scheduled to a node in the standby AZ, the driver calls a failover, which makes that AZ the active AZ of the volume, and then attaches the volume. The operator does not call the failover API, and a single-instance database that is hard to run with several replicas can also change AZ and start again.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-eks-stateful-pod-ebs-multi-az-volumes-assets/fig01-setup-en.png" alt="Diagram of the client and the EBS CSI controller on the infra node, one data node in each of four AZs, the PostgreSQL pod and the active replica on the 2a node, the standby replica in 2d with synchronous replication, and the 2b and 2c nodes outside the node affinity of the PV. On the right, what the driver decided when it created the volume; at the bottom, the order of the tests" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> The test setup, what the driver decided when it created the volume, and the order of the tests</figcaption></figure>
+<p>However, what is handled automatically ends at the volume. When a node stopped responding, neither Kubernetes nor the driver decided to give that node up, and the pod did not move before that decision was made.</p>
+<p>The latency and the failover of a Multi-AZ volume itself are in an <a href="https://whchoi98.github.io/docs/techblog/aws-core/amazon-ebs-multi-az-volumes/" target="_blank" rel="noopener">earlier post</a>. For this post I ran a PostgreSQL StatefulSet on an Amazon EKS cluster and took the pod's node away in three ways. What I wanted to find out is how long it takes until the pod accepts writes again in the other AZ, and what a person has to do along the way.</p>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>Test setup and how it was measured</h2></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Setup</th></tr>
+</thead>
+<tbody>
+<tr><td>Cluster</td><td>Amazon EKS 1.37 (Seoul Region), Karpenter 1.15.2</td></tr>
+<tr><td>Nodes</td><td>Five c7g.large. One data node per AZ (2a, 2b, 2c, 2d) and one infra node for the driver controller and the client</td></tr>
+<tr><td>Driver</td><td>EKS add-on <code>aws-ebs-csi-driver</code> v1.69.0-eksbuild.1, one controller, EKS Pod Identity</td></tr>
+<tr><td>Workload</td><td>PostgreSQL 17.12 StatefulSet (one replica), 20 GiB PVC, gp3 Multi-AZ volume</td></tr>
+<tr><td>Client</td><td>Commits one INSERT over a new connection about every 0.1 seconds. About 7 per second in normal operation</td></tr>
+<tr><td>Write interruption</td><td>The time from the last INSERT the client had acknowledged to the next acknowledged INSERT</td></tr>
+<tr><td>Step times</td><td>Receive time (ms) of the watch events of the pod, the VolumeAttachment and the nodes, the log of the driver controller, and <code>DescribeVolumes</code> every 0.25 seconds</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> Test setup and how it was measured</p>
+<p>The cluster runs other workloads, so the test used two NodePools and a namespace of its own, and the node plugin of the driver ran on the data nodes only. One data node per AZ was there in advance so that the time to launch a new node is not in the measurement. The driver controller and the client ran on the infra node so that they are never on a node that a test takes away.</p>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>Installing the driver and the permissions for Multi-AZ</h2></header><div class="prose">
+<p>The managed policy that the add-on recommends, <code>AmazonEBSCSIDriverPolicyV2</code>, did not have the two permissions that Multi-AZ volumes need. The <a href="https://github.com/kubernetes-sigs/aws-ebs-csi-driver/blob/v1.69.0/docs/install.md" target="_blank" rel="noopener">installation docs</a> of the driver say to add them as a separate policy until the managed policies include them. <code>ec2:GetAwsNetworkPerformanceData</code> is used to pick the standby AZ, and <code>ec2:FailoverVolumes</code> to fail the volume over.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Role for the driver (EKS Pod Identity)
+aws iam create-role --role-name ebs-csi-multi-az \
+  --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"pods.eks.amazonaws.com"},"Action":["sts:AssumeRole","sts:TagSession"]}]}'
+aws iam attach-role-policy --role-name ebs-csi-multi-az \
+  --policy-arn arn:aws:iam::aws:policy/AmazonEBSCSIDriverPolicyV2
+
+# Extra permissions for Multi-AZ volumes (multi-az.json)
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Action": "ec2:GetAwsNetworkPerformanceData", "Resource": "*"},
+    {"Effect": "Allow", "Action": "ec2:FailoverVolumes",
+     "Resource": "arn:aws:ec2:*:*:volume/*",
+     "Condition": {"StringEquals": {"ec2:ResourceTag/ebs.csi.aws.com/cluster": "true"}}}
+  ]
+}
+aws iam put-role-policy --role-name ebs-csi-multi-az --policy-name multi-az \
+  --policy-document file://multi-az.json
+
+aws eks create-addon --cluster-name my-cluster --addon-name aws-ebs-csi-driver \
+  --addon-version v1.69.0-eksbuild.1 \
+  --pod-identity-associations serviceAccount=ebs-csi-controller-sa,roleArn=arn:aws:iam::111122223333:role/ebs-csi-multi-az</code></pre></div>
+<p>I deployed without the extra policy first. The PVC stayed Pending and the cause was in its events. Once the policy was there, the provisioner created the volume on its next retry.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ kubectl -n ebs-maz describe pvc data-pg-0
+Warning  ProvisioningFailed  ebs.csi.aws.com_ebs-csi-controller-...
+  rpc error: code = Internal desc = Could not create volume "pvc-...":
+  could not select standby availability zones: could not get network performance data:
+  operation error EC2: GetAwsNetworkPerformanceData, https response error StatusCode: 403,
+  api error UnauthorizedOperation: You are not authorized to perform this operation.</code></pre></div>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>A Multi-AZ volume from one StorageClass parameter</h2></header><div class="prose">
+<p>With <code>configurationType: multi-az-1</code> in the StorageClass, the driver creates a Multi-AZ volume. The rest is the same as any EBS StorageClass.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ebs-maz-gp3
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+parameters:
+  type: gp3
+  configurationType: multi-az-1</code></pre></div>
+<p>When the pod was scheduled to the 2a node, the driver created a volume with 2a as the active AZ and 2d as the standby AZ. Both AZs were written to the node affinity of the PV.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ kubectl get pv pvc-11111111-2222-3333-4444-555555555555 \
+    -o jsonpath='{.spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions[*].values}'
+["ap-northeast-2a"] ["ap-northeast-2d"]
+
+$ aws ec2 describe-volumes --volume-ids vol-0aaaaaaaaaaaaaaaa \
+    --query 'Volumes[0].{Az:AvailabilityZone,Type:VolumeType,Size:Size,MultiAz:MultiAvailabilityZoneConfiguration}'
+{
+    "Az": "ap-northeast-2a",
+    "Type": "gp3",
+    "Size": 20,
+    "MultiAz": {
+        "ConfigurationType": "multi-az-1",
+        "StandbyAvailabilityZones": [
+            {"AvailabilityZone": "ap-northeast-2d", "AvailabilityZoneId": "apne2-az4"}
+        ]
+    }
+}</code></pre></div>
+<p>According to the <a href="https://github.com/kubernetes-sigs/aws-ebs-csi-driver/blob/v1.69.0/docs/parameters.md" target="_blank" rel="noopener">parameter docs</a> of the driver, the standby AZ is the one with the lowest network latency from the active AZ among the AZs where the volume can be created. In this test the four AZs with a node plugin of the driver were the candidates. I called <code>GetAwsNetworkPerformanceData</code>, which the driver uses, with the same conditions. The latency seen from 2a was 0.62 ms to 2b, 0.92 ms to 2c and 0.52 ms to 2d, and 2d, which the driver picked, was the lowest.</p>
+<p>To fix the pair of AZs yourself, list only two AZs in <code>allowedTopologies</code> of the StorageClass. With a StorageClass that allowed only 2b and 2c, the driver created a volume with 2b active and 2c standby. A pod cannot go outside the two AZs of its volume. When I cordoned both the 2a and the 2d node and deleted the pod, it stayed Pending although the 2b and 2c nodes were available. The event of the scheduler was <code>2 node(s) didn't match PersistentVolume's node affinity</code>.</p>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>A planned move: the failover the driver calls before the attach</h2></header><div class="prose">
+<p>I started with a move that is planned in advance, such as a node replacement. I cordoned the pod's node, so that no new pod is scheduled to it, and deleted the pod. The new pod was scheduled to the node in the standby AZ, and the log of the driver controller shows the failover call before the attach.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ kubectl cordon ip-10-200-70-10.ap-northeast-2.compute.internal
+$ kubectl -n ebs-maz delete pod pg-0 --wait=false
+
+$ kubectl -n kube-system logs deploy/ebs-csi-controller -c ebs-plugin \
+    | grep -E 'ControllerUnpublishVolume: det|ControllerPublishVolume: att|MAZ volume'
+I1203 05:58:04.798047 controller.go:640] "ControllerUnpublishVolume: detaching" volumeID="vol-0aaaaaaaaaaaaaaaa" nodeID="i-0dddddddddddddddd"
+I1203 05:58:07.974143 controller.go:648] "ControllerUnpublishVolume: detached" volumeID="vol-0aaaaaaaaaaaaaaaa" nodeID="i-0dddddddddddddddd"
+I1203 05:58:08.425088 controller.go:539] "ControllerPublishVolume: attaching" volumeID="vol-0aaaaaaaaaaaaaaaa" nodeID="i-0aaaaaaaaaaaaaaaa"
+I1203 05:58:09.607308 cloud.go:3370] "AttachDisk: MAZ volume failover required" volumeID="vol-0aaaaaaaaaaaaaaaa" currentPrimaryAZ="ap-northeast-2d" targetAZ="ap-northeast-2a"
+I1203 05:58:10.429970 cloud.go:3374] "AttachDisk: MAZ volume failover completed" volumeID="vol-0aaaaaaaaaaaaaaaa" newPrimaryAZ="ap-northeast-2a"
+I1203 05:58:13.228495 controller.go:554] "ControllerPublishVolume: attached" volumeID="vol-0aaaaaaaaaaaaaaaa" nodeID="i-0aaaaaaaaaaaaaaaa" devicePath="/dev/xvdaa"</code></pre></div>
+<figure class="fig"><div class="canvas wide"><img src="amazon-eks-stateful-pod-ebs-multi-az-volumes-assets/fig02-sequence-en.png" alt="The three ways the old pod goes away (planned move, instance terminated, node not responding) and whether the next step continues by itself, the six steps that bring the new pod up in the standby AZ with the component that does each, and what the driver does and what the operator decides" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> The order of a move to the standby AZ and the component that does each step</figcaption></figure>
+<p>The pod went back and forth between 2a and 2d seven times. The write interruption was 11.8 to 22.7 seconds, with a median of 15.5 seconds. Split into parts for the six runs with step times, the failover took 0.8 seconds each time, and most of the time went to detaching the volume from the old node.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Part</th><th>Done by</th><th class="num">Time (6 runs)</th></tr>
+</thead>
+<tbody>
+<tr><td>Old pod stops and is deleted</td><td>kubelet, PostgreSQL</td><td class="num">0.7 to 1.4 s</td></tr>
+<tr><td>Volume detached from the old node</td><td>attach-detach controller, driver</td><td class="num">4.0 to 11.9 s</td></tr>
+<tr><td>Failover and attach to the new node</td><td>driver controller</td><td class="num">3.5 to 5.2 s</td></tr>
+<tr><td>Of that, from the failover call to its completion</td><td>driver controller</td><td class="num">0.82 to 0.87 s</td></tr>
+<tr><td>Container start and Ready</td><td>kubelet, PostgreSQL</td><td class="num">1.7 to 2.4 s</td></tr>
+<tr><td>First INSERT through the Service</td><td>kube-proxy, client</td><td class="num">0.4 to 1.5 s</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Time by part in a planned move. The range of the six runs with step times; for the first move only the write interruption was measured</p>
+<p>Detaching and attaching the volume and starting the pod are steps that a pod on a single-AZ volume also goes through when it moves to another node in the same AZ. What crossing the AZ added was a failover of less than a second.</p>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>A terminated node and a node that stops responding</h2></header><div class="prose">
+<p>I terminated the instance of the pod's node without warning. Karpenter received the <a href="https://karpenter.sh/docs/concepts/disruption/" target="_blank" rel="noopener">termination event</a> and drained the node, and the new pod was scheduled to the node in the standby AZ about 2 seconds later. However, it waited about 55 seconds for the volume to detach from the terminating instance, and the write interruption was a little over a minute both times.</p>
+<p>In an AZ failure no termination event arrives; the node just stops responding. I made this state by stopping the kubelet of the node, while the instance and the PostgreSQL container keep running. After about 48 seconds the node became NotReady and writes started to fail, and after 5 minutes 48 seconds the pod was marked for deletion. Nothing happened after that. Until 8 minutes 17 seconds had passed the pod stayed in Terminating and the StatefulSet created no new pod. This is the behavior that <a href="https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/#non-graceful-node-shutdown" target="_blank" rel="noopener">non-graceful node shutdown handling</a> in the Kubernetes docs describes.</p>
+<p>The docs say to put the <code>out-of-service</code> taint on the node to declare that the node is given up. After the taint the old pod was force-deleted, the volume was detached, and the new pod came up in the standby AZ.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ kubectl taint nodes ip-10-200-20-10.ap-northeast-2.compute.internal \
+    node.kubernetes.io/out-of-service=nodeshutdown:NoExecute
+
+# The measurement record, relative to the time of the taint
+  +9.9s  old pod: object deleted
+ +10.0s  new pod: scheduled to ip-10-200-70-10
+ +15.4s  VolumeAttachment for ip-10-200-20-10 deleted (detached)
+ +17.0s  CSI controller: failover required (ap-northeast-2a -> ap-northeast-2d)
+ +17.9s  CSI controller: failover completed
+ +20.6s  CSI controller: attached
+ +31.5s  new pod: Ready=True
+ +32.1s  client: first INSERT after the outage acknowledged</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Case</th><th class="num">Runs</th><th>Write interruption</th><th>What a person did</th><th>Longest part</th></tr>
+</thead>
+<tbody>
+<tr><td>Planned move</td><td class="num">7</td><td>12 to 23 s (chapter 04)</td><td>cordon and delete the pod</td><td>Detaching the volume from the old node</td></tr>
+<tr><td>Instance terminated</td><td class="num">2</td><td>64.2 s, 65.5 s</td><td>Nothing</td><td>Detaching the volume from the terminating instance, about 55 s</td></tr>
+<tr><td>Node not responding</td><td class="num">3</td><td>25.7 s, 31.5 s, 32.1 s after the taint</td><td><code>out-of-service</code> taint</td><td>The time until the taint. Without it there is no recovery</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> Write interruption in the three cases. For the node that does not respond the values start at the taint; the 48 seconds or so until the node turned NotReady and the time a person took to decide are not included</p>
+<p>In the first run with an unresponsive node the new pod went to the same AZ. When another pod on that node was evicted, Karpenter launched a new node in the same AZ. In an AZ failure no new node comes up in that AZ, so for the other two runs I excluded the AZ from the NodePool for the duration, and the pod went to the standby AZ.</p>
+<p>The Kubernetes docs say to check that the node is powered off before adding this taint. The node in this test was on and PostgreSQL was running. When I looked at the old node after the taint, the volume device was gone and the file system had been shut down. The old pod did not keep writing to the same volume.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># The old node, 43 seconds after the taint
+$ lsblk -dn -o NAME,SIZE
+nvme0n1  20G
+$ dmesg | tail -4
+[  453.399276] EXT4-fs (nvme1n1): shut down requested (2)
+[  453.399898] Aborting journal on device nvme1n1-8.
+[  453.400536] Buffer I/O error on dev nvme1n1, logical block 2655236, lost sync page write
+[  453.401693] JBD2: I/O error when updating journal superblock for nvme1n1-8.</code></pre></div>
+<p>Over the whole test the client had 11,327 INSERTs acknowledged, and when I compared them with the table at the end no row was missing.</p>
+</div></section>
+
+<section class="sec" id="en-s7"><header class="sec-head"><p class="eyebrow">06</p><h2>A missing failover permission: a cause that is not in the pod events</h2></header><div class="prose">
+<p>I ran a planned move with the <code>ec2:FailoverVolumes</code> permission removed. The attach failed and the pod stayed in ContainerCreating. The cause was only in the log of the driver controller. The error message was longer than the 1,024 bytes a VolumeAttachment can hold, so it was not saved, and the pod events showed only a timeout.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># kubectl -n kube-system logs deploy/ebs-csi-controller -c ebs-plugin
+"GRPC error" err="rpc error: code = Internal desc = Could not attach volume \"vol-0aaaaaaaaaaaaaaaa\"
+  to node \"i-0aaaaaaaaaaaaaaaa\": could not failover volume \"vol-0aaaaaaaaaaaaaaaa\" to AZ \"ap-northeast-2a\"
+  before attach: ... operation error EC2: FailoverVolumes, https response error StatusCode: 403,
+  api error UnauthorizedOperation ... because no identity-based policy allows the ec2:FailoverVolumes action."
+
+# kubectl -n kube-system logs deploy/ebs-csi-controller -c csi-attacher
+"Failed to save attach error to VolumeAttachment" err="... status.attachError.message: Too long:
+  may not be more than 1024 bytes"
+
+# kubectl -n ebs-maz describe pod pg-0
+Warning  FailedAttachVolume  AttachVolume.Attach failed for volume "pvc-..." : timed out waiting for
+  external-attacher of ebs.csi.aws.com CSI driver to attach volume vol-0aaaaaaaaaaaaaaaa</code></pre></div>
+<p>The interval between attach retries started at 2 seconds and grew to 130 seconds. So although I restored the permission after 87 seconds, the next attempt that succeeded started at 271 seconds, and the write interruption was 286 seconds.</p>
+<p>This missing permission may not show when the volume is created, because the driver does not look up the latency when there is only one candidate for the standby AZ. A StorageClass with only two AZs in <code>allowedTopologies</code> created a volume without the <code>GetAwsNetworkPerformanceData</code> permission. In such a setup you meet the permission problem for the first time at the first move to the other AZ.</p>
+</div></section>
+
+<section class="sec" id="en-s8"><header class="sec-head"><p class="eyebrow">07</p><h2>What I did not verify</h2></header><div class="prose">
+<ul>
+<li><b>A real AZ failure</b>: in this test the volume was detached from a healthy instance. I did not verify whether <code>DetachVolume</code> completes for an instance in a failed AZ. Kubernetes attaches the volume to the new node only after the detach from the old node is done, so this part decides the recovery time.</li>
+<li><b>No node in the standby AZ</b>: the data nodes were there in advance, so the time Karpenter needs to launch a node is not in the results.</li>
+<li><b>The driver controller on the failed node</b>: the controller ran apart, so the time for a leader change was not measured.</li>
+<li><b>Other setups</b>: io2 volumes, the recovery time of a large database, pods with several volumes and the built-in EBS driver of EKS Auto Mode were not tested.</li>
+<li><b>Other ways to handle it</b>: force-deleting the pod and deleting the Node object were not measured.</li>
+<li><b>Number of runs</b>: each case ran 2 to 7 times. That is not enough to speak of a distribution.</li>
+</ul>
+</div></section>
+
+<section class="sec" id="en-s9"><header class="sec-head"><p class="eyebrow">08</p><h2>Cleaning up, the cost, and when to apply it</h2></header><div class="prose">
+<p>Deleting the PVC makes the driver delete the volume, so delete the PVC before the driver.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>kubectl -n ebs-maz delete statefulset pg
+kubectl -n ebs-maz delete pvc --all            # wait until the volume is deleted
+kubectl delete storageclass ebs-maz-gp3
+aws eks delete-addon --cluster-name my-cluster --addon-name aws-ebs-csi-driver
+aws iam delete-role-policy --role-name ebs-csi-multi-az --policy-name multi-az
+aws iam detach-role-policy --role-name ebs-csi-multi-az \
+  --policy-arn arn:aws:iam::aws:policy/AmazonEBSCSIDriverPolicyV2
+aws iam delete-role --role-name ebs-csi-multi-az</code></pre></div>
+<p>The cost goes up at the volume. A Multi-AZ volume costs twice as much as a single-AZ volume; 20 GiB of gp3 in the Seoul Region goes from 1.82 to 3.65 USD a month. The write latency also grows by the trip to the standby AZ. Those values are in the earlier post. The AZ the pod moves to needs node capacity.</p>
+<p>This setup fits a stateful workload that is hard to run with several replicas and can accept an interruption of tens of seconds to about a minute when it changes AZ. A planned move, such as replacing a node or emptying an AZ, finished within 23 seconds in this test. A service that has to switch within a few seconds is better left on replication at the application level, because even the shortest interruption in this test was over 10 seconds.</p>
+<p>Things to settle before applying it:</p>
+<ul>
+<li><b>Permissions</b>: add the two permissions to the driver role and run one planned move right after the installation to confirm that the failover works.</li>
+<li><b>Unresponsive nodes</b>: decide who adds the <code>out-of-service</code> taint and under which condition. Without that decision the pod does not move.</li>
+<li><b>The pair of AZs</b>: left to the driver, the AZ with the lowest latency becomes the standby AZ. To fix it, use <code>allowedTopologies</code>.</li>
+<li><b>Node capacity</b>: both AZs of the volume need a node that can take the pod, or must be able to launch one.</li>
+</ul>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://aws.amazon.com/ko/about-aws/whats-new/2026/11/ebs-multi-az-volumes/" target="_blank" rel="noopener">Amazon EBS now supports multi-Availability Zone volumes</a></td><td class="nowrap"><span class="l-ko">What's New</span><span class="l-en">What's New</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://github.com/kubernetes-sigs/aws-ebs-csi-driver/releases/tag/v1.69.0" target="_blank" rel="noopener">aws-ebs-csi-driver v1.69.0</a></td><td class="nowrap"><span class="l-ko">GitHub 문서</span><span class="l-en">GitHub docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://github.com/kubernetes-sigs/aws-ebs-csi-driver/blob/v1.69.0/docs/parameters.md" target="_blank" rel="noopener">CreateVolume (StorageClass) parameters (aws-ebs-csi-driver v1.69.0)</a></td><td class="nowrap"><span class="l-ko">GitHub 문서</span><span class="l-en">GitHub docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://github.com/kubernetes-sigs/aws-ebs-csi-driver/blob/v1.69.0/docs/install.md" target="_blank" rel="noopener">Installation, IAM permissions for Multi-AZ volumes (aws-ebs-csi-driver v1.69.0)</a></td><td class="nowrap"><span class="l-ko">GitHub 문서</span><span class="l-en">GitHub docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://docs.aws.amazon.com/eks/latest/userguide/ebs-csi.html" target="_blank" rel="noopener">Use Kubernetes volume storage with Amazon EBS (Amazon EKS User Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://docs.aws.amazon.com/ebs/latest/userguide/ebs-multi-az-volumes.html" target="_blank" rel="noopener">Amazon EBS multi-AZ volumes (Amazon EBS User Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_FailoverVolumes.html" target="_blank" rel="noopener">FailoverVolumes (Amazon EC2 API Reference)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://docs.aws.amazon.com/network-manager/latest/infrastructure-performance/nmip-performance-cli.html" target="_blank" rel="noopener">Monitor Infrastructure Performance using the AWS CLI (GetAwsNetworkPerformanceData)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/#non-graceful-node-shutdown" target="_blank" rel="noopener">Node Shutdowns, Non-graceful node shutdown handling</a></td><td class="nowrap"><span class="l-ko">Kubernetes 문서</span><span class="l-en">Kubernetes docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/" target="_blank" rel="noopener">Force Delete StatefulSet Pods</a></td><td class="nowrap"><span class="l-ko">Kubernetes 문서</span><span class="l-en">Kubernetes docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://karpenter.sh/docs/concepts/disruption/" target="_blank" rel="noopener">Disruption, Interruption (Karpenter)</a></td><td class="nowrap"><span class="l-ko">Karpenter 문서</span><span class="l-en">Karpenter docs</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-12"><td class="num"><b>12</b></td><td class="t"><a href="https://aws.amazon.com/ko/ebs/pricing/" target="_blank" rel="noopener">Amazon EBS pricing</a></td><td class="nowrap"><span class="l-ko">요금 페이지</span><span class="l-en">Pricing page</span></td><td class="nowrap num">2026-12-03</td></tr>
+<tr id="src-13"><td class="num"><b>13</b></td><td class="t"><a href="https://whchoi98.github.io/docs/techblog/aws-core/amazon-ebs-multi-az-volumes/" target="_blank" rel="noopener">Amazon EBS Multi-AZ Volumes (이 블로그의 앞선 글)</a></td><td class="nowrap"><span class="l-ko">이 블로그</span><span class="l-en">This blog</span></td><td class="nowrap num">2026-12-03</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">이 글의 수치는 2026년 12월 3일(한국 시간) 한 계정의 서울 리전(ap-northeast-2)에서 직접 테스트한 결과입니다. Amazon EKS 1.37, EBS CSI 드라이버 v1.69.0(EKS 애드온 v1.69.0-eksbuild.1), Karpenter 1.15.2, PostgreSQL 17.12를 사용했습니다. 노드는 c7g.large(Amazon Linux 2023, kernel 6.18, kubelet v1.37.1)이고 볼륨은 gp3 Multi-AZ 20GiB입니다. 쓰기 중단은 약 0.1초 간격의 INSERT로 쟀으므로 0.2초 안팎의 오차가 있습니다. 노드 무응답은 kubelet을 멈춰서 만들었고 실제 AZ 장애와는 다릅니다. 본문의 시각은 UTC입니다. 계정 ID, 리소스 ID, 노드 이름은 예시 값으로 바꿨습니다. 요금은 2026년 12월 1일에 조회한 서울 리전 가격입니다.</span><span class="l-en">The figures in this post come from my own test in one account in the Seoul Region (ap-northeast-2) on December 3, 2026 (Korea time), with Amazon EKS 1.37, the EBS CSI driver v1.69.0 (EKS add-on v1.69.0-eksbuild.1), Karpenter 1.15.2 and PostgreSQL 17.12. The nodes are c7g.large (Amazon Linux 2023, kernel 6.18, kubelet v1.37.1) and the volume is a 20 GiB gp3 Multi-AZ volume. The write interruption was measured with one INSERT about every 0.1 seconds, so it can be off by about 0.2 seconds. The unresponsive node was made by stopping the kubelet, which is not the same as a real AZ failure. Times in the text are UTC. Account IDs, resource IDs and node names are replaced with example values. Prices are those of the Seoul Region as read on December 1, 2026.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
