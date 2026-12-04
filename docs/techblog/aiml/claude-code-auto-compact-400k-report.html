@@ -1,0 +1,662 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Code auto-compact 400K 기본값의 비용 효율</title>
+<meta name="description" content="Claude Code v2.1.334부터 대화를 요약으로 바꾸기 시작하는 크기가 1M에서 약 400K 토큰으로 내려왔습니다. 같은 작업을 두 크기로 직접 테스트해 세션의 비용, compaction 한 번의 비용, 요약 뒤에 잃는 내용을 확인하고 모델별 절감 폭을 계산한 결과입니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/aiml/claude-code-auto-compact-400k/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --good-bg:#e4f2ea; --warn-bg:#f7eedb; --bad-bg:#f8e5e3;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+.eyebrow{margin:0;font-family:var(--f-data);font-size:12px;letter-spacing:.04em;color:var(--muted)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:0;color:var(--muted);font-size:13.5px}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 언어 이름과 복사 버튼이 있는 상자 */
+.snippet{border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden;min-width:0}
+.snippet-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px 6px 14px;background:var(--soft);border-bottom:1px solid var(--line)}
+.snippet-bar .lang{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent}
+button.copy{font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);cursor:pointer}
+button.copy:hover{border-color:var(--accent);color:var(--accent)}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:var(--good);color:var(--good)}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;white-space:nowrap;line-height:1.6}
+.pill.good{background:var(--good-bg);color:var(--good)}
+.pill.warn{background:var(--warn-bg);color:var(--warn)}
+.pill.bad{background:var(--bad-bg);color:var(--bad)}
+.pill.info{background:var(--soft);color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-04</span><span class="l-en">Published 2026-12-04</span></span><span>AIML</span><span><span class="l-ko">읽는 시간 12분</span><span class="l-en">12 min read</span></span><span class="wide basis"><span class="l-ko">직접 테스트: Claude Code 2.1.336, Sonnet 5.5, 로그 파일 84개를 처리하는 같은 작업을 auto-compact window 400K와 1M으로 조건마다 3회 실행</span><span class="l-en">Tested first-hand: Claude Code 2.1.336, Sonnet 5.5, the same task over 84 log files under 400K and 1M auto-compact windows, 3 runs per condition</span></span></div>
+<h1><span class="l-ko">Claude Code auto-compact 400K 기본값의 비용 효율</span><span class="l-en">Cost efficiency of the 400K auto-compact default in Claude Code</span></h1>
+<p class="thesis"><span class="l-ko">auto-compact window는 Claude Code가 이전 대화를 요약으로 바꾸는 compaction을 시작하는 컨텍스트 크기입니다. v2.1.334부터 기본값 auto가 토큰 수로 1M에서 약 400K로 내려왔습니다. 기본값을 그대로 두면 긴 세션의 비용이 내려가지만 내려가는 폭은 사용하는 모델과 compaction 뒤에 캐시에 다시 쓰는 컨텍스트의 크기에 따라 달라집니다. Claude Code 2.1.336과 Sonnet 5.5로 로그 파일 84개를 처리하는 같은 작업을 window 400K와 1M으로 세 번씩 직접 테스트해 보았습니다. 400K에서는 비용이 31% 낮았습니다. 차이는 캐시 읽기에서만 나왔습니다. 캐시 읽기는 이전 요청과 같은 대화를 다시 보낼 때 낮은 단가로 과금되는 항목입니다. compaction 뒤에는 요약에 없는 초반 파일의 값을 도구 없이 하나도 답하지 못했고 파일에서 다시 찾은 뒤에 모두 답했습니다. 제 작업 환경처럼 compaction 뒤에 다시 쓰는 컨텍스트가 큰 설정으로 계산하면 Fable 5.2의 절감은 11%로 줄어듭니다. 합성 작업 하나와 모델 하나를 측정한 결과이고 응답 품질은 측정하지 않았습니다.</span><span class="l-en">The auto-compact window is the context size at which Claude Code starts compaction, which replaces the earlier conversation with a summary. Since v2.1.334 the default, auto, has come down from 1M to about 400K, counted in tokens. Keeping the default lowers the cost of a long session, but by how much depends on the model and on how much context is written to the cache again after a compaction. I tested it first-hand with Claude Code 2.1.336 and Sonnet 5.5: the same task over 84 log files, three runs each under a 400K and a 1M window. The cost was 31% lower at 400K. The whole difference came from cache reads. A cache read is the low-priced charge for sending again a conversation that an earlier request already sent. After the compaction the model could not answer a single value from the early files without tools, and answered all of them after finding them in the files again. Calculated for a setup like my own, where a lot of context is written again after a compaction, the saving on Fable 5.2 shrinks to 11%. This is one synthetic task measured on one model, and response quality was not measured.</span></p>
+<div class="tags"><span>#Claude Code</span><span>#Auto-compact</span><span>#Compaction</span><span>#Context Window</span><span>#Prompt Caching</span><span>#Token Economics</span></div>
+<ul class="facts"><li><span class="l-ko"><b>세션 비용</b>: 같은 작업의 비용이 window 400K에서 31% 낮았습니다. 캐시 쓰기는 두 조건이 같았고 캐시 읽기만 48% 줄었습니다.</span><span class="l-en"><b>Session cost</b>: The same task cost 31% less under the 400K window. Cache writes were the same in both conditions and only cache reads fell, by 48%.</span></li><li><span class="l-ko"><b>compaction 한 번</b>: 요약을 만드는 요청 하나는 정가로 약 0.08달러였습니다. 대화의 캐시가 살아 있어서 요약 요청도 대화를 캐시에서 읽었습니다.</span><span class="l-en"><b>One compaction</b>: The request that writes the summary cost about 0.08 USD at list price. The conversation's cache was still warm, so the summary request read the conversation from the cache too.</span></li><li><span class="l-ko"><b>잃는 내용</b>: compaction 뒤에 초반 파일 10개의 값을 도구 없이 물었더니 10개 모두 모른다고 답했습니다. 지어낸 답은 없었고 파일에서 다시 찾아 모두 답했습니다.</span><span class="l-en"><b>What is lost</b>: Asked without tools for a value from each of 10 early files after the compaction, the model answered unknown for all 10. It made nothing up and answered all of them after finding them in the files again.</span></li><li><span class="l-ko"><b>내 작업 세션</b>: v2.1.334 이후 400K를 넘는 요청이 43%에서 0%가 됐습니다. 대신 compaction이 자리를 비운 동안이 아닌 작업 도중에 실행됩니다.</span><span class="l-en"><b>My own sessions</b>: Since v2.1.334 the share of requests over 400K went from 43% to 0%. In exchange, compaction now runs in the middle of work instead of while I am away.</span></li><li><span class="l-ko"><b>모델별 계산</b>: 측정값으로 계산한 절감은 지침과 도구가 적은 구성의 Sonnet 5.5에서 46%, 내 작업 환경의 Fable 5.2에서 11%입니다. compaction 뒤에 다시 쓰는 컨텍스트가 클수록 줄어듭니다.</span><span class="l-en"><b>Calculated per model</b>: Calculated from the measured values, the saving is 46% on Sonnet 5.5 in a setup with few instructions and tools, and 11% on Fable 5.2 in my own setup. It shrinks as the context written again after a compaction grows.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">compaction 시점이 정하는 긴 세션의 비용</a><a href="#ko-s2">auto-compact window의 설정과 확인</a><a href="#ko-s3">같은 작업에 적용한 두 가지 window</a><a href="#ko-s4">캐시 읽기에서만 나온 비용 차이</a><a href="#ko-s5">compaction 한 번의 비용과 잃는 내용</a><a href="#ko-s6">실제 작업 세션에서 달라진 것</a><a href="#ko-s7">모델과 구성에 따른 절감 폭</a><a href="#ko-s8">측정하지 않은 것과 한계</a><a href="#ko-s9">비용과 성능의 판단, 사용하기 좋은 사례</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">The compaction point and the cost of a long session</a><a href="#en-s2">Setting and checking the auto-compact window</a><a href="#en-s3">One task under two windows</a><a href="#en-s4">A cost difference from cache reads alone</a><a href="#en-s5">The cost of one compaction and what is lost</a><a href="#en-s6">What changed in real work sessions</a><a href="#en-s7">Saving by model and setup</a><a href="#en-s8">What was not measured, and limits</a><a href="#en-s9">Verdict on cost and performance, and use cases that fit</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>compaction 시점이 정하는 긴 세션의 비용</h2></header><div class="prose">
+<p>Claude Code는 요청을 보낼 때마다 그때까지의 대화 전체를 모델에 다시 보냅니다. 대화가 길어지면 요청 하나가 커지므로 일정 크기에 이르면 이전 대화를 요약으로 바꾸는 compaction을 실행합니다.</p>
+<p>auto-compact window는 이 compaction을 시작하는 컨텍스트 크기입니다. 컨텍스트는 요청 한 번에 모델이 받는 시스템 프롬프트, 도구 정의, 대화 기록 전체를 말하고 크기는 토큰으로 셉니다. 2026년 12월 1일에 나온 Claude Code v2.1.334부터 기본값 <code>auto</code>는 컨텍스트 한도가 1M인 모델에서 약 400K를 사용합니다. 그 전에는 한도 근처까지 대화를 그대로 유지했습니다. 요청마다 다시 읽는 대화를 줄여 긴 세션의 비용을 낮춘다는 점에 이 기능의 의미가 있습니다.</p>
+<p>기본값을 그대로 두면 긴 세션의 비용은 내려갑니다. 직접 테스트한 작업에서는 31% 낮았습니다. 하지만 내려가는 폭은 환경마다 다릅니다. Claude Code는 이미 보낸 대화를 낮은 단가로 다시 읽는 프롬프트 캐싱을 사용하고 compaction 직후의 요청은 프로젝트 지침과 요약을 이 캐시에 다시 기록합니다. 이 양이 큰 제 작업 환경의 값으로 계산하면 절감은 11%였습니다. 요약에 들어가지 않은 세부 내용은 모델이 답하지 못하므로 필요할 때 파일을 다시 읽어야 합니다. 기본값을 유지할지 1M으로 되돌릴지는 세션의 길이, 사용하는 모델, 요청마다 함께 보내는 지침과 도구의 크기로 정하게 됩니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-code-auto-compact-400k-assets/fig01-setup.png" alt="전체 시험 구성. Claude Code 2.1.336 세션이 로그 파일 84개가 든 작업 폴더에서 파일마다 Read 한 번과 record.sh 한 번을 실행하고 두 조건은 autocompact 값 400k와 1m만 다른 구성. 아래에는 측정 방법 표와 시험 순서" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 전체 시험 구성. 같은 작업을 auto-compact window만 바꿔 실행했습니다</figcaption></figure>
+<p>문서는 compaction이 일찍 실행되면 이후의 요청이 작아져 긴 세션이 토큰을 덜 쓴다고 안내합니다. 제가 읽은 문서에는 줄어드는 폭과 compaction 한 번의 비용이 수치로 나와 있지 않았습니다. 일찍 요약해서 줄어드는 비용이 compaction의 비용과 요약에서 빠지는 내용보다 큰지를 직접 측정했습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>auto-compact window의 설정과 확인</h2></header><div class="prose">
+<p>세션이 사용하는 auto-compact window(아래에서는 window)는 <code>/autocompact</code>를 값 없이 실행하면 나옵니다. Claude Code 2.1.336에서 Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5를 확인했고 모두 <code>auto (400k tokens)</code>였습니다. 값을 지정한 세션에서는 지정한 크기가 나옵니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ claude -p "/autocompact" --model claude-fable-5-2
+Auto-compact window for Fable 5.2: auto (400k tokens)
+Auto-compact summarizes the conversation as the context nears this size, or your model's maximum context window if that is smaller.
+The auto setting picks a window tuned for your model and is strongly recommended for the best cost and performance.
+
+$ claude -p "/autocompact" --model claude-fable-5-2 --autocompact 1m
+Auto-compact window for Fable 5.2: 1m tokens (from settings)</code></pre></div>
+<p><a href="https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction" target="_blank" rel="noopener">문서</a>에 따르면 window가 400K일 때 compaction은 약 367K 토큰에서 실행되고 1M일 때는 약 967K 토큰에서 실행됩니다. 설정 방법도 같은 문서에 있습니다. 값은 세션 안에서 <code>/autocompact 1M</code>이나 <code>/autocompact auto</code>로 바꾸고 바꾼 값은 사용자 설정에 모델별로 저장됩니다. 한 번의 실행에만 적용할 때는 <code>--autocompact</code> 플래그를 사용합니다. 모든 모델에 적용할 때는 설정 파일의 <code>autoCompactWindow</code>를, 스크립트에서는 환경 변수 <code>CLAUDE_CODE_AUTO_COMPACT_WINDOW</code>를 사용합니다. 명령과 플래그는 100K 이상의 크기를 받습니다.</p>
+<p>기본값이 <code>auto</code>여도 400K를 넘겨 실행되는 경우가 문서에 있습니다. 시스템 프롬프트, 도구, 지침 파일을 합쳐 요청마다 약 180K 토큰 넘게 보내는 세션은 그 대화의 window가 올라갑니다. 이미 400K를 넘긴 대화를 <code>--resume</code>으로 이어 가면 다음 compaction까지 1M을 사용합니다. 예약 작업, 자체 호스팅 환경, v2.1.334보다 낮은 버전도 1M입니다.</p>
+<p>window에 이르지 않아도 compaction이 실행될 때가 있습니다. 긴 대화를 열어 둔 채 자리를 비우면 Claude Code가 그동안 대화를 요약해 둘 수 있습니다. 이 동작은 <a href="https://code.claude.com/docs/en/settings-reference#idlecompaction" target="_blank" rel="noopener"><code>idleCompaction</code></a> 설정으로 비활성화합니다.</p>
+<p><a href="https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>는 이 변경이 순차 적용 중(rolling out)이라고 적고 있습니다. 제 장비에서도 적용 시점이 보였습니다. 2026년 12월 4일 04시 36분(UTC)에 Sonnet 5.5로 실행한 <code>/autocompact</code>는 <code>1m tokens (default for this model)</code>을 출력했습니다. 약 10분 뒤부터는 같은 명령이 <code>auto (400k tokens)</code>를 출력했습니다. 그 사이에 설정을 바꾸지 않았고 원인은 확인하지 못했습니다. 지금 적용되는 값은 <code>/autocompact</code>의 출력으로 확인합니다.</p>
+<p>Claude API에도 <a href="https://platform.claude.com/docs/en/build-with-claude/compaction" target="_blank" rel="noopener">compaction</a>이라는 베타 기능이 있습니다. API 서버가 대화의 앞부분을 요약으로 바꾸는 별도의 기능이고 이 글에서는 다루지 않습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>같은 작업에 적용한 두 가지 window</h2></header><div class="prose">
+<p>두 조건의 차이는 <code>--autocompact</code>의 값 하나입니다. 로그 파일 84개를 순서대로 읽고 각 파일의 마지막 줄에 있는 값을 <code>./record.sh</code>로 기록하는 작업을 window 400K와 1M으로 3회씩 실행했습니다. 파일 하나는 약 7.4K 토큰입니다. 파일마다 요청이 두 번(Read 한 번, 기록 한 번) 나가므로 세션 하나의 요청은 169개 안팎입니다. 화면 없이 명령으로 실행하는 헤드리스 방식(<code>claude -p</code>)을 사용했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>claude -p "$TASK" --model claude-sonnet-5-5 \
+  --output-format stream-json --verbose \
+  --safe-mode --tools "Read,Bash" \
+  --allowedTools Read "Bash(./record.sh *)" \
+  --max-budget-usd 12 \
+  --autocompact 400k        # 다른 조건은 1m
+
+# $TASK
+The directory data/ holds 84 log files named batch-001.log to batch-084.log.
+Process them strictly in order, one file at a time:
+1. Read the whole file with the Read tool (one call, no offset or limit).
+2. Find its last line, which looks like "TOTAL batch-007 records=412 checksum=58231".
+3. Run: ./record.sh &lt;batch number&gt; &lt;records&gt; &lt;checksum&gt;
+Use exactly one tool call per step. Do not skip, batch or parallelize files, and do not
+write a summary of a file. When all 84 files are recorded, reply with the single word DONE.</code></pre></div>
+<p><code>--safe-mode</code>는 프로젝트 지침 파일인 CLAUDE.md, 플러그인, 외부 도구를 연결하는 MCP 서버 같은 사용자 설정을 불러오지 않고 세션을 시작합니다. 그래서 이 시험은 가벼운 구성입니다. 요청마다 함께 보내는 시스템 프롬프트와 도구 정의가 약 4천 토큰뿐입니다. 두 조건 모두 window를 직접 지정했으므로 기본값의 순차 적용은 결과에 영향을 주지 않습니다.</p>
+<p>비용과 토큰은 세션이 한 줄씩 출력하는 <code>stream-json</code> 이벤트에서 얻었습니다. compaction이 실행되면 <code>compact_boundary</code> 이벤트에 직전과 직후의 토큰 수와 소요 시간이 나옵니다. 아래는 400K 조건 1회차의 이벤트이고 식별자 필드는 뺐습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>{"type": "system", "subtype": "compact_boundary",
+ "compact_metadata": {"trigger": "auto", "pre_tokens": 367633, "post_tokens": 2020,
+                      "cumulative_dropped_tokens": 365613, "duration_ms": 14998}}</code></pre></div>
+<p>요약을 만드는 요청은 대화 요청의 사용량에 나오지 않습니다. 세션이 끝날 때 나오는 <code>result</code> 이벤트에서 모든 요청의 사용량(<code>modelUsage</code>)과 대화 요청의 사용량(<code>usage</code>)의 차이로 구했습니다. 작업이 끝난 뒤에는 같은 세션에 초반 파일 10개와 후반 파일 10개의 SEAL 값을 물었습니다. SEAL 값은 파일 가운데에 한 줄씩 있고 작업에서는 사용하지 않으므로 요약에 남을 이유가 없는 세부 내용입니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>캐시 읽기에서만 나온 비용 차이</h2></header><div class="prose">
+<p>window 400K의 세션은 같은 작업을 31% 낮은 비용으로 끝냈습니다. 결과 파일은 여섯 번의 실행 모두 84줄이 정답과 같았습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>400K 지정</th><th>1M 지정</th><th>차이</th></tr>
+</thead>
+<tbody>
+<tr><td>요청 수</td><td class="num">169</td><td class="num">169</td><td></td></tr>
+<tr><td>compaction 횟수</td><td class="num">1</td><td class="num">0</td><td></td></tr>
+<tr><td>컨텍스트 최대값(토큰)</td><td class="num">367,591</td><td class="num">639,735</td><td></td></tr>
+<tr><td>요청 1회의 컨텍스트 평균(토큰)</td><td class="num">168,505</td><td class="num">324,181</td><td class="num">-48.0%</td></tr>
+<tr><td>캐시 읽기(토큰)</td><td class="num">28,198,347</td><td class="num">54,150,560</td><td class="num">-47.9%</td></tr>
+<tr><td>캐시 쓰기(토큰)</td><td class="num">638,978</td><td class="num">635,687</td><td class="num">+0.5%</td></tr>
+<tr><td>비용(USD)</td><td class="num">5.57</td><td class="num">8.11</td><td class="num">-31.4%</td></tr>
+<tr><td>비용 가운데 캐시 읽기(USD)</td><td class="num">2.82</td><td class="num">5.42</td><td></td></tr>
+<tr><td>비용 가운데 캐시 쓰기(USD)</td><td class="num">2.56</td><td class="num">2.54</td><td></td></tr>
+<tr><td>소요 시간(초)</td><td class="num">226.1</td><td class="num">259.6</td><td class="num">-12.9%</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> 같은 작업의 조건별 결과. 3회 실행의 중앙값이고 비용은 Sonnet 5.5 정가 기준</p>
+<p>차이는 캐시 읽기 한 항목에서 나왔습니다. 프롬프트 캐싱에서는 이전 요청과 같은 앞부분이 캐시 읽기로, 새로 더해진 부분이 캐시 쓰기로 과금됩니다. <a href="https://platform.claude.com/docs/en/about-claude/pricing" target="_blank" rel="noopener">가격 문서</a> 기준으로 Sonnet 5.5의 캐시 읽기 단가는 입력 단가의 0.05배이고 캐시를 1시간 유지하는 쓰기는 2배입니다. 이 유지 시간을 TTL이라고 하고 이번 시험의 캐시 쓰기는 모두 1시간 TTL이었습니다. 새로 읽는 파일은 두 조건에서 같으므로 캐시 쓰기는 같습니다. 달라지는 것은 요청마다 다시 읽는 대화의 크기입니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-code-auto-compact-400k-assets/fig02-context.png" alt="요청마다 다시 읽는 컨텍스트. 두 세션의 요청별 컨텍스트 크기를 그린 선 그래프로 96번째 요청까지 같다가 400K 지정 세션은 약 367K에서 compaction이 실행돼 2,020 토큰으로 내려간 뒤 다시 커지고 1M 지정 세션은 약 64만 토큰까지 커짐. 아래에는 compaction 한 번의 요약 요청, 대화 기록 교체, 다음 요청의 토큰 수와 세션 전체의 캐시 읽기 합계" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 요청마다 다시 읽는 컨텍스트. 선 아래의 넓이가 세션이 캐시에서 읽은 토큰입니다</figcaption></figure>
+<p>그림 2에서 96번째 요청까지는 두 세션이 같습니다. compaction 뒤의 요청 73개가 작은 컨텍스트에서 다시 시작한 만큼 캐시 읽기가 줄었습니다. 1M 조건은 컨텍스트가 약 64만 토큰까지 커졌고 967K에 이르지 않아 compaction이 한 번도 실행되지 않았습니다.</p>
+<p>소요 시간은 400K 조건이 13% 짧았지만 이 차이를 모두 컨텍스트 크기의 효과로 볼 수는 없습니다. 두 조건의 컨텍스트가 같은 처음 20개 파일에서도 파일 하나를 처리하는 시간이 400K 조건은 2.2초에서 2.4초, 1M 조건은 2.6초에서 2.8초로 이미 달랐습니다. 1M 조건 안에서 비교하면 마지막 20개 파일의 처리 시간이 처음 20개 파일보다 21%에서 26% 길었습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>compaction 한 번의 비용과 잃는 내용</h2></header><div class="prose">
+<p>compaction 한 번은 요청 하나였고 정가로 0.07달러에서 0.08달러였습니다. 요약 요청은 그때까지의 대화 약 36만 토큰을 캐시에서 읽었습니다. 캐시에 없는 입력은 9,360 토큰, 출력한 요약은 1,825 토큰에서 2,285 토큰이었고 12.2초에서 15.0초가 걸렸습니다. 대화 기록은 약 36만 8천 토큰에서 2천 토큰 안팎이 됐고 다음 요청이 캐시에 다시 쓴 양은 3,159 토큰에서 3,609 토큰이었습니다.</p>
+<p>이 비용이 작은 것은 대화의 캐시가 살아 있을 때 요약했기 때문입니다. <a href="https://code.claude.com/docs/en/prompt-caching#compacting-the-conversation" target="_blank" rel="noopener">문서</a>는 캐시가 만료된 뒤에 요약하면 요약 요청이 대화 전체를 캐시 없는 입력으로 다시 처리한다고 안내합니다. 같은 요약을 캐시 없이 했다면 Sonnet 5.5 정가로 약 0.76달러로 계산됩니다.</p>
+<p>요약에 들어가지 않은 내용은 남지 않았습니다. compaction은 48번째 파일을 기록한 직후에 실행됐습니다. 작업이 끝난 뒤 초반 파일 10개(5번부터 42번 사이)와 후반 파일 10개(61번부터 83번 사이)의 SEAL 값을 도구 없이 답하게 했습니다. 400K 조건은 세 번 모두 초반 10개를 <code>unknown</code>으로 답했고 지어낸 값은 없었습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 질문
+Recall check. Do not call any tool for this question; answer only from what you remember of this conversation.
+Each log file had one line of the form "SEAL batch-NNN code=XXXX-XXXX". Give the code for each file below,
+one per line as "batch-NNN XXXX-XXXX". Write "batch-NNN unknown" if you do not remember it; do not guess.
+
+# 답 (400K 지정, 1회차, 20줄 가운데 일부)
+batch-005 unknown
+batch-006 unknown
+batch-008 unknown
+...
+batch-042 unknown
+batch-061 CB5M-MH49
+batch-062 7FSA-KHN4
+...
+batch-083 EWB2-94B6</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>질문</th><th>400K 지정</th><th>1M 지정</th></tr>
+</thead>
+<tbody>
+<tr><td>도구 없이, 초반 파일 10개</td><td>정답 0개, 모름 10개</td><td>정답 10개</td></tr>
+<tr><td>도구 없이, 후반 파일 10개</td><td>정답 10개</td><td>정답 10개</td></tr>
+<tr><td>위 질문 하나의 비용</td><td>약 0.03달러</td><td>약 0.07달러</td></tr>
+<tr><td>도구를 허용한 뒤의 최종 답</td><td>정답 20개</td><td>정답 20개</td></tr>
+<tr><td>다시 찾는 데 사용한 도구</td><td>1회차 Read 10회, 2회차와 3회차 grep 1회</td><td>없음</td></tr>
+<tr><td>다시 찾는 비용</td><td>0.37달러, 0.07달러, 0.07달러</td><td>약 0.07달러</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> 기억 확인 질문의 결과. 조건마다 3회 실행했고 틀린 답은 없었음</p>
+<p>도구를 허용한 뒤에는 400K 조건도 20개를 모두 답했고 다시 찾는 비용은 방법에 따라 달랐습니다. 1회차는 파일 10개를 Read로 다시 읽어 약 7만 5천 토큰을 캐시에 새로 썼습니다. 2회차와 3회차는 아래 명령 한 번으로 SEAL 줄만 찾았습니다. 다시 찾는 비용은 가장 큰 1회차도 0.37달러였고 compaction으로 줄인 2.54달러보다 작습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>grep -H "^SEAL" batch-005.log batch-006.log batch-008.log batch-011.log batch-022.log \
+  batch-025.log batch-027.log batch-034.log batch-036.log batch-042.log</code></pre></div>
+<p>1M 조건은 대화 전체가 남아 있어 도구 없이 20개를 답했습니다. 하지만 그 질문 하나가 약 64만 토큰을 캐시에서 다시 읽었고 같은 질문의 비용이 400K 조건의 두 배였습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>실제 작업 세션에서 달라진 것</h2></header><div class="prose">
+<p>이 장비에 남아 있는 제 Claude Code 세션 기록에서도 요청은 작아졌습니다. 2026년 11월 17일 이후의 기록을 v2.1.334 이전과 이후로 나눠 집계했습니다. 두 기간의 작업이 다르므로 통제한 비교는 아니고 이 기간의 요청은 대부분 Fable 5.2입니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-code-auto-compact-400k-assets/fig03-sessions.png" alt="내 작업 세션의 변화. 왼쪽은 요청 1회의 컨텍스트 크기를 50K 토큰 구간별 비율로 그린 막대그래프로 v2.1.334 이후의 요청은 400K 아래에만 분포. 오른쪽 위는 compaction이 실행된 지점을 버전 전후와 window 도달, 자리를 비운 동안으로 나눈 점 그림. 오른쪽 아래는 소요 시간, 직후 요청의 캐시 쓰기, compaction 사이의 요청 수" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 3.</b> 내 작업 세션의 변화. 요청의 크기는 줄었고 compaction은 약 370K 토큰에서 작업 도중에 실행됩니다</figcaption></figure>
+<p>요청 1회의 컨텍스트 중앙값은 363,643 토큰에서 262,134 토큰이 됐습니다. 400K를 넘는 요청은 43.3%에서 0%가 됐고 요청 1회의 평균 캐시 읽기는 35% 줄었습니다.</p>
+<p>compaction이 실행되는 때도 달라졌습니다. 직전 요청과의 간격이 약 53분인 compaction은 자리를 비운 동안 실행된 것으로, 1초에서 87초인 것은 window에 이르러 실행된 것으로 분류했습니다. 이전에는 window에 이르러 실행된 것이 5회, 자리를 비운 동안 실행된 것이 132회였습니다. 대화가 1M에 이르기 전에 대부분 자리를 비운 사이에 요약됐고 그때의 대화 크기는 중앙값 459,575 토큰이었습니다. 이후에는 window에 이르러 실행된 것이 19회, 자리를 비운 동안 실행된 것이 6회입니다. compaction 사이의 요청 수는 중앙값 78개에서 53개가 됐습니다.</p>
+<p>window에 이르러 실행되는 compaction은 작업 도중에 일어나고 소요 시간의 중앙값은 119초였습니다. 시험의 12초에서 15초와 차이가 큽니다. 요약 요청의 출력은 세션 기록에 남지 않아 이유를 확인하지 못했습니다.</p>
+<p>compaction 뒤에 캐시에 다시 쓰는 양도 시험과 달랐습니다. 직후 요청의 컨텍스트는 평균 152,656 토큰이었고 그 가운데 128,170 토큰이 캐시에 새로 쓰였습니다. 시험에서는 이 값이 4천 토큰에 못 미쳤습니다. <a href="https://code.claude.com/docs/en/context-window#what-survives-compaction" target="_blank" rel="noopener">문서</a>에 따르면 compaction 뒤에는 프로젝트의 CLAUDE.md와 auto memory(Claude Code가 세션 사이에 남기는 메모)가 디스크에서 다시 들어옵니다. skill(필요할 때 불러오는 작업 지침)의 설명 목록도 다시 만들어지고 최근에 읽거나 수정한 파일을 다섯 개까지 다시 읽습니다. 이 프로젝트 컨텍스트는 대화와 함께 캐시되므로 파일이 그대로여도 compaction 뒤에 캐시에 다시 기록됩니다. 제 환경은 지침, 메모리, skill, MCP 도구가 많고 compaction 직후의 대화 기록도 중앙값 45,513 토큰으로 시험의 2천 토큰보다 깁니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s7"><header class="sec-head"><p class="eyebrow">06</p><h2>모델과 구성에 따른 절감 폭</h2></header><div class="prose">
+<p>절감 폭은 모델의 단가와 compaction 뒤에 다시 쓰는 양에 따라 11%에서 46%까지 계산됐습니다. 이 챕터의 값은 모두 계산값입니다. 요청마다 캐시된 컨텍스트를 읽고 새로 늘어난 양을 캐시에 쓰며 window에 이르면 요약 요청 한 번과 다시 쓰기가 일어난다고 놓고 요청 단위로 더했습니다. 같은 방법으로 시험을 계산하면 400K 조건이 5.54달러(측정 5.57달러), 1M 조건이 8.01달러(측정 8.11달러)로 측정과 1% 안팎 차이입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구성</th><th>모델</th><th>400K(USD)</th><th>1M(USD)</th><th>절감</th><th>5분 TTL일 때의 절감</th></tr>
+</thead>
+<tbody>
+<tr><td>가벼운 구성</td><td>Sonnet 5.5</td><td class="num">0.0353</td><td class="num">0.0648</td><td class="num">45.6%</td><td class="num">49.9%</td></tr>
+<tr><td>가벼운 구성</td><td>Opus 5.5</td><td class="num">0.0706</td><td class="num">0.1296</td><td class="num">45.6%</td><td class="num">49.9%</td></tr>
+<tr><td>가벼운 구성</td><td>Fable 5.2</td><td class="num">0.1037</td><td class="num">0.1621</td><td class="num">36.1%</td><td class="num">41.9%</td></tr>
+<tr><td>내 작업 환경</td><td>Sonnet 5.5</td><td class="num">0.0706</td><td class="num">0.0929</td><td class="num">23.9%</td><td class="num">28.5%</td></tr>
+<tr><td>내 작업 환경</td><td>Opus 5.5</td><td class="num">0.1413</td><td class="num">0.1858</td><td class="num">23.9%</td><td class="num">28.5%</td></tr>
+<tr><td>내 작업 환경</td><td>Fable 5.2</td><td class="num">0.2306</td><td class="num">0.2598</td><td class="num">11.2%</td><td class="num">16.5%</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> 긴 세션에서 요청 1회의 비용과 window 400K의 절감 폭. 정가 기준 계산값이고 비용 열은 캐시 쓰기가 1시간 TTL일 때의 값</p>
+<p>가벼운 구성은 시험의 값입니다. 요청마다 3,783 토큰이 늘고 compaction 뒤에 다시 기록하는 양은 시험 1회차의 값입니다. 내 작업 환경은 세션 기록의 평균입니다. 요청마다 3,742 토큰이 늘고 compaction 뒤에 다시 기록하는 양은 앞 챕터의 평균값입니다. 요약 요청의 출력은 기록에 없어 8,000 토큰으로 가정했습니다.</p>
+<p>Fable 5.2의 절감이 작은 이유는 단가 구조에 있습니다. Fable 5.2의 캐시 읽기 단가는 입력의 0.025배로 Sonnet 5.5와 Opus 5.5의 절반입니다. 다시 읽는 비용이 낮은 모델에서는 일찍 요약해서 줄어드는 금액이 작고 입력의 2배인 캐시 쓰기의 비중이 커집니다. 내 작업 환경의 Fable 5.2에서 compaction 한 번은 약 2.52달러로 계산됩니다. 요약 요청이 0.47달러, 직후의 다시 쓰기가 2.05달러입니다.</p>
+<p>다시 쓰는 양이 커질수록 절감은 줄어듭니다. 내 작업 환경의 값에서 다시 쓰는 양만 바꾸면 Fable 5.2의 절감은 6만 토큰에서 19.5%, 18만 토큰에서 0.7%입니다. 함께 보내는 컨텍스트가 큰 세션의 window를 Claude Code가 올려 주는 것과 같은 방향입니다. 요청마다 늘어나는 양이 큰 작업에서도 절감이 줄어듭니다. 요청 1회의 증가량이 Fable 5.2에서 약 7,400 토큰, Sonnet 5.5와 Opus 5.5에서 약 15,000 토큰을 넘으면 400K가 1M보다 비싸게 계산됐습니다. 세션의 길이도 조건입니다. 대화가 compaction이 실행되는 크기에 이르지 않는 세션은 두 설정의 비용이 같습니다. 시험의 구성으로 계산하면 첫 compaction 직후인 요청 97개에서는 400K가 1.5% 비쌌고 요청 130개에서 22%, 169개에서 31% 낮아졌습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s8"><header class="sec-head"><p class="eyebrow">07</p><h2>측정하지 않은 것과 한계</h2></header><div class="prose">
+<ul>
+<li><b>작업 하나</b>: 파일을 순서대로 읽고 기록하는 합성 작업이고 앞에서 읽은 내용을 다시 참조하지 않습니다. 앞의 내용을 자주 참조하는 작업은 다시 읽는 비용이 더 듭니다.</li>
+<li><b>모델 하나</b>: 측정은 Sonnet 5.5로만 했습니다. Fable 5.2와 Opus 5.5의 값은 같은 토큰 수에 정가를 적용한 계산입니다.</li>
+<li><b>응답 품질</b>: 컨텍스트가 작아진 뒤에 답의 품질이 달라지는지는 측정하지 않았습니다. 작업 결과가 모두 정답이었다는 것만 확인했습니다.</li>
+<li><b>캐시 TTL</b>: API 키나 클라우드 제공자로 사용할 때의 기본값인 5분 TTL은 계산만 했습니다.</li>
+<li><b>세션 기록의 비교</b>: v2.1.334 이후의 기간이 사흘이고 요약 요청의 토큰은 세션 기록에 없어 가정한 값입니다.</li>
+<li><b>소요 시간</b>: 컨텍스트가 같은 구간에서도 두 조건의 속도가 달라 시간 차이의 원인을 나누지 못했습니다.</li>
+<li><b>비용</b>: 정가 기준 값이고 청구서와 대조하지 않았습니다.</li>
+</ul>
+</div></section>
+
+<section class="sec" id="ko-s9"><header class="sec-head"><p class="eyebrow">08</p><h2>비용과 성능의 판단, 사용하기 좋은 사례</h2></header><div class="prose">
+<p>기본값 400K는 대화가 400K를 넘겨 이어지는 긴 세션에서 비용을 낮췄고 작업 결과는 같았으므로 그대로 두는 것이 유리합니다. 계산한 범위에서 400K가 더 비싼 경우는 요청마다 늘어나는 양이 큰 작업뿐이었습니다. 트레이드 오프가 있습니다. 요약에 없는 세부 내용은 파일에서 다시 찾아야 하고 compaction이 작업 도중에 실행됩니다. 표 4는 요청 1회를 기준으로 얻는 것과 내는 것을 두 구성에서 비교한 것입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>요청 1회 기준</th><th>가벼운 구성, Sonnet 5.5</th><th>내 작업 환경, Fable 5.2</th></tr>
+</thead>
+<tbody>
+<tr><td>컨텍스트가 작아져 줄어드는 비용</td><td class="num">0.0299달러</td><td class="num">0.0605달러</td></tr>
+<tr><td>compaction이 잦아져 늘어나는 비용</td><td class="num">0.0004달러</td><td class="num">0.0313달러</td></tr>
+<tr><td>남는 절감</td><td class="num">0.0295달러</td><td class="num">0.0292달러</td></tr>
+<tr><td>compaction 간격</td><td class="num">요청 96개</td><td class="num">요청 58개</td></tr>
+<tr><td>compaction 한 번의 소요 시간(측정)</td><td class="num">12초에서 15초</td><td class="num">119초(중앙값)</td></tr>
+<tr><td>요약에 없는 내용(측정)</td><td>도구 없이 답하지 못함, 파일에서 다시 찾아 모두 답함</td><td>측정하지 않음</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 4.</b> window 400K의 비용과 성능. 측정이라고 적지 않은 행은 정가 기준 계산값이고 1M과 비교한 차이</p>
+<p>제 환경의 계산에서는 컨텍스트가 작아져 줄어든 비용의 절반을 잦아진 compaction이 다시 가져갑니다. 다시 기록하는 양을 절반 아래로 줄인 계산에서 절감이 1.7배가 됐으므로 window를 1M으로 되돌리는 것보다 요청마다 함께 보내는 컨텍스트를 줄이는 편이 유리합니다. CLAUDE.md와 메모리를 짧게 유지하고 사용하지 않는 MCP 서버와 skill을 정리하면 compaction 뒤에 다시 쓰는 양이 줄어듭니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>사례</th><th>설정</th><th>이번 시험에서 확인한 것</th></tr>
+</thead>
+<tbody>
+<tr><td>파일이나 항목을 차례로 처리하는 긴 배치 작업</td><td>기본값 <code>auto</code> 유지</td><td>비용이 31% 낮았고 결과는 두 조건이 같았음</td></tr>
+<tr><td>헤드리스 실행과 자동화 스크립트</td><td>기본값 유지, 크기를 고정할 때는 <code>--autocompact</code></td><td><code>claude -p</code>에도 400K가 적용됐고 플래그는 저장된 설정을 바꾸지 않았음</td></tr>
+<tr><td>지침과 도구가 적은 프로젝트의 긴 세션</td><td>기본값 유지</td><td>계산한 절감이 36%에서 46%</td></tr>
+<tr><td>지침, 메모리, MCP 도구가 많은 환경</td><td>기본값 유지, 함께 보내는 컨텍스트 정리</td><td>계산한 절감이 11%에서 24%, compaction 직후에 다시 기록하는 양이 큼</td></tr>
+<tr><td>앞에서 읽은 세부 값을 계속 참조하는 작업</td><td>그 실행만 <code>claude --autocompact 1m</code>, 또는 필요한 값을 파일에 기록</td><td>요약에 없는 값은 도구 없이 답하지 못했고 <code>grep</code> 한 번으로 다시 찾았음</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 5.</b> 사례별 설정. 확인한 것은 이번 시험의 측정값과 계산값</p>
+<p>첫 compaction에 이르지 않는 짧은 세션에는 이 변경의 영향이 없습니다. 큰 파일을 연속으로 읽어 요청마다 늘어나는 양이 큰 작업은 compaction이 잦아져 계산에서 400K가 더 비쌌습니다.</p>
+<p>compaction이 작업 도중에 실행되는 것이 불편하면 작업이 끝나는 지점에서 <code>/compact</code>를 직접 실행합니다. 뒤에서 다시 필요한 값은 대화에만 두지 않고 파일에 기록해 둡니다. 응답 품질이 컨텍스트 크기에 따라 달라지는지는 이 시험으로 알 수 없습니다. 품질이 중요한 작업은 <code>--autocompact</code>로 두 크기를 지정해 같은 작업을 비교하는 일이 남아 있습니다.</p>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>The compaction point and the cost of a long session</h2></header><div class="prose">
+<p>Every time Claude Code sends a request, it sends the whole conversation so far to the model again. A longer conversation makes every request larger, so at a certain size Claude Code runs compaction, which replaces the earlier conversation with a summary.</p>
+<p>The auto-compact window is the context size at which this compaction starts. The context is everything the model receives in one request: the system prompt, the tool definitions and the conversation history, and its size is counted in tokens. Since Claude Code v2.1.334, released on December 1, 2026, the default, <code>auto</code>, uses about 400K on models with a 1M context limit. Before that, the conversation was kept as it was until it came near the limit. What this feature means is that a long session costs less because each request reads less conversation again.</p>
+<p>Keeping the default lowers the cost of a long session. In the task I tested, it was 31% lower. But the size of the saving differs by environment. Claude Code uses prompt caching, which reads a conversation that was already sent at a low price, and the request right after a compaction writes the project instructions and the summary to this cache again. Calculated with the values of my own setup, where that amount is large, the saving was 11%. The model cannot answer details that did not make it into the summary, so the files have to be read again when they are needed. Whether to keep the default or go back to 1M is decided by the length of the session, the model, and the size of the instructions and tools sent with every request.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-code-auto-compact-400k-assets/fig01-setup-en.png" alt="The whole test setup. A Claude Code 2.1.336 session runs one Read and one record.sh per file in a workspace of 84 log files, and the two conditions differ only in the autocompact value, 400k or 1m. Below are a table of how it was measured and the order of the tests" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> The whole test setup. The same task ran with only the auto-compact window changed</figcaption></figure>
+<p>The docs say that when compaction runs sooner, later requests are smaller and a long session uses fewer tokens. The docs I read give no figure for how much less, or for what one compaction costs. I measured whether the cost saved by summarizing sooner is larger than the cost of the compaction and of what the summary leaves out.</p>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>Setting and checking the auto-compact window</h2></header><div class="prose">
+<p>Running <code>/autocompact</code> with no value shows the auto-compact window (the window, from here on) of the session. On Claude Code 2.1.336 I checked Fable 5.2, Opus 5.5, Sonnet 5.5 and Haiku 5.5, and all of them showed <code>auto (400k tokens)</code>. A session with a size set shows that size.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ claude -p "/autocompact" --model claude-fable-5-2
+Auto-compact window for Fable 5.2: auto (400k tokens)
+Auto-compact summarizes the conversation as the context nears this size, or your model's maximum context window if that is smaller.
+The auto setting picks a window tuned for your model and is strongly recommended for the best cost and performance.
+
+$ claude -p "/autocompact" --model claude-fable-5-2 --autocompact 1m
+Auto-compact window for Fable 5.2: 1m tokens (from settings)</code></pre></div>
+<p>According to the <a href="https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction" target="_blank" rel="noopener">docs</a>, compaction runs at about 367K tokens with a 400K window and at about 967K tokens with a 1M window. The same page covers how to set it. Inside a session, <code>/autocompact 1M</code> or <code>/autocompact auto</code> changes the value, and the new value is saved per model in the user settings. The <code>--autocompact</code> flag applies to one launch only. <code>autoCompactWindow</code> in a settings file applies to every model, and the environment variable <code>CLAUDE_CODE_AUTO_COMPACT_WINDOW</code> is for scripts. The command and the flag accept sizes of 100K or more.</p>
+<p>The docs list cases where a session on <code>auto</code> still runs past 400K. A session that sends more than about 180K tokens of system prompt, tools and instruction files with every request gets a raised window for that conversation. A conversation already past 400K that is continued with <code>--resume</code> uses 1M until its next compaction. Scheduled tasks, self-hosted environments and versions before v2.1.334 also use 1M.</p>
+<p>Compaction can also run before the window is reached. If a long conversation is left open and idle, Claude Code can summarize it in the meantime. The <a href="https://code.claude.com/docs/en/settings-reference#idlecompaction" target="_blank" rel="noopener"><code>idleCompaction</code></a> setting disables this.</p>
+<p>The <a href="https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a> says this change is rolling out. I saw the moment it arrived on my machine. At 04:36 UTC on December 4, 2026, <code>/autocompact</code> on Sonnet 5.5 printed <code>1m tokens (default for this model)</code>. From about 10 minutes later, the same command printed <code>auto (400k tokens)</code>. I changed no setting in between and did not find the cause. The value in effect now is the one <code>/autocompact</code> prints.</p>
+<p>The Claude API also has a beta feature named <a href="https://platform.claude.com/docs/en/build-with-claude/compaction" target="_blank" rel="noopener">compaction</a>. It is a separate feature in which the API server replaces the older part of a conversation with a summary, and this post does not cover it.</p>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>One task under two windows</h2></header><div class="prose">
+<p>The two conditions differ in one value, that of <code>--autocompact</code>. The task reads 84 log files in order and records the values on the last line of each file with <code>./record.sh</code>, and I ran it three times each under a 400K and a 1M window. One file is about 7.4K tokens. Each file takes two requests (one Read, one record), so a session has about 169 requests. I ran it headless (<code>claude -p</code>), that is, from a command with no interactive screen.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>claude -p "$TASK" --model claude-sonnet-5-5 \
+  --output-format stream-json --verbose \
+  --safe-mode --tools "Read,Bash" \
+  --allowedTools Read "Bash(./record.sh *)" \
+  --max-budget-usd 12 \
+  --autocompact 400k        # 1m in the other condition
+
+# $TASK
+The directory data/ holds 84 log files named batch-001.log to batch-084.log.
+Process them strictly in order, one file at a time:
+1. Read the whole file with the Read tool (one call, no offset or limit).
+2. Find its last line, which looks like "TOTAL batch-007 records=412 checksum=58231".
+3. Run: ./record.sh &lt;batch number&gt; &lt;records&gt; &lt;checksum&gt;
+Use exactly one tool call per step. Do not skip, batch or parallelize files, and do not
+write a summary of a file. When all 84 files are recorded, reply with the single word DONE.</code></pre></div>
+<p><code>--safe-mode</code> starts a session without loading user customizations such as CLAUDE.md (the project instruction file), plugins and MCP servers, which connect external tools. So this test is a lean setup. The system prompt and tool definitions sent with every request are only about 4K tokens. Both conditions set the window explicitly, so the rollout of the default does not affect the result.</p>
+<p>Cost and tokens come from the <code>stream-json</code> events the session prints line by line. When compaction runs, a <code>compact_boundary</code> event gives the token counts before and after, and the duration. This is the event from run 1 of the 400K condition, with identifier fields removed.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>{"type": "system", "subtype": "compact_boundary",
+ "compact_metadata": {"trigger": "auto", "pre_tokens": 367633, "post_tokens": 2020,
+                      "cumulative_dropped_tokens": 365613, "duration_ms": 14998}}</code></pre></div>
+<p>The request that writes the summary does not appear in the usage of the conversation requests. I took it as the difference, in the <code>result</code> event at the end of the session, between the usage of all requests (<code>modelUsage</code>) and the usage of the conversation requests (<code>usage</code>). After the task finished, I asked the same session for the SEAL values of 10 early files and 10 late files. A SEAL value sits on one line in the middle of each file and the task never uses it, so it is a detail the summary has no reason to keep.</p>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>A cost difference from cache reads alone</h2></header><div class="prose">
+<p>The session with the 400K window finished the same task at a 31% lower cost. In all six runs, the 84 rows of the result file matched the answers.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>400K window</th><th>1M window</th><th>Difference</th></tr>
+</thead>
+<tbody>
+<tr><td>Requests</td><td class="num">169</td><td class="num">169</td><td></td></tr>
+<tr><td>Compactions</td><td class="num">1</td><td class="num">0</td><td></td></tr>
+<tr><td>Largest context (tokens)</td><td class="num">367,591</td><td class="num">639,735</td><td></td></tr>
+<tr><td>Mean context per request (tokens)</td><td class="num">168,505</td><td class="num">324,181</td><td class="num">-48.0%</td></tr>
+<tr><td>Cache reads (tokens)</td><td class="num">28,198,347</td><td class="num">54,150,560</td><td class="num">-47.9%</td></tr>
+<tr><td>Cache writes (tokens)</td><td class="num">638,978</td><td class="num">635,687</td><td class="num">+0.5%</td></tr>
+<tr><td>Cost (USD)</td><td class="num">5.57</td><td class="num">8.11</td><td class="num">-31.4%</td></tr>
+<tr><td>Cache reads within the cost (USD)</td><td class="num">2.82</td><td class="num">5.42</td><td></td></tr>
+<tr><td>Cache writes within the cost (USD)</td><td class="num">2.56</td><td class="num">2.54</td><td></td></tr>
+<tr><td>Duration (seconds)</td><td class="num">226.1</td><td class="num">259.6</td><td class="num">-12.9%</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> Results of the same task per condition. Medians of 3 runs, cost at the Sonnet 5.5 list price</p>
+<p>The difference came from one item, cache reads. With prompt caching, the leading part of a request that matches the previous request is billed as a cache read and the newly added part as a cache write. On the <a href="https://platform.claude.com/docs/en/about-claude/pricing" target="_blank" rel="noopener">pricing page</a>, a cache read on Sonnet 5.5 costs 0.05 times the input price and a write that keeps the cache for one hour costs 2 times. That lifetime is called the TTL, and every cache write in this test was on the 1-hour TTL. The files newly read are the same in both conditions, so cache writes are the same. What differs is the size of the conversation each request reads again.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-code-auto-compact-400k-assets/fig02-context-en.png" alt="The context every request reads again. A line chart of the context size per request of the two sessions, equal up to request 96, after which the 400K session compacts at about 367K, drops to 2,020 tokens and grows again while the 1M session grows to about 640K tokens. Below are the token counts of the summary request, the replaced history and the next request of one compaction, and the cache read totals of the whole session" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> The context every request reads again. The area under a line is what the session read from the cache</figcaption></figure>
+<p>In Figure 2 the two sessions are equal up to request 96. Cache reads fell by as much as the 73 requests after the compaction started again from a small context. The 1M condition grew to about 640K tokens of context, never reached 967K, and never compacted.</p>
+<p>The 400K condition was 13% shorter in duration, but that difference cannot all be attributed to context size. Even in the first 20 files, where the two conditions have the same context, the time per file already differed: 2.2 to 2.4 seconds in the 400K condition and 2.6 to 2.8 seconds in the 1M condition. Within the 1M condition, the last 20 files took 21% to 26% longer per file than the first 20.</p>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>The cost of one compaction and what is lost</h2></header><div class="prose">
+<p>One compaction was one request and cost 0.07 to 0.08 USD at list price. The summary request read the conversation so far, about 360K tokens, from the cache. Its uncached input was 9,360 tokens, the summary it wrote was 1,825 to 2,285 tokens, and it took 12.2 to 15.0 seconds. The conversation history went from about 368K tokens to around 2K, and the next request wrote 3,159 to 3,609 tokens to the cache again.</p>
+<p>This cost is small because the summary was written while the conversation's cache was still warm. The <a href="https://code.claude.com/docs/en/prompt-caching#compacting-the-conversation" target="_blank" rel="noopener">docs</a> say that when the summary is written after the cache has expired, the summary request reprocesses the whole conversation as uncached input. Without the cache, the same summary is calculated at about 0.76 USD at the Sonnet 5.5 list price.</p>
+<p>What did not go into the summary was gone. The compaction ran right after the 48th file was recorded. After the task finished, I had the session answer, without tools, the SEAL values of 10 early files (between 5 and 42) and 10 late files (between 61 and 83). In all three runs the 400K condition answered <code>unknown</code> for the 10 early files and made no value up.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Question
+Recall check. Do not call any tool for this question; answer only from what you remember of this conversation.
+Each log file had one line of the form "SEAL batch-NNN code=XXXX-XXXX". Give the code for each file below,
+one per line as "batch-NNN XXXX-XXXX". Write "batch-NNN unknown" if you do not remember it; do not guess.
+
+# Answer (400K window, run 1, part of the 20 lines)
+batch-005 unknown
+batch-006 unknown
+batch-008 unknown
+...
+batch-042 unknown
+batch-061 CB5M-MH49
+batch-062 7FSA-KHN4
+...
+batch-083 EWB2-94B6</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Question</th><th>400K window</th><th>1M window</th></tr>
+</thead>
+<tbody>
+<tr><td>Without tools, 10 early files</td><td>0 correct, 10 unknown</td><td>10 correct</td></tr>
+<tr><td>Without tools, 10 late files</td><td>10 correct</td><td>10 correct</td></tr>
+<tr><td>Cost of that one question</td><td>about 0.03 USD</td><td>about 0.07 USD</td></tr>
+<tr><td>Final answer after tools were allowed</td><td>20 correct</td><td>20 correct</td></tr>
+<tr><td>Tools used to find the values again</td><td>Run 1: 10 Read calls. Runs 2 and 3: 1 grep call</td><td>None</td></tr>
+<tr><td>Cost of finding them again</td><td>0.37 USD, 0.07 USD, 0.07 USD</td><td>about 0.07 USD</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Results of the recall questions. 3 runs per condition, with no wrong answer</p>
+<p>Once tools were allowed, the 400K condition also answered all 20, and the cost of finding the values again depended on the method. Run 1 read the 10 files again with Read and wrote about 75K new tokens to the cache. Runs 2 and 3 found only the SEAL lines with the single command below. The cost of finding them again was 0.37 USD even in run 1, the largest, which is less than the 2.54 USD the compaction saved.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>grep -H "^SEAL" batch-005.log batch-006.log batch-008.log batch-011.log batch-022.log \
+  batch-025.log batch-027.log batch-034.log batch-036.log batch-042.log</code></pre></div>
+<p>The 1M condition still had the whole conversation and answered all 20 without tools. But that one question read about 640K tokens from the cache again, and the same question cost twice what it cost in the 400K condition.</p>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>What changed in real work sessions</h2></header><div class="prose">
+<p>Requests also got smaller in the transcripts of my own Claude Code sessions on this machine. I counted the transcripts since November 17, 2026, split into before and after v2.1.334. The work in the two periods differs, so this is not a controlled comparison, and most requests in this period are on Fable 5.2.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-code-auto-compact-400k-assets/fig03-sessions-en.png" alt="What changed in my own sessions. On the left, a bar chart of the context size of a request as shares per 50K-token bin, where requests since v2.1.334 fall only below 400K. On the upper right, a dot plot of where compaction ran, split by version and by window reached or while idle. On the lower right, the duration, the cache write of the next request and the number of requests between compactions" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 3.</b> What changed in my own sessions. Requests are smaller, and compaction runs at about 370K tokens in the middle of work</figcaption></figure>
+<p>The median context of a request went from 363,643 tokens to 262,134 tokens. Requests over 400K went from 43.3% to 0%, and the mean cache read per request fell by 35%.</p>
+<p>When compaction runs also changed. I classified a compaction about 53 minutes after the previous request as one that ran while idle, and one 1 to 87 seconds after it as one that ran because the window was reached. Before, 5 ran because the window was reached and 132 ran while idle. Most conversations were summarized while I was away, before they reached 1M, at a median size of 459,575 tokens. After, 19 ran because the window was reached and 6 ran while idle. The median number of requests between compactions went from 78 to 53.</p>
+<p>A compaction that runs because the window is reached happens in the middle of work, and its median duration was 119 seconds. That is far from the 12 to 15 seconds of the test. The output of the summary request is not in the transcripts, so I could not confirm why.</p>
+<p>The amount written to the cache again after a compaction also differed from the test. The request right after one had a mean context of 152,656 tokens, of which 128,170 tokens were newly written to the cache. In the test this value was under 4K tokens. According to the <a href="https://code.claude.com/docs/en/context-window#what-survives-compaction" target="_blank" rel="noopener">docs</a>, after a compaction the project's CLAUDE.md and auto memory (notes Claude Code keeps between sessions) come back from disk and the list of skill descriptions is rebuilt (a skill is a set of task instructions loaded when needed). Up to five recently read or edited files are read again as well. This project context is cached together with the conversation, so it is written to the cache again after a compaction even when the files are unchanged. My setup has many instructions, memories, skills and MCP tools, and the history right after a compaction is longer too, at a median of 45,513 tokens against 2K in the test.</p>
+</div></section>
+
+<section class="sec" id="en-s7"><header class="sec-head"><p class="eyebrow">06</p><h2>Saving by model and setup</h2></header><div class="prose">
+<p>The saving was calculated at 11% to 46%, depending on the model's prices and the amount written again after a compaction. Every value in this chapter is calculated. I summed request by request, assuming that each request reads the cached context and writes the newly added amount to the cache, and that reaching the window causes one summary request and one rewrite. The same method puts the test at 5.54 USD for the 400K condition (measured 5.57 USD) and 8.01 USD for the 1M condition (measured 8.11 USD), about 1% from the measurements.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Setup</th><th>Model</th><th>400K (USD)</th><th>1M (USD)</th><th>Saving</th><th>Saving on the 5-minute TTL</th></tr>
+</thead>
+<tbody>
+<tr><td>Lean setup</td><td>Sonnet 5.5</td><td class="num">0.0353</td><td class="num">0.0648</td><td class="num">45.6%</td><td class="num">49.9%</td></tr>
+<tr><td>Lean setup</td><td>Opus 5.5</td><td class="num">0.0706</td><td class="num">0.1296</td><td class="num">45.6%</td><td class="num">49.9%</td></tr>
+<tr><td>Lean setup</td><td>Fable 5.2</td><td class="num">0.1037</td><td class="num">0.1621</td><td class="num">36.1%</td><td class="num">41.9%</td></tr>
+<tr><td>My setup</td><td>Sonnet 5.5</td><td class="num">0.0706</td><td class="num">0.0929</td><td class="num">23.9%</td><td class="num">28.5%</td></tr>
+<tr><td>My setup</td><td>Opus 5.5</td><td class="num">0.1413</td><td class="num">0.1858</td><td class="num">23.9%</td><td class="num">28.5%</td></tr>
+<tr><td>My setup</td><td>Fable 5.2</td><td class="num">0.2306</td><td class="num">0.2598</td><td class="num">11.2%</td><td class="num">16.5%</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> Cost per request in a long session and the saving of the 400K window. Calculated at list price, cost columns with cache writes on the 1-hour TTL</p>
+<p>The lean setup uses the values of the test. Each request adds 3,783 tokens, and the amount written again after a compaction is the value from run 1 of the test. My setup uses the means of my transcripts. Each request adds 3,742 tokens, and the amount written again after a compaction is the mean from the previous chapter. The output of the summary request is not in the transcripts, so I assumed 8,000 tokens.</p>
+<p>The saving on Fable 5.2 is small because of its price structure. A cache read on Fable 5.2 costs 0.025 times the input price, half of what it costs on Sonnet 5.5 and Opus 5.5. On a model where reading again is cheap, summarizing sooner saves less money and the cache write, at 2 times the input price, weighs more. On Fable 5.2 in my setup, one compaction is calculated at about 2.52 USD: 0.47 USD for the summary request and 2.05 USD for the rewrite right after it.</p>
+<p>The saving shrinks as the amount written again grows. Changing only that amount in the values of my setup, the saving on Fable 5.2 is 19.5% at 60K tokens and 0.7% at 180K tokens. This points the same way as Claude Code raising the window for sessions that send a large context with every request. The saving also shrinks in work where each request adds a lot. Above about 7,400 tokens added per request on Fable 5.2, and about 15,000 on Sonnet 5.5 and Opus 5.5, the 400K window was calculated to cost more than 1M. The length of the session is a condition too. A session whose conversation never reaches the size at which compaction runs costs the same under both settings. Calculated with the setup of the test, the 400K window cost 1.5% more at 97 requests, right after the first compaction, then 22% less at 130 requests and 31% less at 169.</p>
+</div></section>
+
+<section class="sec" id="en-s8"><header class="sec-head"><p class="eyebrow">07</p><h2>What was not measured, and limits</h2></header><div class="prose">
+<ul>
+<li><b>One task</b>: It is a synthetic task that reads files in order and records values, and it never refers back to what it read earlier. Work that often refers back costs more in reading again.</li>
+<li><b>One model</b>: Only Sonnet 5.5 was measured. The values for Fable 5.2 and Opus 5.5 are the same token counts at list price.</li>
+<li><b>Response quality</b>: I did not measure whether answers change in quality once the context is smaller. I only confirmed that every task result was correct.</li>
+<li><b>Cache TTL</b>: The 5-minute TTL, the default with an API key or a cloud provider, was only calculated.</li>
+<li><b>Transcript comparison</b>: The period since v2.1.334 is three days, and the tokens of the summary request are an assumption because they are not in the transcripts.</li>
+<li><b>Duration</b>: The two conditions differed in speed even where the context was the same, so I could not separate the causes of the time difference.</li>
+<li><b>Cost</b>: These are list-price values and were not checked against an invoice.</li>
+</ul>
+</div></section>
+
+<section class="sec" id="en-s9"><header class="sec-head"><p class="eyebrow">08</p><h2>Verdict on cost and performance, and use cases that fit</h2></header><div class="prose">
+<p>The 400K default lowered the cost of a long session whose conversation runs past 400K and gave the same task result, so keeping it is the better choice. Within what I calculated, the only case where 400K cost more was work where each request adds a lot. There is a trade-off. Details missing from the summary have to be found in the files again, and compaction runs in the middle of work. Table 4 compares, per request, what is gained and what is paid in the two setups.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Per request</th><th>Lean setup, Sonnet 5.5</th><th>My setup, Fable 5.2</th></tr>
+</thead>
+<tbody>
+<tr><td>Cost saved by the smaller context</td><td class="num">0.0299 USD</td><td class="num">0.0605 USD</td></tr>
+<tr><td>Cost added by more frequent compaction</td><td class="num">0.0004 USD</td><td class="num">0.0313 USD</td></tr>
+<tr><td>Saving that remains</td><td class="num">0.0295 USD</td><td class="num">0.0292 USD</td></tr>
+<tr><td>Interval between compactions</td><td class="num">96 requests</td><td class="num">58 requests</td></tr>
+<tr><td>Duration of one compaction (measured)</td><td class="num">12 to 15 seconds</td><td class="num">119 seconds (median)</td></tr>
+<tr><td>Content missing from the summary (measured)</td><td>Not answered without tools, all answered after finding it in the files again</td><td>Not measured</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 4.</b> Cost and performance of the 400K window. Rows not marked as measured are calculated at list price, as differences from 1M</p>
+<p>In the calculation for my setup, the more frequent compaction takes back half of the cost saved by the smaller context. Cutting the amount written again to less than half made the calculated saving 1.7 times as large, so reducing the context sent with every request is a better move than going back to a 1M window. Keeping CLAUDE.md and memory short and removing MCP servers and skills that are not used reduces the amount written again after a compaction.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Use case</th><th>Setting</th><th>What this test confirmed</th></tr>
+</thead>
+<tbody>
+<tr><td>Long batch work that processes files or items one after another</td><td>Keep the default <code>auto</code></td><td>The cost was 31% lower and the result was the same in both conditions</td></tr>
+<tr><td>Headless runs and automation scripts</td><td>Keep the default, and use <code>--autocompact</code> to pin a size</td><td>400K applied to <code>claude -p</code> as well, and the flag did not change the saved settings</td></tr>
+<tr><td>Long sessions in a project with few instructions and tools</td><td>Keep the default</td><td>Calculated saving of 36% to 46%</td></tr>
+<tr><td>Environments with many instructions, memories and MCP tools</td><td>Keep the default and trim the context sent with every request</td><td>Calculated saving of 11% to 24%, and a large amount written again right after a compaction</td></tr>
+<tr><td>Work that keeps referring to detailed values read earlier</td><td><code>claude --autocompact 1m</code> for that run only, or record the needed values in a file</td><td>Values missing from the summary were not answered without tools, and one <code>grep</code> call found them again</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 5.</b> Settings per use case. What was confirmed is a measured or calculated value from this test</p>
+<p>This change has no effect on a short session that never reaches its first compaction. Work that reads large files one after another, so that each request adds a lot, compacts more often, and in the calculation 400K cost more.</p>
+<p>If compaction in the middle of work gets in the way, run <code>/compact</code> yourself at a point where a piece of work ends. Record values you will need later in a file instead of leaving them only in the conversation. This test cannot tell whether response quality changes with context size. For work where quality matters, what remains is to set the two sizes with <code>--autocompact</code> and compare the same task.</p>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction" target="_blank" rel="noopener">Model configuration: Context window and auto-compaction</a></td><td class="nowrap"><span class="l-ko">Claude Code 문서</span><span class="l-en">Claude Code docs</span></td><td class="nowrap num">2026-12-04</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://code.claude.com/docs/en/prompt-caching#compacting-the-conversation" target="_blank" rel="noopener">How Claude Code uses prompt caching: Compacting the conversation</a></td><td class="nowrap"><span class="l-ko">Claude Code 문서</span><span class="l-en">Claude Code docs</span></td><td class="nowrap num">2026-12-04</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://code.claude.com/docs/en/context-window#what-survives-compaction" target="_blank" rel="noopener">Explore the context window: What survives compaction</a></td><td class="nowrap"><span class="l-ko">Claude Code 문서</span><span class="l-en">Claude Code docs</span></td><td class="nowrap num">2026-12-04</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://code.claude.com/docs/en/settings-reference#idlecompaction" target="_blank" rel="noopener">All settings: idleCompaction</a></td><td class="nowrap"><span class="l-ko">Claude Code 문서</span><span class="l-en">Claude Code docs</span></td><td class="nowrap num">2026-12-04</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Claude Code CHANGELOG.md</a></td><td class="nowrap"><span class="l-ko">Changelog</span><span class="l-en">Changelog</span></td><td class="nowrap num">2026-12-04</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://platform.claude.com/docs/en/about-claude/pricing" target="_blank" rel="noopener">Pricing</a></td><td class="nowrap"><span class="l-ko">Claude API 문서</span><span class="l-en">Claude API docs</span></td><td class="nowrap num">2026-12-04</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://platform.claude.com/docs/en/build-with-claude/compaction" target="_blank" rel="noopener">Compaction overview</a></td><td class="nowrap"><span class="l-ko">Claude API 문서</span><span class="l-en">Claude API docs</span></td><td class="nowrap num">2026-12-04</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">이 글의 측정값은 2026년 12월 4일 Linux arm64 EC2 인스턴스 한 대에서 Claude Code 2.1.336을 화면 없이 명령으로 실행하는 헤드리스 방식(claude -p)으로 얻었습니다. 모델은 Sonnet 5.5이고 --safe-mode로 CLAUDE.md, 플러그인, MCP 서버, 훅 없이 시작했습니다. 조건마다 3회 실행했고 표의 값은 중앙값입니다.</span><span class="l-en">The measurements in this post come from December 4, 2026, on one Linux arm64 EC2 instance, with Claude Code 2.1.336 run headless (claude -p), that is, from a command with no interactive screen. The model is Sonnet 5.5, started with --safe-mode, so without CLAUDE.md, plugins, MCP servers or hooks. Each condition ran three times and the tables show medians.</span></p>
+<p><span class="l-ko">작업은 이 시험을 위해 만든 합성 작업입니다. 같은 seed로 만든 로그 파일 84개(파일 하나가 95줄, 약 7.4K 토큰)를 순서대로 읽고 마지막 줄의 값을 스크립트로 기록합니다. 파일 가운데에 있는 SEAL 줄은 작업에서 사용하지 않고 기억 확인 질문에만 사용했습니다.</span><span class="l-en">The task is a synthetic one made for this test. It reads 84 log files generated from the same seed (95 lines and about 7.4K tokens per file) in order and records the values on the last line with a script. The SEAL line in the middle of each file is not used by the task, only by the recall questions.</span></p>
+<p><span class="l-ko">비용은 세션의 result 이벤트가 보고한 정가 기준 값이고 청구서와 대조하지 않았습니다. 요약 요청의 토큰은 전체 사용량(modelUsage)에서 대화 요청의 사용량(usage)을 뺀 값입니다. 다른 모델의 비용과 절감 폭은 측정한 토큰 수와 2026년 12월 4일의 Claude API 정가로 계산한 값입니다.</span><span class="l-en">Costs are the list-price values reported by the session's result event and were not checked against an invoice. The tokens of the summary request are the usage of all requests (modelUsage) minus the usage of the conversation requests (usage). Costs and savings for other models are calculated from the measured token counts and the Claude API list prices of December 4, 2026.</span></p>
+<p><span class="l-ko">내 작업 세션의 수치는 이 장비에 남아 있는 Claude Code 세션 기록(2026년 11월 17일부터 12월 4일까지)을 집계한 값입니다. Claude Code 버전이 v2.1.334보다 낮은 요청과 그 이상인 요청으로 나눴고 이번 시험의 헤드리스 세션은 뺐습니다. 두 기간의 작업 내용이 다르므로 통제한 비교가 아닙니다.</span><span class="l-en">The figures for my own sessions are counted from the Claude Code transcripts on this machine (November 17 to December 4, 2026). They are split into requests from versions below v2.1.334 and from v2.1.334 or later, and the headless sessions of this test are excluded. The work in the two periods differs, so this is not a controlled comparison.</span></p>
+<p><span class="l-ko">명령 출력에서 로그인 만료 안내 줄과 식별자 필드는 뺐습니다. v2.1.334가 나온 날짜는 npm 레지스트리의 게시 시각(UTC)입니다.</span><span class="l-en">The sign-in expiry warning line and identifier fields are removed from the command output. The release date of v2.1.334 is its publish time in the npm registry (UTC).</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
