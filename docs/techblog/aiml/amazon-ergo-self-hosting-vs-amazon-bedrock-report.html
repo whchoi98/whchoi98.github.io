@@ -1,0 +1,1603 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Amazon Ergo를 AWS GPU에 직접 올리는 방법과 Amazon Bedrock과의 비교</title>
+<meta name="description" content="Amazon Ergo는 가중치를 같은 리전의 Amazon S3에 한 번 올려 두면 매니페스트를 적용하고 약 10분 뒤에 AWS GPU에서 직접 서빙을 시작합니다. 오리건 리전의 B200 Spot 노드 한 대에 올리는 절차와 Spot 회수에 대비하는 방법, Bedrock과 비교한 한국어 평가, 속도, 토큰당 비용을 다룹니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/aiml/amazon-ergo-self-hosting-vs-amazon-bedrock/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --good-bg:#e4f2ea; --warn-bg:#f7eedb; --bad-bg:#f8e5e3;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+.eyebrow{margin:0;font-family:var(--f-data);font-size:12px;letter-spacing:.04em;color:var(--muted)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:4px 0 0;font-size:17px;line-height:1.6;color:var(--ink)}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 언어 이름과 복사 버튼이 있는 상자 */
+.snippet{border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden;min-width:0}
+.snippet-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px 6px 14px;background:var(--soft);border-bottom:1px solid var(--line)}
+.snippet-bar .lang{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent}
+button.copy{font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);cursor:pointer}
+button.copy:hover{border-color:var(--accent);color:var(--accent)}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:var(--good);color:var(--good)}
+/* 접는 상자: 명령, 로그, 전체 결과처럼 따라 하거나 검증하려는 독자가 펼쳐 보는 내용 */
+details.more{border:1px solid var(--line);border-radius:10px;background:var(--surface);min-width:0}
+details.more>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;font-size:13.5px;font-weight:700;color:var(--ink);cursor:pointer;list-style:none;border-radius:10px}
+details.more>summary::-webkit-details-marker{display:none}
+details.more>summary::before{content:"";flex:none;width:6px;height:6px;margin-left:2px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s}
+details.more[open]>summary::before{transform:rotate(45deg)}
+details.more>summary::after{content:"펼치기";margin-left:auto;font-size:12px;font-weight:400;color:var(--muted);white-space:nowrap}
+details.more[open]>summary::after{content:"접기"}
+html[data-lang="en"] details.more>summary::after{content:"Show"}
+html[data-lang="en"] details.more[open]>summary::after{content:"Hide"}
+details.more>summary:hover{color:var(--accent)}
+details.more[open]>summary{background:var(--soft);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.more-body{padding:16px 16px 18px}
+.more-body>:first-child{margin-top:0}
+.prose>details.more{margin-top:20px}
+.prose>details.more+*{margin-top:20px}
+.prose>details.more+details.more{margin-top:8px}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;white-space:nowrap;line-height:1.6}
+.pill.good{background:var(--good-bg);color:var(--good)}
+.pill.warn{background:var(--warn-bg);color:var(--warn)}
+.pill.bad{background:var(--bad-bg);color:var(--bad)}
+.pill.info{background:var(--soft);color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy,details.more>summary::after{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  details.more{break-inside:auto}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-05</span><span class="l-en">Published 2026-12-05</span></span><span>AIML</span><span><span class="l-ko">읽는 시간 10분</span><span class="l-en">10 min read</span></span><span class="wide basis" data-storyline="compare" data-kind="feature"><span class="l-ko">직접 테스트: 오리건 리전 Amazon EKS, NVIDIA B200 GPU 8장을 장착한 Spot 노드 1대, 서빙 엔진 SGLang, 조건마다 1회 실행</span><span class="l-en">Tested first-hand: Amazon EKS in the Oregon Region, one Spot node with 8 NVIDIA B200 GPUs, SGLang as the serving engine, 1 run per condition</span></span></div>
+<h1><span class="l-ko">Amazon Ergo를 AWS GPU에 직접 올리는 방법과 Amazon Bedrock과의 비교</span><span class="l-en">Serving Amazon Ergo on your own AWS GPUs, and how it compares with Amazon Bedrock</span></h1>
+<p class="thesis"><span class="l-ko">Amazon Ergo는 Amazon Bedrock에서 호출할 수도 있고 공개된 가중치(학습이 끝난 모델 파일)를 내려받아 내 GPU에서 직접 서빙할 수도 있는 오픈 웨이트 언어 모델입니다. 가중치를 같은 리전의 Amazon S3에 한 번 올려 두면 Amazon EKS와 Karpenter로 약 10분 만에 직접 서빙을 시작하고 두 방법 가운데 어느 쪽이 맞는지는 동시에 처리할 요청 수가 정합니다. 오리건 리전의 Amazon EKS에서 NVIDIA B200 GPU 8장이 달린 Spot 노드(AWS가 회수할 수 있는 할인 EC2 인스턴스) 한 대에 Ergo를 올려 직접 테스트해 보았습니다. 한국어 평가 두 종의 정답률은 Bedrock에서 측정된 값과 0.3%p 안에서 같았고 출력 토큰당 비용은 동시 요청이 150개 안팎을 넘어야 Bedrock 단가보다 낮아졌습니다. 요청 하나의 생성 속도는 Bedrock 문서가 밝힌 값에 미치지 못했고 Spot 회수는 테스트 중에 일어나지 않았으며 모든 측정은 조건마다 한 번씩 실행한 값입니다.</span><span class="l-en">Amazon Ergo is an open-weights language model that you can call on Amazon Bedrock or serve on your own GPUs from the published weights (the files of the trained model). Once the weights are in Amazon S3 in the same Region, Amazon EKS and Karpenter take it from manifests to a serving API in about 10 minutes, and which of the two ways fits is decided by how many requests you handle at once. I tested this myself by serving Ergo on one Spot node (a discounted EC2 instance that AWS can take back) with 8 NVIDIA B200 GPUs on Amazon EKS in the Oregon Region. Accuracy on two Korean benchmarks was within 0.3 percentage points of the values measured on Bedrock, and the cost per output token fell below the Bedrock price only above about 150 concurrent requests. The generation speed of a single request stayed below the value in the Bedrock documentation, no Spot interruption happened during the test, and every measurement is one run per condition.</span></p>
+<div class="tags"><span>#Amazon Ergo</span><span>#Amazon Bedrock</span><span>#SGLang</span><span>#Amazon EKS</span><span>#Karpenter</span><span>#DSpark</span></div>
+<ul class="facts"><li><span class="l-ko"><b>올리는 방법</b>: 가중치를 같은 리전의 Amazon S3에 한 번 적재해 두고 Karpenter 노드 풀과 서빙 Pod의 매니페스트를 적용하면 약 10분 뒤에 API가 응답했습니다.</span><span class="l-en"><b>How to put it up</b>: With the weights loaded once into Amazon S3 in the same Region, applying the manifests for a Karpenter node pool and the serving Pod brought an answering API about 10 minutes later.</span></li><li><span class="l-ko"><b>Spot 회수 대비</b>: 가중치의 원본이 S3에 남아 새 노드는 Hugging Face를 거치지 않고 1분 안에 다시 받았지만 엔진이 시작하는 6분 가까이는 그대로 남았습니다.</span><span class="l-en"><b>Preparing for a Spot interruption</b>: The original weights stay in S3, so a new node got them again in under 1 minute without going through Hugging Face, but the almost 6 minutes of engine start remained.</span></li><li><span class="l-ko"><b>답의 품질</b>: 한국어 평가 데이터셋인 CLIcK과 KoBALT-700의 정답률이 Bedrock에서 측정된 값과 0.3%p 안에서 같아 답의 품질은 선택 기준이 되지 않았습니다.</span><span class="l-en"><b>Answer quality</b>: Accuracy on the Korean benchmark datasets CLIcK and KoBALT-700 was within 0.3 percentage points of the values measured on Bedrock, so answer quality did not decide the choice.</span></li><li><span class="l-ko"><b>비용</b>: Spot 노드에서 출력 토큰 100만 개당 비용은 동시 요청 150개 안팎에서 Bedrock의 3.00 USD와 같아졌고 그보다 적으면 Bedrock이 저렴했습니다.</span><span class="l-en"><b>Cost</b>: On the Spot node the cost per 1 million output tokens met the Bedrock price of 3.00 USD at about 150 concurrent requests, and below that Bedrock was cheaper.</span></li><li><span class="l-ko"><b>요청 하나의 속도</b>: 요청 하나만 보낼 때 초당 출력 토큰 수(tok/s)는 117로 발표문이 밝힌 Bedrock의 400 이상에 미치지 못했고 Bedrock은 AWS Trainium3 칩에서 서빙됩니다.</span><span class="l-en"><b>Speed of one request</b>: With a single request the output rate in tokens per second (tok/s) was 117, below the over 400 that the announcement gives for Bedrock, which is served on AWS Trainium3 chips.</span></li><li><span class="l-ko"><b>DSpark</b>: 작은 초안 모델이 낸 토큰을 본 모델이 검증하는 추측 디코딩 DSpark를 활성화하면 요청 하나의 속도가 2배 안팎으로 올랐지만 서빙 엔진 SGLang이 동시 요청을 48개로 제한했습니다.</span><span class="l-en"><b>DSpark</b>: Enabling DSpark, speculative decoding in which a small draft model proposes several tokens and the main model verifies them, roughly doubled the speed of one request, but the serving engine SGLang limited concurrent requests to 48.</span></li><li><span class="l-ko"><b>조건</b>: Bedrock의 값은 직접 측정하지 않고 AWS 문서와 공개된 측정 페이지에서 가져왔으며 Spot 회수와 100만 토큰 컨텍스트는 테스트하지 않았습니다.</span><span class="l-en"><b>Conditions</b>: The Bedrock values were not measured by me but taken from the AWS documentation and a published measurement page, and Spot interruption and the 1-million-token context were not tested.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">오픈 웨이트 모델 Amazon Ergo와 AWS GPU 직접 서빙</a><a href="#ko-s2">AWS GPU에 Ergo를 올리는 절차와 Spot 회수 뒤의 복구</a><a href="#ko-s3">Bedrock과 같게 나온 한국어 평가 점수</a><a href="#ko-s4">동시 요청 수에 따라 달라지는 속도와 처리량</a><a href="#ko-s5">요청 하나를 빠르게 하는 DSpark와 48개 한도</a><a href="#ko-s6">동시 요청 150개 안팎에서 갈리는 토큰당 비용</a><a href="#ko-s7">직접 서빙이 맞는 사례와 맞지 않는 사례</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">The open-weights model Amazon Ergo and serving it on AWS GPUs yourself</a><a href="#en-s2">Putting Ergo on AWS GPUs and recovering after a Spot interruption</a><a href="#en-s3">Korean benchmark scores equal to Bedrock</a><a href="#en-s4">Speed and throughput by number of concurrent requests</a><a href="#en-s5">DSpark for a faster single request and its limit of 48</a><a href="#en-s6">Cost per token that turns at about 150 concurrent requests</a><a href="#en-s7">Use cases that fit self-hosting and those that do not</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>오픈 웨이트 모델 Amazon Ergo와 AWS GPU 직접 서빙</h2></header><div class="prose">
+<p>Amazon Ergo는 Amazon의 Frontier Model Research(FMR) 조직이 2026년 12월 1일에 <a href="https://www.aboutamazon.com/amazon-ergo" target="_blank" rel="noopener">발표</a>한 추론형 언어 모델이고 가중치까지 공개한 오픈 웨이트 모델입니다. 가중치는 학습이 끝난 모델 파일이고 이것이 공개되어 Amazon의 표 기준으로 오픈 웨이트 선두권인 모델을 Amazon Bedrock의 API로만 사용하지 않고 내 계정의 GPU에서 실행하는 선택지가 생겼습니다.</p>
+<p>Ergo는 소프트웨어 엔지니어링과 에이전트 작업을 겨냥한 모델이고 <a href="https://huggingface.co/Amazon-FMR/Ergo" target="_blank" rel="noopener">모델 카드</a>의 벤치마크 표는 Ergo를 Kimi K3.1 Pro를 비롯한 오픈 웨이트 모델 일곱 개와 비교합니다. 열두 항목 가운데 네 개에서 Ergo의 점수가 가장 높고 일곱 개에서 Kimi K3.1 Pro 다음이며 대부분 Amazon이 직접 실행한 값입니다.</p>
+<p>모델 카드에 따르면 Ergo는 파라미터 1.1조 개 가운데 토큰마다 550억 개만 계산하는 전문가 혼합(MoE, Mixture of Experts) 구조입니다. 공개된 가중치는 4비트 형식인 MXFP4로 626 GB입니다. 서빙 엔진(모델을 GPU 메모리에 올리고 API 요청에 응답하는 프로그램)인 SGLang과 vLLM이 출시일부터 Ergo를 지원합니다. 라이선스는 허용 사용 정책을 지키는 조건으로 실행, 미세 조정, 재배포와 상업 제품에 넣는 것을 무료로 허용합니다.</p>
+<p>이미 있는 Amazon EKS 클러스터에 직접 올려 보니 준비는 가중치를 같은 리전의 Amazon S3에 한 번 옮겨 두는 일이었습니다. 그 뒤에는 필요할 때 노드를 만들어 주는 Karpenter의 노드 풀과 서빙 Pod의 매니페스트를 적용하면 약 10분 뒤에 OpenAI 호환 API가 응답했습니다. 가중치가 S3에 있으므로 Spot 노드(AWS가 회수할 수 있는 할인 EC2 인스턴스)가 회수되어도 Hugging Face에서 다시 받지 않습니다.</p>
+<p>같은 가중치가 낸 답의 품질은 Bedrock과 같았고 두 방법을 가른 기준은 동시에 처리하는 요청 수였습니다. GPU 노드에는 요청이 하나든 천 개든 시간당 같은 요금이 부과되므로 노드를 요청으로 채울수록 토큰당 비용이 내려갑니다. 요청이 적으면 사용한 토큰만큼만 내는 Bedrock이 저렴했습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ergo-self-hosting-vs-amazon-bedrock-assets/fig01-setup.png" alt="Ergo를 사용하는 두 가지 방법과 테스트 구성. 한쪽은 Amazon Bedrock의 추론 프로파일을 API로 호출하는 방법이고 다른 쪽은 Hugging Face의 가중치를 Amazon S3에 옮겨 두고 Amazon EKS의 B200 Spot 노드에서 SGLang으로 직접 서빙하는 구성" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> Ergo를 사용하는 두 가지 방법과 테스트 구성. 직접 서빙 쪽만 측정했고 Bedrock 쪽은 공개된 값을 사용했습니다</figcaption></figure>
+<p>확인한 것은 올리는 절차와 걸리는 시간, 답의 품질, 속도, 토큰당 비용입니다. 오리건 리전의 Amazon EKS 클러스터에 B200 GPU 8장짜리 Spot 노드 한 대를 만들고 SGLang으로 Ergo를 서빙해 측정했습니다. Bedrock 쪽 값은 직접 측정하지 않고 AWS 문서와 공개된 측정 페이지의 값을 사용했습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>AWS GPU에 Ergo를 올리는 절차와 Spot 회수 뒤의 복구</h2><p class="lede">가중치를 같은 리전의 Amazon S3에 한 번 올려 두면 매니페스트 적용부터 첫 응답까지 598초가 걸렸고 새 노드는 Hugging Face를 다시 거치지 않았습니다.</p></header><div class="prose">
+<p>준비물은 Karpenter와 EKS Pod Identity(Pod에 IAM 역할을 연결하는 기능), NVIDIA 디바이스 플러그인이 있는 Amazon EKS 클러스터입니다. 그림 2는 그림 1의 방법 B를 자세히 그렸습니다. 가중치는 적재 Job이 S3로 한 번 옮기고 그 뒤로는 노드가 뜰 때마다 초기화 컨테이너가 S3에서 노드의 NVMe 디스크로 복사합니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ergo-self-hosting-vs-amazon-bedrock-assets/fig02-method-b.png" alt="방법 B의 상세 아키텍처. 퍼블릭 서브넷의 노드에서 실행하는 적재 Job이 인터넷 게이트웨이로 Hugging Face의 가중치를 받아 S3 게이트웨이 엔드포인트를 지나 Amazon S3 버킷에 한 번 올리고, Karpenter가 프라이빗 서브넷에 만든 B200 Spot 노드에서 초기화 컨테이너가 S3의 가중치를 NVMe 볼륨으로 복사한 뒤 SGLang 컨테이너가 GPU에 적재해 OpenAI 호환 API로 응답하는 구성" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 방법 B의 상세 아키텍처. 적재 노드만 퍼블릭 서브넷에 둔 구조이고 이 구조로 적재를 다시 실행해 확인했습니다</figcaption></figure>
+<p>적재 노드만 퍼블릭 서브넷에 둔 것은 첫 실행을 고친 결과입니다. 첫 실행에서는 가중치 약 650 GB가 NAT 게이트웨이를 지나 그날의 데이터 처리 요금이 약 28 USD였습니다. 퍼블릭 서브넷의 노드로 다시 적재하니 NAT 게이트웨이를 지난 양은 약 2 MB였고 S3 구간은 게이트웨이 엔드포인트를 지납니다.</p>
+<p>아래가 첫 실행의 명령이고 프로파일, 리전, 클러스터, 태그 인자는 뺐습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 1. 모델 저장소: S3 버킷과 Pod가 사용할 IAM 역할 (한 번만)
+aws cloudformation deploy --stack-name &lt;stack-name&gt; \
+  --template-file infra/model-store.yaml --capabilities CAPABILITY_NAMED_IAM
+
+# 2. 가중치 적재: Hugging Face에서 S3로 (한 번만)
+kubectl apply -k jobs/model-sync
+
+# 3. GPU 노드 풀: Karpenter NodePool과 EC2NodeClass
+kubectl apply -f k8s/10-karpenter-ergo.yaml
+
+# 4. 서빙: 네임스페이스와 설정을 적용한 뒤 Pod
+kubectl apply -k k8s/20-ergo-base
+kubectl apply -f k8s/30-ergo-pod.yaml
+
+# 5. 정리: Pod와 노드 풀을 지우고 GPU 인스턴스 종료를 확인
+./cleanup.sh gpu --yes</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>단계</th><th>하는 일</th><th>걸린 시간</th></tr>
+</thead>
+<tbody>
+<tr><td>모델 저장소</td><td>S3 버킷과 Pod가 사용할 IAM 역할을 CloudFormation으로 생성</td><td>한 번만</td></tr>
+<tr><td>가중치 적재</td><td>Hugging Face의 파일 80개를 S3로 전송</td><td>한 번만, 820.6초</td></tr>
+<tr><td>GPU 노드 준비</td><td>Karpenter가 Spot 노드를 만들어 클러스터에 등록</td><td class="num">104초</td></tr>
+<tr><td>가중치 복사</td><td>초기화 컨테이너가 S3에서 노드의 NVMe 디스크로 복사</td><td class="num">50.6초</td></tr>
+<tr><td>엔진 이미지 대기</td><td>미리 받기 시작한 이미지의 내려받기가 끝나기를 기다림</td><td class="num">87초</td></tr>
+<tr><td>엔진 시작</td><td>가중치 적재, 커널 준비, 자동 튜닝, 그래프 캡처</td><td class="num">353초</td></tr>
+<tr><td>적용부터 첫 응답까지</td><td>단계 사이의 대기 포함</td><td class="num">598초</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> AWS GPU에 Ergo를 올리는 단계와 걸린 시간. GPU 노드 준비부터는 첫 번째 실행의 기록이고 새 노드에서 실행한 두 번째도 합계가 같았음</p>
+<p>가중치 전체를 복사하는 데는 1분이 걸리지 않았습니다. 같은 리전의 S3 버킷에서 노드의 NVMe 디스크 여덟 개를 하나로 묶은 볼륨으로 받은 결과입니다. 시간을 가장 많이 차지한 것은 엔진 시작이고 그 절반 가까이는 어텐션 커널의 자동 튜닝이었습니다.</p>
+<p>Spot 노드는 2분 전에 통지를 받고 회수되며 노드의 NVMe 디스크에 받아 둔 가중치도 함께 사라집니다. 그래서 새 노드가 다시 받아야 하는 것을 가까운 자리에 미리 두는 일이 복구 시간을 정합니다. 가중치의 원본은 같은 리전의 S3에 남아 있어 새 노드는 Hugging Face를 거치지 않고 표 1의 GPU 노드 준비부터 다시 진행합니다. 노드를 지우고 새로 만든 두 번째 실행이 이 경로였고 가중치 복사 51.6초를 포함해 합계가 같았습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>새 노드가 다시 받는 것</th><th>미리 두는 자리</th><th>노드가 받는 방법</th><th>이번 테스트</th></tr>
+</thead>
+<tbody>
+<tr><td>가중치</td><td>같은 리전의 Amazon S3</td><td>초기화 컨테이너가 NVMe 디스크로 복사</td><td>사용, 50.6초</td></tr>
+<tr><td>가중치(복사하지 않음)</td><td>같은 리전의 Amazon S3</td><td><a href="https://docs.aws.amazon.com/eks/latest/userguide/s3-csi.html" target="_blank" rel="noopener">Mountpoint for Amazon S3 CSI 드라이버</a>가 버킷을 볼륨으로 마운트</td><td>테스트하지 않음</td></tr>
+<tr><td>가중치(파일 시스템)</td><td><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-files-mounting-eks.html" target="_blank" rel="noopener">Amazon S3 Files</a> 또는 버킷과 연결한 <a href="https://docs.aws.amazon.com/fsx/latest/LustreGuide/overview-dra-data-repo.html" target="_blank" rel="noopener">Amazon FSx for Lustre</a></td><td>파일 시스템으로 마운트</td><td>테스트하지 않음</td></tr>
+<tr><td>엔진 이미지</td><td>같은 리전의 Amazon ECR</td><td>노드가 시작할 때 미리 받기</td><td>Docker Hub에서 받음. ECR은 테스트하지 않음</td></tr>
+<tr><td>자동 튜닝 결과</td><td>Amazon S3</td><td>엔진을 시작하기 전에 캐시 경로로 복사</td><td>테스트하지 않음</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> Spot 회수 뒤 새 노드가 다시 받는 것과 미리 두는 자리</p>
+<p>엔진이 로컬 디스크에서 가중치를 읽도록 가중치를 복사하게 했습니다. 마운트 방식은 복사 단계가 없지만 엔진이 읽는 동안 S3에서 가져오므로 시작 시간이 어떻게 달라지는지는 테스트하지 않았습니다. 엔진 이미지는 Docker Hub에서, 복사 도구 s5cmd는 GitHub에서, 초기화 컨테이너 이미지는 Amazon ECR Public에서 받았습니다. 다른 레지스트리의 이미지를 Amazon ECR에 받아 두는 <a href="https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache-creating-rule.html" target="_blank" rel="noopener">풀스루 캐시 규칙</a>을 사용하고 복사 도구를 이미지에 넣어 두면 인터넷에 의존하지 않습니다. 가중치 복사와 이미지 대기를 모두 없애도 엔진 시작 353초는 남습니다. 요청이 몰릴 때 노드를 늘려 대응하기에는 긴 시간이어서 직접 서빙은 미리 만들어 둔 용량으로 운영하게 됩니다.</p>
+<p>Karpenter는 중단 큐(회수 통지를 Karpenter에 전달하는 Amazon SQS 대기열)가 설정되어 있으면 통지를 받는 대로 <a href="https://docs.aws.amazon.com/eks/latest/best-practices/karpenter.html" target="_blank" rel="noopener">새 노드를 만들기 시작</a>합니다. 이 클러스터에도 중단 큐가 설정되어 있었지만 테스트 중에 회수가 일어나지 않아 그 동작은 확인하지 못했습니다. 이번 테스트의 서빙 Pod는 비용을 막으려고 Deployment가 아닌 단일 Pod로 만들었으므로 회수 뒤에 자동으로 다시 뜨게 하려면 Deployment로 바꿔야 합니다. 모델 카드는 직접 서빙하는 쪽이 안전장치를 스스로 갖춰야 한다고 적고 있습니다.</p>
+<details class="more"><summary><span>모델 저장소와 가중치 적재: CloudFormation 스택, 동기화 Job, 퍼블릭 서브넷의 노드 풀</span></summary><div class="more-body prose">
+<p>모델 저장소는 CloudFormation 스택 하나입니다. 공개 접근을 막고 TLS 요청만 허용하는 S3 버킷과 EKS Pod Identity로 연결한 IAM 역할 두 개가 들어 있고 적재 Job은 쓰기 역할을, 서빙 Pod는 읽기 역할을 받습니다. 아래는 템플릿에서 읽기 역할과 연결 부분을 뽑은 것이고 역할 이름은 뺐습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>  ModelReaderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+      Policies:
+        - PolicyName: s3-read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub "${ModelBucket.Arn}/models/*"
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource: !GetAtt ModelBucket.Arn
+
+  ModelReaderAssociation:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties:
+      ClusterName: !Ref ClusterName
+      Namespace: !Ref ServingNamespace
+      ServiceAccount: !Ref ServingServiceAccount
+      RoleArn: !GetAtt ModelReaderRole.Arn</code></pre></div>
+<p>가중치 적재는 GPU가 없는 Spot 노드에서 Job으로 한 번 실행했습니다. Job은 Hugging Face의 파일을 디스크에 받지 않고 받는 대로 S3에 올리며 파일마다 해시를 대조합니다. 아래는 Job이 남긴 요약이고 버킷 이름은 가렸습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>{"event": "plan", "model": "models/Ergo", "repo": "Amazon-FMR/Ergo", "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26", "objects": 80, "bytes": 626100594960}
+{"event": "verified", "model": "models/Ergo", "s3": "s3://&lt;bucket&gt;/models/Ergo/", "objects": 80, "bytes": 626100594960, "expected_objects": 80, "expected_bytes": 626100594960, "match": true}
+{"event": "summary", "ok": true, "objects": 80, "bytes": 626100594960, "transferred": 80, "seconds": 820.6}</code></pre></div>
+<p>이 Job은 프라이빗 서브넷의 노드에서 실행했으므로 Hugging Face에서 받는 구간이 NAT 게이트웨이를 지났습니다. Job이 실행된 14분 동안 NAT 게이트웨이의 CloudWatch 지표 <code>BytesInFromDestination</code>은 패킷 헤더를 포함해 약 650 GB였습니다. <a href="https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-pricing.html" target="_blank" rel="noopener">NAT 게이트웨이의 데이터 처리 요금</a>은 AWS 가격 목록 API 기준으로 오리건 리전에서 GB당 0.045 USD이고 Cost Explorer에는 그날의 요금이 28.07 USD로 기록됐습니다. 이 값은 아직 확정 전이고 뒤에 GPU 노드가 받은 이미지의 몫도 들어 있습니다. 노드와 버킷 사이의 전송은 <a href="https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html" target="_blank" rel="noopener">S3 게이트웨이 엔드포인트</a>를 지나 이 요금이 붙지 않았습니다.</p>
+<p>그래서 적재 Job만 퍼블릭 서브넷의 노드에서 실행하도록 구성을 고쳤습니다. 퍼블릭 IP가 있는 노드는 인터넷 게이트웨이로 바로 받으므로 NAT 게이트웨이를 지나지 않습니다. 아래는 적재 전용 노드 풀과 Job에서 달라지는 부분이고 서브넷을 고르는 태그는 가렸습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># EC2NodeClass (적재 전용): 퍼블릭 서브넷을 고르고 퍼블릭 IP를 붙임
+spec:
+  subnetSelectorTerms:
+    - tags:
+        &lt;퍼블릭 서브넷의 태그&gt;: &lt;값&gt;
+  associatePublicIPAddress: true
+---
+# NodePool (적재 전용): 16 vCPU Spot 노드 한 대, 적재 Job만 받는 테인트
+spec:
+  limits:
+    cpu: "16"
+  template:
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: sync-public
+      taints:
+        - key: sync-public
+          value: "true"
+          effect: NoSchedule
+---
+# Job: 노드 선택과 톨러레이션만 바꿈
+spec:
+  template:
+    spec:
+      nodeSelector:
+        karpenter.sh/nodepool: sync-public
+      tolerations:
+        - key: sync-public
+          operator: Equal
+          value: "true"
+          effect: NoSchedule</code></pre></div>
+<p>이 구성은 S3 게이트웨이 엔드포인트가 퍼블릭 서브넷의 라우팅 테이블에도 연결되어 있고 노드의 보안 그룹에 인터넷에서 들어오는 인바운드 규칙이 없을 때 사용합니다. 이 VPC는 둘 다 해당했습니다. 퍼블릭 IPv4 주소에는 시간당 0.005 USD가 부과됩니다.</p>
+<p>이 구성으로 2026년 12월 6일에 적재를 다시 실행했습니다. 서빙이 읽는 가중치는 그대로 두고 같은 버킷의 시험용 접두사에 올렸고 확인한 뒤 지웠습니다. Karpenter는 퍼블릭 서브넷에 퍼블릭 IP가 붙은 c6gn.4xlarge Spot 노드를 만들었고 Job을 만든 지 65초 뒤에 컨테이너가 시작됐습니다. 파일 80개를 모두 800.4초에 올렸고 해시와 객체 수가 모두 맞았습니다. 첫 실행은 820.6초였습니다.</p>
+<p>첫 실행에서는 적재하는 동안 649.9 GB가 NAT 게이트웨이를 지났습니다. 이번에는 Job이 실행되는 동안 VPC의 NAT 게이트웨이 네 개를 지난 양을 모두 합쳐 약 2 MB였습니다(CloudWatch <code>BytesInFromDestination</code>). 이 값에는 같은 클러스터의 다른 워크로드가 사용한 양도 들어 있습니다. 이 실행에 든 비용은 Spot 노드와 S3 요청을 합쳐 약 0.1 USD로 추정합니다.</p>
+<p>GPU 노드도 뜰 때마다 엔진 이미지를 비롯해 약 17.7 GB를 NAT 게이트웨이로 받았고 한 번에 약 0.8 USD입니다. GPU 노드는 프라이빗 서브넷에 그대로 두었습니다. 이 구간은 표 2의 엔진 이미지 줄처럼 이미지를 같은 리전의 Amazon ECR에 받아 두면 줄일 수 있고 이 방법은 테스트하지 않았습니다. S3 저장 요금은 표준 스토리지 단가로 계산해 한 달에 약 14.40 USD입니다.</p>
+</div></details>
+<details class="more"><summary><span>노드 구성: Karpenter NodePool과 EC2NodeClass</span></summary><div class="more-body prose">
+<p>GPU 노드는 기존 노드 풀을 수정하지 않고 Ergo 전용 NodePool과 EC2NodeClass로 만들었습니다. 아래는 그 가운데 이 테스트에 영향을 준 부분이고 클러스터 이름은 가렸습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: ergo
+spec:
+  amiSelectorTerms:
+    - alias: al2023@v20261119
+  role: KarpenterNodeRole-&lt;cluster&gt;
+  instanceStorePolicy: RAID0        # NVMe 디스크 8개를 하나로 묶어 마운트
+  userData: |
+    # 노드가 뜨자마자 엔진 이미지를 미리 받는다. 가중치 복사와 겹쳐서 진행된다.
+    systemd-run --unit=prepull-sglang --no-block /bin/bash -c '
+      until ctr --namespace k8s.io version &gt;/dev/null 2&gt;&amp;1; do sleep 1; done
+      ctr --namespace k8s.io images pull docker.io/lmsysorg/sglang:ergo
+    '
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: ergo
+spec:
+  limits:
+    nvidia.com/gpu: "8"             # 노드 한 대까지만
+  template:
+    spec:
+      expireAfter: 110m             # 지우는 것을 잊어도 110분 뒤에 만료
+      terminationGracePeriod: 5m
+      requirements:
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot"]
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["p6-b200.48xlarge"]
+      taints:
+        - key: nvidia.com/gpu
+          value: "true"
+          effect: NoSchedule</code></pre></div>
+<p>엔진 이미지는 15.6 GB이고 Docker Hub에서 받는 데 161.7초가 걸렸습니다. 노드가 준비된 직후부터 미리 받게 해 두어 가중치 복사와 겹쳤고 그래도 복사가 끝난 뒤 87초를 더 기다렸습니다. 이 VPC에는 ECR 인터페이스 엔드포인트와 S3 게이트웨이 엔드포인트가 있습니다. 이미지를 같은 리전의 Amazon ECR에 두면 NAT 게이트웨이를 거치지 않고 이 구간도 줄 것으로 추정하지만 테스트하지 않았습니다.</p>
+<p>ECR에 미리 두는 방법은 두 가지이고 아래 명령은 문서를 따라 적은 것으로 실행하지 않았습니다. 이 구성처럼 이미지가 하나이고 태그를 고정해 사용하면 한 번 복사해 두는 쪽이 간단합니다. 저장소를 만들고 <a href="https://github.com/google/go-containerregistry/blob/main/cmd/crane/doc/crane_copy.md" target="_blank" rel="noopener">crane</a>처럼 레지스트리 사이를 바로 복사하는 도구로 옮깁니다. Docker Hub에서 15.6 GB를 받는 일이어서 적재 Job처럼 퍼블릭 서브넷의 노드에서 실행하면 NAT 요금이 붙지 않습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 방법 1. 한 번 복사
+aws ecr create-repository --repository-name sglang --region us-west-2
+aws ecr get-login-password --region us-west-2 \
+  | crane auth login &lt;account-id&gt;.dkr.ecr.us-west-2.amazonaws.com -u AWS --password-stdin
+crane copy docker.io/lmsysorg/sglang:ergo &lt;account-id&gt;.dkr.ecr.us-west-2.amazonaws.com/sglang:ergo
+
+# 방법 2. 풀스루 캐시 규칙. ECR 주소로 처음 받을 때 ECR이 저장소를 만들고 이미지를 저장
+aws ecr create-pull-through-cache-rule --ecr-repository-prefix docker-hub \
+  --upstream-registry-url registry-1.docker.io \
+  --credential-arn &lt;secret-arn&gt; --region us-west-2
+aws ecr get-login-password --region us-west-2 \
+  | docker login --username AWS --password-stdin &lt;account-id&gt;.dkr.ecr.us-west-2.amazonaws.com
+docker pull &lt;account-id&gt;.dkr.ecr.us-west-2.amazonaws.com/docker-hub/lmsysorg/sglang:ergo</code></pre></div>
+<p>Docker Hub 이미지를 여러 개 사용하거나 태그의 갱신을 따라가려면 <a href="https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache.html" target="_blank" rel="noopener">풀스루 캐시 규칙</a>이 맞습니다. Docker Hub는 인증이 필요해서 액세스 토큰을 이름이 <code>ecr-pullthroughcache/</code>로 시작하는 Secrets Manager 보안 암호에 넣어 규칙에 연결합니다. 문서에 따르면 ECR은 받는 요청이 올 때 24시간에 한 번까지만 Docker Hub를 확인합니다. 확인하지 못해도 저장해 둔 이미지를 내줍니다.</p>
+<p>어느 쪽이든 Pod의 <code>image</code>와 EC2NodeClass의 사전 pull 주소를 ECR 주소로 바꿉니다. 이 클러스터의 노드 역할에는 ECR에서 이미지를 받는 관리형 정책(AmazonEC2ContainerRegistryPullOnly)이 붙어 있어 Pod 쪽에는 권한을 더할 것이 없습니다. 사전 pull에 쓴 <code>ctr</code>은 kubelet의 ECR 인증을 쓰지 않으므로 <code>--user</code> 옵션으로 ECR 토큰을 넘겨야 합니다. 풀스루 캐시에서 첫 pull을 노드에 맡길 때 저장소가 아직 없으면 노드 역할에 <code>ecr:CreateRepository</code> <a href="https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache-iam.html" target="_blank" rel="noopener">권한</a>이 더 필요합니다. ECR 저장 요금은 오리건 리전에서 한 달에 GB당 0.10 USD여서 이 이미지는 한 달 2 USD 미만입니다.</p>
+</div></details>
+<details class="more"><summary><span>서빙 Pod: 가중치 복사와 엔진 인자, 시작 로그</span></summary><div class="more-body prose">
+<p>서빙 Pod의 초기화 컨테이너가 S3에서 노드의 NVMe 디스크로 가중치를 복사하고 그 뒤에 엔진 컨테이너가 시작합니다. 아래는 매니페스트에서 복사에 관계된 부분입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>initContainers:
+  - name: fetch                     # S3에서 NVMe 디스크로 복사
+    command: ["python3", "/config/fetch.py"]
+    envFrom:
+      - configMapRef:
+          name: ergo-params         # 버킷 이름, 리전, 경로
+    env:
+      - name: DEST
+        value: /models/Ergo
+      - name: MIN_FREE_GB           # NVMe 배열이 아니면 받지 않고 실패
+        value: "700"
+      - name: NUMWORKERS
+        value: "256"
+      - name: CONCURRENCY
+        value: "16"
+      - name: PART_SIZE_MB
+        value: "64"
+    volumeMounts:
+      - name: models
+        mountPath: /models
+volumes:
+  - name: models
+    hostPath:
+      path: /mnt/k8s-disks/0/ergo   # instanceStorePolicy: RAID0이 마운트하는 경로
+      type: DirectoryOrCreate</code></pre></div>
+<p>복사에는 S3 전송 도구인 s5cmd를 사용했고 끝나면 파일 수와 크기를 버킷과 대조합니다. s5cmd는 초기화 컨테이너가 시작할 때 GitHub의 릴리스에서 받아 체크섬을 대조한 뒤 실행합니다. 아래는 첫 번째 실행의 로그이고 파일 80개를 초당 12.38 GB로 받았습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>{"event": "copied", "exit_code": 0, "bytes": 626100594960, "seconds": 50.6, "gb_per_s": 12.38}</code></pre></div>
+<p>엔진 인자는 <a href="https://docs.vultr.com/models/amazon-ergo/ergo" target="_blank" rel="noopener">Vultr 문서</a>가 B200에서 검증한 SGLang 명령을 따랐습니다. 가중치를 로컬 경로에서 읽으므로 모델 이름을 별도로 지정했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>containers:
+  - name: sglang
+    image: docker.io/lmsysorg/sglang:ergo
+    command: ["python3", "-m", "sglang.launch_server"]
+    args:
+      - --model-path=/models/Ergo
+      - --served-model-name=Amazon-FMR/Ergo
+      - --max-running-requests=1024
+      - --moe-a2a-backend=megamoe
+      - --enable-shared-experts-attn-tp
+      - --enable-fp32-lm-head
+      - --tool-call-parser=ergo
+      - --reasoning-parser=ergo
+      - --tp=8                      # 텐서 병렬: 모델을 GPU 8장에 나눠 올림
+      - --ep=8                      # 전문가 병렬: 전문가 층을 GPU 8장에 나눔
+      - --mem-fraction-static=0.8
+      - --trust-remote-code
+    resources:
+      limits:
+        nvidia.com/gpu: "8"
+    startupProbe:
+      httpGet: {path: /health, port: http}
+      periodSeconds: 5
+      timeoutSeconds: 5
+      failureThreshold: 720</code></pre></div>
+<p>아래는 벤치마크 실행의 서버 로그에서 뽑은 줄입니다. 가중치 적재는 GPU 한 장에 74.14 GB를 올리는 데 약 28초가 걸렸고 그 뒤의 준비가 더 길었습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>[2026-12-05 11:54:58 TP7 EP7 PID1426] Load weight end. elapsed=27.91 s, type=ErgoForCausalLM, quant=mxfp4, avail mem=102.43 GB, mem usage=74.14 GB.
+[2026-12-05 11:55:28 TP0 EP0 PID958] Full KV Cache is allocated. dtype: torch.bfloat16, #tokens: 2473728, K size: 9.44 GB, V size: 9.44 GB
+[2026-12-05 11:55:29 TP2 EP2 PID1089] Running FlashInfer autotune with managed cache: /root/.cache/sglang/flashinfer/autotune/managed/5f71104f3fdd736e/rank_tp2_pp0_dp0
+[2026-12-05 11:59:31] The server is fired up and ready to roll!</code></pre></div>
+<p>첫 번째 실행에서 엔진 시작 353초는 가중치 적재 26.87초, 커널 준비 약 16초, 자동 튜닝 169초, 그래프 캡처 두 번 59초와 그 사이의 대기로 이뤄졌습니다. 자동 튜닝 결과는 캐시 경로에 저장되는데 이 캐시를 다음 노드에서 다시 사용하면 시간이 줄어드는지는 테스트하지 않았습니다.</p>
+</div></details>
+<details class="more"><summary><span>API 응답 확인과 정리 명령</span></summary><div class="more-body prose">
+<p>Service를 만들지 않았으므로 요청은 Pod 안에서 보냈습니다. 모델 목록을 조회한 뒤 산술, 한국어, 도구 호출 요청과 짧은 부하를 차례로 보냈습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ kubectl -n ergo exec ergo -c sglang -- python3 -c 'import urllib.request,json;print(urllib.request.urlopen("http://127.0.0.1:8000/v1/models",timeout=20).read().decode()[:300])'
+$ kubectl -n ergo exec -i ergo -c sglang -- python3 - http://127.0.0.1:8000 1,8,32,128 &lt; tools/smoke-requests.py</code></pre></div>
+<p>아래는 결과에서 뽑은 줄이고 추론 내용과 일부 필드는 줄였습니다. 산술 질문에는 답 395가, 날씨 질문에는 도구 호출이 돌아왔습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>{"event": "models", "data": ["Amazon-FMR/Ergo"]}
+{"event": "chat_arithmetic", "seconds": 0.51, "finish": "stop", "usage": {"prompt_tokens": 67, "completion_tokens": 58, "reasoning_tokens": 54}, "content": "395"}
+{"event": "chat_tool", "seconds": 0.51, "finish": "tool_calls", "tool_calls": [{"type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"서울\"}"}}]}</code></pre></div>
+<p>테스트가 끝나면 Pod와 노드 풀을 지우고 GPU 인스턴스가 남지 않았는지 확인합니다. 아래는 정리 스크립트의 출력입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ ./cleanup.sh gpu --yes
+pod "ergo" deleted from ergo namespace
+ec2nodeclass.karpenter.k8s.aws "ergo" deleted
+nodepool.karpenter.sh "ergo" deleted
+ergo 풀의 인스턴스:
+GPU 정리 완료: 2026-12-05T11:00:05Z</code></pre></div>
+<p>S3 버킷과 가중치는 다음 실행을 위해 남겼고 지우기 전까지 저장 요금이 부과됩니다.</p>
+</div></details>
+<details class="more"><summary><span>문서에 없었거나 예상과 달랐던 점</span></summary><div class="more-body prose">
+<ul>
+<li>SGLang의 <code>/health</code>는 토큰 하나를 생성해 보고 응답해서 약 1.0초가 걸렸습니다. Kubernetes 프로브의 기본 제한 시간 1초로는 준비 상태가 흔들릴 수 있어 5초로 지정했습니다.</li>
+<li>가중치 적재 시간을 미리 알 수 없어 시작 프로브가 60분까지 기다리게 했습니다. 노드는 NodePool의 만료 시간이 정리합니다.</li>
+<li>p6-b200.48xlarge는 종료를 요청한 뒤 약 10분 동안 종료 중 상태로 남았습니다. 그동안 Karpenter의 NodeClaim과 EC2NodeClass도 지워지지 않았습니다.</li>
+<li>노드가 사라지면 Pod의 로그를 볼 수 없습니다. 서버 로그와 GPU 상태는 노드를 지우기 전에 파일로 저장했습니다.</li>
+<li>GPU 여덟 장의 전력은 부하 측정 중 최대 7,270 W, 요청이 없을 때 약 1,930 W였습니다.</li>
+</ul>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>Bedrock과 같게 나온 한국어 평가 점수</h2><p class="lede">같은 가중치를 직접 서빙한 Ergo의 한국어 평가 정답률은 Bedrock에서 측정된 값과 0.3%p 안에서 같았습니다.</p></header><div class="prose">
+<p>직접 서빙에서 먼저 확인할 것은 답이 같은지입니다. 공개된 가중치와 서빙 엔진이 Bedrock 안에서 실행되는 것과 같다는 보장이 없기 때문입니다. 한국어 평가 두 종을 실행해 Bedrock의 Ergo로 같은 평가를 실행한 공개 측정값과 비교했습니다. CLIcK은 한국의 문화와 언어 지식을 묻는 객관식 1,995문항이고 KoBALT-700은 한국어 언어학 지식을 묻는 700문항입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>평가</th><th>직접 서빙</th><th>Bedrock 공개 측정값</th><th>차이</th></tr>
+</thead>
+<tbody>
+<tr><td>CLIcK (1,995문항)</td><td class="num">91.5%</td><td class="num">91.8%</td><td class="num">0.3%p 낮음</td></tr>
+<tr><td>KoBALT-700 (700문항)</td><td class="num">78.7%</td><td class="num">78.7%</td><td class="num">같음</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> 한국어 평가 정답률. 직접 서빙은 2026년 12월 5일에 한 번 실행한 값이고 Bedrock 값은 12월 2일에 측정해 공개된 값</p>
+<p>CLIcK의 차이는 1,995문항 가운데 5문항입니다. 두 쪽 모두 한 번씩 실행한 값이어서 이 차이로 어느 쪽이 높다고 말할 수 없습니다. 분야별로는 문항 수가 적은 분야에서 7%p 안팎까지 차이가 났지만 방향이 엇갈렸고 전체 점수는 같았습니다. 그래서 답의 품질은 두 방법을 가르는 기준이 되지 않는다고 판단했습니다.</p>
+<p>추론이 길어지는 점도 두 방법이 같았습니다. 모델 카드는 Ergo가 답하기 전에 항상 추론을 거친다고 설명하고 이번 평가에서도 출력 토큰의 대부분이 추론이었습니다. 답을 얻지 못한 문항은 15개였고 그중 13개는 추론이 출력 한도를 다 사용한 경우였습니다. Bedrock 측정에서도 19개가 답이 없었습니다.</p>
+<p>코딩 과제 여덟 개는 첫 실행에서 여섯 개, 두 번째 실행에서 여덟 개를 통과했습니다. 통과하지 못한 두 개도 추론이 출력 한도에 닿아 코드를 내지 못한 경우였습니다.</p>
+<details class="more"><summary><span>평가 방법과 실행 명령</span></summary><div class="more-body prose">
+<p>데이터셋은 Hugging Face의 <code>EunsuKim/CLIcK</code>과 <code>snunlp/KoBALT-700</code>입니다. KoBALT-700은 비영리 조건(CC BY-NC 4.0)의 데이터셋이어서 평가 입력으로만 사용했고 문항은 싣지 않습니다.</p>
+<ul>
+<li>CLIcK의 프롬프트는 지문, 질문, 보기를 주고 마지막 줄에 <code>정답: X</code> 형식으로 답하게 했습니다. 비교한 측정 페이지의 설명에 맞춰 새로 만든 것이어서 표준 방식의 점수와 다를 수 있습니다.</li>
+<li>KoBALT-700은 보기 열 개 가운데 하나를 고르게 하는 데이터셋의 안내 형식을 사용했습니다.</li>
+<li>샘플링 값은 주지 않고 모델 기본값으로 실행했고 출력 한도는 32,768토큰입니다.</li>
+<li>동시 요청은 CLIcK 256개, KoBALT-700 128개이고 두 평가를 함께 실행했습니다. Bedrock 측정은 16개와 12개였습니다.</li>
+</ul>
+<p>평가 클라이언트는 서빙 Pod 안에서 실행했습니다. 아래는 실행 명령과 기록입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ CLICK_CONCURRENCY=256 tools/run-bench.sh results/2026-12-05-ergo-b200-bench evals
+2026-12-05T12:16:54Z click 시작: concurrency=256 --max-tokens 32768
+2026-12-05T12:16:54Z kobalt 시작: concurrency=128 --max-tokens 32768
+2026-12-05T12:32:25Z click 끝: exit=0 결과 1995줄, 오류 0줄
+2026-12-05T12:33:54Z kobalt 끝: exit=0 결과 700줄, 오류 0줄</code></pre></div>
+</div></details>
+<details class="more"><summary><span>CLIcK 분야별 정답률</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>분야</th><th>문항 수</th><th>직접 서빙</th><th>Bedrock 공개 측정값</th></tr>
+</thead>
+<tbody>
+<tr><td>경제</td><td class="num">59</td><td class="num">98.3%</td><td class="num">100.0%</td></tr>
+<tr><td>지리</td><td class="num">131</td><td class="num">93.1%</td><td class="num">92.4%</td></tr>
+<tr><td>역사</td><td class="num">280</td><td class="num">83.9%</td><td class="num">83.9%</td></tr>
+<tr><td>법</td><td class="num">219</td><td class="num">82.2%</td><td class="num">84.0%</td></tr>
+<tr><td>정치</td><td class="num">84</td><td class="num">94.0%</td><td class="num">94.0%</td></tr>
+<tr><td>대중문화</td><td class="num">41</td><td class="num">100.0%</td><td class="num">100.0%</td></tr>
+<tr><td>사회</td><td class="num">309</td><td class="num">94.8%</td><td class="num">95.1%</td></tr>
+<tr><td>전통</td><td class="num">222</td><td class="num">91.9%</td><td class="num">91.9%</td></tr>
+<tr><td>언어 기능</td><td class="num">133</td><td class="num">94.0%</td><td class="num">96.2%</td></tr>
+<tr><td>문법</td><td class="num">232</td><td class="num">92.2%</td><td class="num">90.9%</td></tr>
+<tr><td>독해</td><td class="num">285</td><td class="num">96.5%</td><td class="num">96.5%</td></tr>
+<tr><td>문화 영역 합계</td><td class="num">1,345</td><td class="num">90.1%</td><td class="num">90.5%</td></tr>
+<tr><td>언어 영역 합계</td><td class="num">650</td><td class="num">94.5%</td><td class="num">94.5%</td></tr>
+</tbody>
+</table></div>
+<p class="cap">CLIcK 분야별 정답률. 두 쪽 모두 한 번 실행한 값</p>
+</div></details>
+<details class="more"><summary><span>KoBALT-700 난이도별, 분야별 정답률</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>구분</th><th>문항 수</th><th>직접 서빙</th><th>Bedrock 공개 측정값</th></tr>
+</thead>
+<tbody>
+<tr><td>난이도 1</td><td class="num">182</td><td class="num">97.8%</td><td class="num">97.2%</td></tr>
+<tr><td>난이도 2</td><td class="num">220</td><td class="num">88.2%</td><td class="num">90.9%</td></tr>
+<tr><td>난이도 3</td><td class="num">298</td><td class="num">60.1%</td><td class="num">58.4%</td></tr>
+<tr><td>통사(Syntax)</td><td class="num">300</td><td class="num">85.3%</td><td class="num">83.7%</td></tr>
+<tr><td>의미(Semantics)</td><td class="num">215</td><td class="num">76.3%</td><td class="num">77.2%</td></tr>
+<tr><td>화용(Pragmatics)</td><td class="num">81</td><td class="num">77.8%</td><td class="num">85.2%</td></tr>
+<tr><td>음운(Phonetics, Phonology)</td><td class="num">62</td><td class="num">66.1%</td><td class="num">66.1%</td></tr>
+<tr><td>형태(Morphology)</td><td class="num">42</td><td class="num">64.3%</td><td class="num">57.1%</td></tr>
+</tbody>
+</table></div>
+<p class="cap">KoBALT-700 난이도별, 분야별 정답률. 두 쪽 모두 한 번 실행한 값</p>
+<p>화용은 직접 서빙이 7.4%p 낮고 형태는 7.2%p 높습니다. 두 분야는 문항이 81개와 42개여서 몇 문항의 차이가 크게 보입니다.</p>
+</div></details>
+<details class="more"><summary><span>답을 얻지 못한 문항과 긴 추론</span></summary><div class="more-body prose">
+<p>CLIcK에서 답을 얻지 못한 문항은 8개입니다. 6개는 추론이 출력 한도에 닿았고 2개는 답의 형식이 맞지 않았습니다. KoBALT-700은 7개가 모두 출력 한도에 닿은 경우입니다.</p>
+<p>요청 하나의 출력은 CLIcK이 평균 1,939토큰, KoBALT-700이 평균 4,905토큰이었고 그 가운데 추론 토큰이 CLIcK 94.8%, KoBALT-700 99.2%였습니다. 요청의 절반은 CLIcK에서 18.4초, KoBALT-700에서 60.5초 안에 끝났지만 한도까지 간 문항은 하나에 13분 넘게 걸렸습니다.</p>
+<p><a href="https://huggingface.co/Amazon-FMR/Ergo" target="_blank" rel="noopener">Hugging Face 모델 카드</a>는 추론 강도가 고정되어 있고 Ergo가 항상 추론한다고 밝힙니다. <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html" target="_blank" rel="noopener">Bedrock 모델 카드</a>에는 <code>reasoning_effort</code> 값이 나와 있어 두 문서의 설명이 다릅니다. 어느 쪽 설명이 직접 서빙에도 맞는지는 확인하지 못했습니다.</p>
+</div></details>
+<details class="more"><summary><span>코딩 과제 여덟 개의 실행 결과</span></summary><div class="more-body prose">
+<p>과제 8개와 채점 테스트 60개는 이 시험을 위해 새로 만든 것입니다. 구간 병합, 이진 탐색 버그 수정 같은 Python 과제이고 모델이 낸 코드를 테스트로 채점했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>실행</th><th>서버 구성</th><th>통과한 과제</th><th>통과한 테스트</th><th>출력 토큰</th><th>걸린 시간(초)</th></tr>
+</thead>
+<tbody>
+<tr><td>첫 번째</td><td>추측 디코딩 비활성화</td><td class="num">6 / 8</td><td class="num">40 / 60</td><td class="num">61,927</td><td class="num">256.3</td></tr>
+<tr><td>두 번째</td><td>DSpark 활성화</td><td class="num">8 / 8</td><td class="num">60 / 60</td><td class="num">39,088</td><td class="num">66.2</td></tr>
+</tbody>
+</table></div>
+<p class="cap">코딩 과제의 실행별 결과. 동시 요청 4개, 과제마다 출력 한도 24,000토큰</p>
+<p>첫 실행에서 통과하지 못한 과제 두 개는 한도 24,000토큰을 모두 추론에 사용해 코드가 나오지 않았습니다. 두 번째 실행에서는 같은 과제의 추론이 한도 안에 끝났습니다. 통과 수의 차이는 서버 구성보다 실행마다 달라지는 추론 길이에서 나온 것으로 추정합니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>동시 요청 수에 따라 달라지는 속도와 처리량</h2><p class="lede">요청 하나의 생성 속도는 117 tok/s로 Bedrock 문서의 값보다 낮았고 노드 전체 처리량은 동시 요청을 늘릴수록 커졌습니다.</p></header><div class="prose">
+<p>속도는 두 가지로 나눠 봐야 합니다. 요청 하나가 초당 받는 토큰 수는 사람이 기다리는 시간을 정하고 노드 전체가 초당 만드는 토큰 수는 비용을 정합니다. 이 글에서 tok/s는 초당 출력 토큰 수입니다. 같은 프롬프트를 동시 요청 수를 바꿔 가며 보내 두 값을 측정했고 이 챕터의 값은 추측 디코딩을 비활성화한 구성에서 나왔습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>동시 요청 수</th><th>노드 전체 처리량(tok/s)</th><th>요청 하나의 속도(tok/s)</th><th>첫 토큰까지의 시간(ms)</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">1</td><td class="num">117.4</td><td class="num">117.8</td><td class="num">20</td></tr>
+<tr><td class="num">8</td><td class="num">756.4</td><td class="num">95.1</td><td class="num">39</td></tr>
+<tr><td class="num">32</td><td class="num">2,290.6</td><td class="num">72.4</td><td class="num">79</td></tr>
+<tr><td class="num">128</td><td class="num">6,765.7</td><td class="num">54.0</td><td class="num">218</td></tr>
+<tr><td class="num">256</td><td class="num">10,829.5</td><td class="num">43.5</td><td class="num">282</td></tr>
+<tr><td class="num">512</td><td class="num">15,620.1</td><td class="num">32.0</td><td class="num">753</td></tr>
+<tr><td class="num">1,024</td><td class="num">16,866.1</td><td class="num">17.4</td><td class="num">1,636</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 4.</b> 동시 요청 수별 처리량과 속도. 요청 하나의 속도와 첫 토큰까지의 시간은 중앙값이고 추측 디코딩을 비활성화한 구성</p>
+<p>요청이 하나일 때 속도는 117 tok/s였습니다. <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html" target="_blank" rel="noopener">Bedrock 모델 카드</a>에 적힌 값은 초당 400 출력 토큰 이상이어서 이번 구성은 그 3분의 1에 못 미칩니다. <a href="https://www.aboutamazon.com/amazon-ergo" target="_blank" rel="noopener">공식 발표문</a>은 Bedrock의 Ergo가 AWS의 AI 칩인 Trainium3에서 서빙된다고 밝히고 있어 두 값은 하드웨어가 다른 구성의 값입니다. Bedrock의 값은 문서에 적힌 값이고 같은 프롬프트로 측정한 값은 아닙니다.</p>
+<p>노드 전체 처리량은 동시 요청 512개까지 계속 늘었습니다. 1,024개에서는 8% 느는 데 그쳐 이 구성의 한계에 가까웠습니다. 그 지점에서 요청 하나의 속도는 17 tok/s로 내려가고 첫 토큰까지 1.6초가 걸렸습니다. 사람이 기다리는 대화형 요청은 요청 하나의 속도가 기준이고 묶어서 처리하는 작업은 노드 전체 처리량이 기준입니다. 직접 서빙은 두 번째 기준에서 강했습니다.</p>
+<details class="more"><summary><span>부하 측정 방법과 실행 명령</span></summary><div class="more-body prose">
+<p>프롬프트는 B-트리의 삽입 과정을 단계별로 설명해 달라는 영어 문장 하나이고 입력은 65토큰입니다. 출력은 512토큰으로 제한했고 모든 요청에서 512토큰 전부가 추론 토큰이었습니다. 샘플링은 모델 카드가 권장하는 temperature 1.0, top_p 0.99입니다.</p>
+<p>동시 요청 수마다 작업자 하나가 요청을 3회 연속으로 보냈습니다. 클라이언트는 서빙 Pod 안에서 실행했으므로 첫 토큰까지의 시간에는 네트워크 왕복이 없습니다. 아래는 실행 명령과 출력의 일부이고 출력은 필드 몇 개를 생략했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ tools/run-bench.sh results/2026-12-05-ergo-b200-bench sweep
+2026-12-05T12:00:15Z sweep 시작: levels=1,2,4,8,16,32,64,128,256,512,1024 rounds=3
+{"event": "level", "concurrency": 1, "requests": 3, "errors": 0, "wall_seconds": 13.08, "output_tokens": 1536, "output_tokens_per_s": 117.4, "single_request_tokens_per_s_p50": 117.8, "ttft_p50": 0.02, "e2e_p50": 4.36}
+{"event": "level", "concurrency": 256, "requests": 768, "errors": 0, "wall_seconds": 36.31, "output_tokens": 393216, "output_tokens_per_s": 10829.5, "single_request_tokens_per_s_p50": 43.5, "ttft_p50": 0.2818, "e2e_p50": 12.056}
+{"event": "level", "concurrency": 1024, "requests": 3072, "errors": 0, "wall_seconds": 93.26, "output_tokens": 1572864, "output_tokens_per_s": 16866.1, "single_request_tokens_per_s_p50": 17.4, "ttft_p50": 1.6364, "e2e_p50": 30.833}
+2026-12-05T12:06:27Z sweep 끝: exit=0</code></pre></div>
+</div></details>
+<details class="more"><summary><span>동시 요청 수별 전체 결과</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>동시 요청 수</th><th>노드 전체 처리량(tok/s)</th><th>요청 하나의 속도(tok/s)</th><th>첫 토큰까지의 시간(ms)</th><th>전체 응답 시간(초)</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">1</td><td class="num">117.4</td><td class="num">117.8</td><td class="num">20</td><td class="num">4.36</td></tr>
+<tr><td class="num">2</td><td class="num">219.6</td><td class="num">111.5</td><td class="num">34</td><td class="num">4.62</td></tr>
+<tr><td class="num">4</td><td class="num">411.7</td><td class="num">103.5</td><td class="num">36</td><td class="num">4.97</td></tr>
+<tr><td class="num">8</td><td class="num">756.4</td><td class="num">95.1</td><td class="num">39</td><td class="num">5.42</td></tr>
+<tr><td class="num">16</td><td class="num">1,295.9</td><td class="num">82.5</td><td class="num">58</td><td class="num">6.25</td></tr>
+<tr><td class="num">32</td><td class="num">2,290.6</td><td class="num">72.4</td><td class="num">79</td><td class="num">7.13</td></tr>
+<tr><td class="num">64</td><td class="num">3,943.7</td><td class="num">62.5</td><td class="num">134</td><td class="num">8.31</td></tr>
+<tr><td class="num">128</td><td class="num">6,765.7</td><td class="num">54.0</td><td class="num">218</td><td class="num">9.68</td></tr>
+<tr><td class="num">256</td><td class="num">10,829.5</td><td class="num">43.5</td><td class="num">282</td><td class="num">12.06</td></tr>
+<tr><td class="num">512</td><td class="num">15,620.1</td><td class="num">32.0</td><td class="num">753</td><td class="num">16.75</td></tr>
+<tr><td class="num">1,024</td><td class="num">16,866.1</td><td class="num">17.4</td><td class="num">1,636</td><td class="num">30.83</td></tr>
+</tbody>
+</table></div>
+<p class="cap">동시 요청 수별 전체 결과. 속도와 시간은 중앙값이고 모든 단계에서 오류는 없었음</p>
+</div></details>
+<details class="more"><summary><span>시나리오 다섯 개와 같은 하드웨어의 vLLM 공개 측정값</span></summary><div class="more-body prose">
+<p>공개 저장소 <a href="https://github.com/daekeun-ml/frontier-moe-serving-benchmark" target="_blank" rel="noopener">frontier-moe-serving-benchmark</a>는 같은 B200 GPU 구성에서 다른 서빙 엔진인 vLLM으로 Ergo를 측정한 값을 공개했습니다. 그 저장소의 시나리오 다섯 개를 같은 입력 길이, 출력 길이, 동시 요청 수로 실행해 비교했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>시나리오</th><th>입력 / 출력 토큰</th><th>동시 요청 수</th><th>SGLang(tok/s)</th><th>vLLM 공개 측정값(tok/s)</th><th>차이</th></tr>
+</thead>
+<tbody>
+<tr><td>단일 요청</td><td class="num">200 / 200</td><td class="num">1</td><td class="num">117.1</td><td class="num">98.0</td><td class="num">+19.5%</td></tr>
+<tr><td>대화</td><td class="num">200 / 200</td><td class="num">8</td><td class="num">744.2</td><td class="num">647.4</td><td class="num">+15.0%</td></tr>
+<tr><td>높은 부하</td><td class="num">200 / 200</td><td class="num">32</td><td class="num">2,197.7</td><td class="num">1,858.7</td><td class="num">+18.2%</td></tr>
+<tr><td>요약</td><td class="num">4,000 / 150</td><td class="num">8</td><td class="num">517.6</td><td class="num">523.8</td><td class="num">-1.2%</td></tr>
+<tr><td>코드 생성</td><td class="num">300 / 1,000</td><td class="num">8</td><td class="num">752.2</td><td class="num">665.7</td><td class="num">+13.0%</td></tr>
+</tbody>
+</table></div>
+<p class="cap">시나리오별 노드 전체 처리량. 추측 디코딩을 비활성화한 구성이고 vLLM 값은 저장소가 2026년 12월 2일에 측정해 공개한 값</p>
+<p>입력이 긴 요약 시나리오를 뺀 네 개에서 SGLang 쪽이 13%에서 19.5%까지 높았습니다. 엔진과 빌드, 측정 클라이언트가 모두 달라서 엔진만의 차이라고 말할 수는 없습니다. 실패한 요청과 출력 길이가 어긋난 요청은 없었습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>요청 하나를 빠르게 하는 DSpark와 48개 한도</h2><p class="lede">DSpark를 활성화하면 요청 하나의 속도가 2배 안팎으로 올랐지만 SGLang이 동시 요청을 48개로 제한해 노드 전체 처리량의 한계는 낮아졌습니다.</p></header><div class="prose">
+<p>요청 하나의 속도를 높이는 방법으로 Amazon은 DSpark를 함께 공개했습니다. <a href="https://huggingface.co/Amazon-FMR/Ergo-dspark" target="_blank" rel="noopener">모델 카드</a>에 따르면 DSpark는 파라미터 32.4억 개의 작은 초안 모델이고 다음 토큰 여덟 개를 한꺼번에 제안합니다. 본 모델은 제안 가운데 맞는 앞부분만 받아들이므로 받아들인 만큼 계산 횟수가 줄어듭니다. 이런 방식을 추측 디코딩이라고 합니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>동시 요청 수</th><th>추측 디코딩 비활성화(tok/s)</th><th>DSpark 활성화(tok/s)</th><th>배율</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">1</td><td class="num">117.4</td><td class="num">242.7</td><td class="num">2.07배</td></tr>
+<tr><td class="num">8</td><td class="num">756.4</td><td class="num">1,310.1</td><td class="num">1.73배</td></tr>
+<tr><td class="num">32</td><td class="num">2,290.6</td><td class="num">3,423.8</td><td class="num">1.49배</td></tr>
+<tr><td>측정한 최대값</td><td class="num">16,866.1 (1,024개)</td><td class="num">4,155.1 (48개)</td><td class="num"></td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 5.</b> 추측 디코딩 비활성화 구성과 DSpark 활성화 구성의 노드 전체 처리량. 같은 프롬프트와 같은 출력 길이</p>
+<p>요청이 하나일 때 속도는 두 배가 됐고 요청이 늘수록 배율은 줄었습니다. 서버 로그에서 본 모델이 한 번에 받아들인 토큰은 평균 3개 안팎이었습니다.</p>
+<p>트레이드 오프가 있습니다. SGLang은 추측 디코딩을 활성화하면 동시에 실행하는 요청 수를 48개로 다시 설정했고 <a href="https://docs.sglang.io/cookbook/autoregressive/Amazon/Ergo" target="_blank" rel="noopener">SGLang 문서</a>도 같은 기본값을 안내합니다. 48개에서 노드 전체 처리량은 4,155 tok/s로 비활성화한 구성이 낸 최대값의 4분의 1입니다. 로그는 이 값을 직접 지정해 올릴 수 있다고 알려 주지만 올린 구성은 테스트하지 않았습니다.</p>
+<p>그래서 DSpark는 소수의 사용자가 빠른 응답을 원하는 경우에 맞고 노드를 요청으로 가득 채우는 작업에는 비활성화한 구성이 맞습니다.</p>
+<details class="more"><summary><span>DSpark 구성: 초안 모델과 추가한 엔진 인자</span></summary><div class="more-body prose">
+<p>초안 모델 <code>Amazon-FMR/Ergo-dspark</code>는 6.48 GB입니다. Ergo를 서빙하고 있는 노드에서 보조 Pod로 Hugging Face에서 받아 체크섬을 확인했고 5초가 걸렸습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>{"event": "verified", "files": ["LICENSE.md", "README.md", "SHA256SUMS", "config.json", "model.safetensors"], "bytes": 6476228114, "seconds": 5.0, "mb_per_s": 1298.3, "bad": []}</code></pre></div>
+<p>엔진 인자는 SGLang 문서의 안내대로 세 개를 더하고 동시 실행 요청 수는 지정하지 않았습니다. 아래는 추측 디코딩을 비활성화한 구성과 달라진 인자입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 뺀 인자
+#   - --max-running-requests=1024
+# 더한 인자
+- --attention-backend=trtllm_mha
+- --speculative-algorithm=DSPARK
+- --speculative-draft-model-path=/models/Ergo-dspark</code></pre></div>
+<p>서버는 시작하면서 동시 실행 요청 수를 48개로 다시 설정했다고 기록했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>[2026-12-05 12:34:55] Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests.
+[2026-12-05 12:36:34 TP0 EP0 PID957] Initialized DSpark draft runner. attention_backend=trtllm_mha, model=DSparkDraftModel, gamma=8, verify_num_draft_tokens=9, ...
+[2026-12-05 12:40:57] The server is fired up and ready to roll!</code></pre></div>
+<p>Pod를 바꿔 적용한 뒤 준비될 때까지 383초가 걸렸습니다. 가중치는 노드의 디스크에 남아 있어 다시 복사하지 않았습니다.</p>
+</div></details>
+<details class="more"><summary><span>받아들인 토큰 수를 보여 주는 서버 로그</span></summary><div class="more-body prose">
+<p>SGLang은 디코딩 배치마다 받아들인 길이(<code>accept len</code>)와 비율(<code>accept rate</code>)을 기록합니다. 아래는 요청이 하나일 때의 로그 한 줄입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>[2026-12-05 12:41:58 TP0 EP0 PID957] Decode batch, #running-req: 1, #full token: 448, full token usage: 0.00, #window_511 token: 448, window_511 token usage: 0.00, accept len: 2.83, accept rate: 0.23, cuda graph: True, gen throughput (token/s): 216.51, #queue-req: 0</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>작업</th><th>받아들인 길이의 평균(토큰)</th><th>받아들인 비율의 평균</th></tr>
+</thead>
+<tbody>
+<tr><td>시나리오 다섯 개</td><td class="num">2.84</td><td class="num">0.23</td></tr>
+<tr><td>동시 요청 수별 부하 측정</td><td class="num">3.24</td><td class="num">0.28</td></tr>
+<tr><td>코딩 과제</td><td class="num">3.83</td><td class="num">0.35</td></tr>
+</tbody>
+</table></div>
+<p class="cap">작업별 받아들인 길이와 비율. 서버 로그의 디코딩 배치 줄을 평균한 값</p>
+</div></details>
+<details class="more"><summary><span>DSpark 활성화 구성의 동시 요청 수별 전체 결과</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>동시 요청 수</th><th>추측 디코딩 비활성화(tok/s)</th><th>DSpark 활성화(tok/s)</th><th>배율</th><th>DSpark 구성의 요청 하나 속도(tok/s)</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">1</td><td class="num">117.4</td><td class="num">242.7</td><td class="num">2.07</td><td class="num">253.5</td></tr>
+<tr><td class="num">2</td><td class="num">219.6</td><td class="num">415.0</td><td class="num">1.89</td><td class="num">212.6</td></tr>
+<tr><td class="num">4</td><td class="num">411.7</td><td class="num">816.3</td><td class="num">1.98</td><td class="num">222.4</td></tr>
+<tr><td class="num">8</td><td class="num">756.4</td><td class="num">1,310.1</td><td class="num">1.73</td><td class="num">179.8</td></tr>
+<tr><td class="num">16</td><td class="num">1,295.9</td><td class="num">2,297.4</td><td class="num">1.77</td><td class="num">152.1</td></tr>
+<tr><td class="num">32</td><td class="num">2,290.6</td><td class="num">3,423.8</td><td class="num">1.49</td><td class="num">119.5</td></tr>
+<tr><td class="num">48</td><td class="num">측정하지 않음</td><td class="num">4,155.1</td><td class="num"></td><td class="num">101.3</td></tr>
+</tbody>
+</table></div>
+<p class="cap">DSpark 활성화 구성의 전체 결과. 요청 하나의 속도는 중앙값이고 모든 단계에서 오류는 없었음</p>
+<p>요청이 하나일 때 첫 토큰까지의 시간은 중앙값 30 ms로 비활성화한 구성과 10 ms 차이였습니다.</p>
+</div></details>
+<details class="more"><summary><span>시나리오 다섯 개의 DSpark 결과와 첫 토큰까지의 시간</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>시나리오</th><th>SGLang DSpark(tok/s)</th><th>vLLM DSpark 공개 측정값(tok/s)</th><th>차이</th><th>첫 토큰, 비활성화(ms)</th><th>첫 토큰, DSpark(ms)</th></tr>
+</thead>
+<tbody>
+<tr><td>단일 요청</td><td class="num">210.6</td><td class="num">201.4</td><td class="num">+4.6%</td><td class="num">29.0</td><td class="num">37.7</td></tr>
+<tr><td>대화</td><td class="num">1,074.6</td><td class="num">1,023.7</td><td class="num">+5.0%</td><td class="num">74.1</td><td class="num">55.2</td></tr>
+<tr><td>높은 부하</td><td class="num">2,577.5</td><td class="num">2,482.3</td><td class="num">+3.8%</td><td class="num">248.4</td><td class="num">73.5</td></tr>
+<tr><td>요약</td><td class="num">620.6</td><td class="num">741.7</td><td class="num">-16.3%</td><td class="num">719.7</td><td class="num">160.2</td></tr>
+<tr><td>코드 생성</td><td class="num">1,431.6</td><td class="num">1,280.0</td><td class="num">+11.8%</td><td class="num">125.7</td><td class="num">58.6</td></tr>
+</tbody>
+</table></div>
+<p class="cap">시나리오별 DSpark 결과와 이번 두 구성의 첫 토큰까지의 시간(중앙값). vLLM 값은 저장소가 공개한 값</p>
+<p>입력이 4,000토큰인 요약 시나리오에서 첫 토큰까지의 시간은 비활성화 구성이 719.7 ms, DSpark 구성이 160.2 ms였습니다. 차이가 난 원인은 확인하지 못했습니다. 두 구성은 추측 디코딩 말고도 어텐션 백엔드를 고정했는지가 다릅니다. SGLang 문서가 DSpark에서는 <code>--attention-backend trtllm_mha</code>를 직접 지정하라고 안내하기 때문입니다.</p>
+</div></details>
+<details class="more"><summary><span>H200 8장과 vLLM으로 측정한 다른 공개 값</span></summary><div class="more-body prose">
+<p><a href="https://oss.zerojin.art/ergo" target="_blank" rel="noopener">오픈 웨이트 모델 6개 자체 호스팅 비교</a>는 H200 GPU 8장인 p5en.48xlarge 한 대에서 vLLM으로 DSpark를 활성화해 같은 프롬프트를 측정했습니다. 그 글의 값은 동시 요청 1개에서 140 tok/s, 32개에서 1,394 tok/s입니다. 이번 B200 구성은 같은 조건에서 242.7 tok/s와 3,423.8 tok/s였습니다. GPU와 엔진이 모두 다르므로 참고로만 봅니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>동시 요청 150개 안팎에서 갈리는 토큰당 비용</h2><p class="lede">출력 토큰 100만 개당 비용은 동시 요청이 150개 안팎을 넘어야 Bedrock의 3.00 USD보다 낮아졌고 그 아래에서는 Bedrock이 저렴했습니다.</p></header><div class="prose">
+<p>직접 서빙의 토큰당 비용은 노드의 시간당 요금을 그 시간에 만든 토큰 수로 나눈 값입니다. B200 8장이 달린 p6-b200.48xlarge는 테스트한 날 Spot으로 시간당 81.74 USD였고 요청이 없어도 같은 요금이 부과됩니다. Bedrock은 <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html" target="_blank" rel="noopener">모델 카드</a>의 글로벌 교차 리전 추론 가격으로 출력 토큰 100만 개에 3.00 USD입니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ergo-self-hosting-vs-amazon-bedrock-assets/fig03-cost-crossing.png" alt="동시 요청 수에 따른 출력 토큰 100만 개당 비용. Spot 노드와 온디맨드 노드의 선이 동시 요청이 늘수록 내려가 Bedrock의 3.00 USD 선과 각각 150개 안팎, 250개 안팎에서 만나고 DSpark를 활성화한 구성의 선은 48개에서 끝나 Bedrock 선에 닿지 못하는 그래프" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 3.</b> 동시 요청 수에 따른 출력 토큰 100만 개당 비용. 노드를 그 요청 수로 계속 채운다고 가정한 계산값입니다</figcaption></figure>
+<p>직접 서빙의 선은 동시 요청 128개와 256개 사이에서 Bedrock의 선과 만납니다. 측정한 두 단계 사이를 직선으로 이으면 Spot은 150개 안팎, 회수되지 않는 정가 요금인 온디맨드는 250개 안팎입니다. 요청이 하나일 때는 출력 토큰 100만 개에 193.40 USD로 Bedrock의 64배였습니다. 1,024개를 채우면 1.35 USD로 Bedrock 단가의 절반 아래로 내려갔습니다.</p>
+<p>이 계산은 노드를 그 요청 수로 계속 채운다는 가정입니다. 트래픽이 하루 중 일부 시간에만 몰리면 비어 있는 시간의 요금이 토큰당 비용에 더해집니다. DSpark를 활성화한 구성은 48개에서 5.46 USD까지만 내려가 Bedrock 단가에 닿지 못했습니다.</p>
+<p>실제 작업에서는 두 방법의 비용이 거의 같게 나왔습니다. 한국어 평가 두 종을 함께 실행한 17분 동안 출력 토큰 730만 개를 만들었고 그 시간의 Spot 요금은 23.16 USD였습니다. 같은 토큰을 Bedrock 단가로 계산하면 22.74 USD입니다. 대부분의 문항은 몇 분 안에 끝났지만 추론이 출력 한도까지 이어진 소수의 문항이 끝날 때까지 노드가 거의 빈 채로 실행됐기 때문입니다.</p>
+<details class="more"><summary><span>계산 방법과 단가의 출처</span></summary><div class="more-body prose">
+<p>토큰당 비용은 아래 식으로 계산했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>출력 100만 토큰당 비용(USD) = 노드의 시간당 요금 / (초당 출력 토큰 수 x 3600 / 1000000)
+
+예: 동시 요청 256개, Spot  81.74 / (10829.5 x 3600 / 1000000) = 2.10</code></pre></div>
+<ul>
+<li>Spot 요금은 테스트한 날 오리건 리전의 가용 영역 하나에서 Spot 가격 기록으로 구한 값이고 온디맨드 요금은 시간당 113.93 USD입니다. 청구서와 대조하지 않았습니다.</li>
+<li>Bedrock 단가는 글로벌 교차 리전 추론(요청을 여러 리전 가운데 한 곳으로 보내 처리하는 방식)의 값입니다. 모델 카드에서 미국 안의 교차 리전 추론은 출력 3.30 USD입니다.</li>
+<li>입력 토큰 요금은 넣지 않았습니다. Bedrock의 입력 단가 1.00 USD를 이 프롬프트의 입력 65토큰에 넣으면 만나는 지점이 Spot에서 144개 안팎으로 조금 내려갑니다.</li>
+<li>직접 서빙 쪽에는 GPU 노드의 요금만 넣었습니다. 저장 요금, 네트워크 요금, 클러스터 요금, 사람의 운영 시간은 넣지 않았습니다.</li>
+</ul>
+</div></details>
+<details class="more"><summary><span>동시 요청 수별 토큰당 비용 전체</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>동시 요청 수</th><th>Spot(USD)</th><th>온디맨드(USD)</th><th>DSpark 활성화, Spot(USD)</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">1</td><td class="num">193.40</td><td class="num">269.57</td><td class="num">93.55</td></tr>
+<tr><td class="num">2</td><td class="num">103.40</td><td class="num">144.11</td><td class="num">54.71</td></tr>
+<tr><td class="num">4</td><td class="num">55.15</td><td class="num">76.87</td><td class="num">27.82</td></tr>
+<tr><td class="num">8</td><td class="num">30.02</td><td class="num">41.84</td><td class="num">17.33</td></tr>
+<tr><td class="num">16</td><td class="num">17.52</td><td class="num">24.42</td><td class="num">9.88</td></tr>
+<tr><td class="num">32</td><td class="num">9.91</td><td class="num">13.82</td><td class="num">6.63</td></tr>
+<tr><td class="num">48</td><td class="num">측정하지 않음</td><td class="num">측정하지 않음</td><td class="num">5.46</td></tr>
+<tr><td class="num">64</td><td class="num">5.76</td><td class="num">8.02</td><td class="num">한도 밖</td></tr>
+<tr><td class="num">128</td><td class="num">3.36</td><td class="num">4.68</td><td class="num">한도 밖</td></tr>
+<tr><td class="num">256</td><td class="num">2.10</td><td class="num">2.92</td><td class="num">한도 밖</td></tr>
+<tr><td class="num">512</td><td class="num">1.45</td><td class="num">2.03</td><td class="num">한도 밖</td></tr>
+<tr><td class="num">1,024</td><td class="num">1.35</td><td class="num">1.88</td><td class="num">한도 밖</td></tr>
+</tbody>
+</table></div>
+<p class="cap">동시 요청 수별 출력 토큰 100만 개당 비용. 측정한 처리량에 시간당 요금을 나눈 계산값</p>
+</div></details>
+<details class="more"><summary><span>평가를 실행한 17분의 비용 계산</span></summary><div class="more-body prose">
+<p>두 평가는 12시 16분 54초에 함께 시작해 12시 33분 54초에 끝났습니다. 그동안 입력 토큰 830,919개와 출력 토큰 7,302,114개를 처리했고 평균 처리량은 7,171 tok/s였습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>금액(USD)</th></tr>
+</thead>
+<tbody>
+<tr><td>Spot 노드의 17분 요금</td><td class="num">23.16</td></tr>
+<tr><td>온디맨드 노드였다면 17분 요금</td><td class="num">32.22</td></tr>
+<tr><td>같은 토큰의 Bedrock 요금(입력 0.83, 출력 21.91)</td><td class="num">22.74</td></tr>
+</tbody>
+</table></div>
+<p class="cap">평가 17분의 요금 비교. Bedrock 요금은 같은 토큰 수에 글로벌 교차 리전 추론 단가를 곱한 계산값</p>
+<p>평가의 동시 요청은 384개로 시작했지만 문항이 끝나면서 줄었고 마지막 몇 분은 출력 한도까지 가는 문항 몇 개만 남았습니다. 이 작업의 비용은 마지막 문항 몇 개가 끝나기까지의 시간에 좌우됐습니다.</p>
+</div></details>
+<details class="more"><summary><span>이번 테스트에 들어간 GPU 요금</span></summary><div class="more-body prose">
+<p>GPU 노드는 두 번 실행했습니다. 처음 서빙을 확인한 실행이 17분 29초, 벤치마크 실행이 58분 15초였고 Spot 가격 기록으로 계산한 요금은 합쳐서 102.98 USD입니다. 청구서와 대조하지 않은 계산값입니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s7"><header class="sec-head"><p class="eyebrow">06</p><h2>직접 서빙이 맞는 사례와 맞지 않는 사례</h2><p class="lede">직접 서빙은 동시 요청을 150개 넘게 계속 채우는 작업에 맞고 그보다 적은 트래픽과 빠른 단일 응답에는 Bedrock 호출이 맞습니다.</p></header><div class="prose">
+<p>비용과 성능을 함께 보면 두 방법은 서로 다른 구간에서 유리합니다. 직접 서빙은 노드를 가득 채웠을 때 토큰당 비용이 Bedrock 단가의 절반 아래로 내려갔지만 그 구간에서 요청 하나의 속도는 가장 느렸습니다. Bedrock은 요청 수와 관계없이 토큰당 요금이 같고 시작 시간과 운영 부담이 없습니다. 답의 품질은 같았으므로 선택은 요청을 얼마나 꾸준히 채울 수 있는지에 달려 있습니다.</p>
+<p>이번 테스트에서 확인한 사례와 사용할 때의 조건을 표 6에 정리했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>사례</th><th>직접 서빙으로 하는 일</th><th>조건</th></tr>
+</thead>
+<tbody>
+<tr><td>대량 평가와 데이터 생성 같은 배치 작업</td><td>요청 수천 개를 한꺼번에 보내 노드를 채우고 끝나면 노드를 지움</td><td>추론이 길게 이어지는 소수의 요청이 끝을 늘리므로 출력 한도를 작업에 맞게 정함</td></tr>
+<tr><td>트래픽이 꾸준한 서비스의 고정 용량</td><td>동시 요청이 비용이 뒤집히는 지점을 계속 넘는 서비스의 요청을 노드에서 처리</td><td>한가한 시간의 요금까지 넣어 계산하고 노드를 미리 만들어 둠</td></tr>
+<tr><td>소수 사용자의 빠른 응답</td><td>DSpark를 활성화해 요청 하나의 생성 속도를 높임</td><td>동시 요청 한도가 낮아지므로 처리량이 필요한 작업과 노드를 나눔</td></tr>
+<tr><td>서빙 엔진과 설정의 비교 실험</td><td>Spot 노드를 필요한 시간만 만들어 구성을 바꿔 가며 측정</td><td>가중치를 같은 리전의 스토리지에 미리 올려 두고 노드의 만료 시간을 정해 둠</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 6.</b> 직접 서빙을 사용하기 좋은 사례. 이번 테스트에서 확인한 것과 사용할 때의 조건</p>
+<p>맞지 않는 용도도 있습니다. 동시 요청이 수십 개에 그치는 서비스는 Bedrock이 저렴합니다. 요청 하나의 응답 속도가 가장 중요한 대화형 서비스는 Bedrock 문서의 값이 이번에 측정한 어느 구성보다 높습니다. 가끔 실행하는 작업도 시작 시간과 그동안의 요금 때문에 맞지 않습니다.</p>
+<p>이 결과에는 한계가 있습니다. 모든 값은 조건마다 한 번씩 실행한 결과이고 Bedrock의 값은 문서와 다른 사람이 공개한 측정에서 가져왔습니다. Spot 회수와 긴 컨텍스트는 테스트하지 않았습니다.</p>
+<p>먼저 지금 서비스의 동시 요청 수와 그 수가 유지되는 시간을 확인합니다. 150개를 계속 넘지 않으면 Bedrock에서 시작합니다. 넘는 작업이 생기면 그 작업만 Spot 노드로 옮겨 같은 방법으로 토큰당 비용을 계산해 봅니다.</p>
+<p><a href="https://www.aboutamazon.com/amazon-ergo" target="_blank" rel="noopener">공식 발표문</a>의 수치와 대조하면 속도는 직접 서빙에서 재현되지 않았고 벤치마크 점수는 확인하지 못했으며 가격은 이 글이 사용한 단가와 같았습니다. 발표문의 초당 400개가 넘는 출력 토큰은 AWS Trainium3 칩에서 서빙되는 Amazon Bedrock의 값입니다. B200 GPU 8장으로 직접 서빙한 요청 하나의 속도는 그 값의 3분의 1에 못 미쳤고 DSpark를 활성화해도 60% 수준이었습니다. 발표문은 이 속도가 모델과 하드웨어, 소프트웨어를 함께 설계한 데서 나온다고 밝히는데 이번 구성은 하드웨어가 NVIDIA GPU이고 서빙 엔진이 SGLang입니다. 이 구성에서는 토큰 하나를 계산하는 데 약 8.5 ms가 걸렸고 초당 400개를 내려면 2.5 ms 안에 끝나야 합니다.</p>
+<p>발표문의 가격인 출력 토큰 100만 개당 3 USD는 비용 비교에 사용한 Bedrock 단가와 같습니다. 발표문의 벤치마크 열두 종과 과제당 시간, 비용은 이번 테스트에서 실행하지 않아 맞는지 확인하지 못했습니다. 그래서 발표문의 속도는 Bedrock 서비스의 값으로 읽어야 하고 공개 가중치를 GPU에 올렸을 때의 성능은 요청 하나의 속도보다 노드 한 대의 처리량에 있습니다. 그 처리량을 채울 요청이 있을 때 토큰당 비용이 발표문의 가격보다 낮아집니다.</p>
+<details class="more"><summary><span>속도 차이의 근거와 확인하지 못한 조건</span></summary><div class="more-body prose">
+<ul>
+<li>발표문이 밝힌 것: 초당 400개가 넘는 속도는 Trainium3에서 서빙되는 Bedrock의 값이고 모델과 하드웨어, 소프트웨어를 함께 설계해서 나온 속도입니다. GPU에서 직접 서빙할 때의 속도는 발표문에 없습니다.</li>
+<li>발표문의 Turbo 모드: Trainium3에 SRAM 기반 칩을 더한 Trainium3SR에서는 초당 2,200개를 낸다고 합니다. 토큰을 생성하는 단계의 일을 이 칩이 맡는다는 설명입니다.</li>
+<li>측정에서 확인한 것: 표 4의 요청 하나 속도를 토큰 하나의 시간으로 바꾸면 약 8.5 ms입니다. 동시 요청을 늘리면 노드 전체 처리량이 계속 커졌으므로 요청이 하나일 때 GPU 용량은 남아 있었고 한도는 토큰 하나를 계산하는 시간이었습니다.</li>
+<li>DSpark가 60% 수준에 그친 까닭: 초안 모델이 제안한 토큰 여덟 개 가운데 본 모델이 받아들인 것은 평균 3개 안팎이어서 속도가 두 배가 됐습니다.</li>
+<li>확인하지 못한 것: 발표문 값의 측정 조건(프롬프트, 출력 길이, 추측 디코딩 사용 여부)과 Trainium3에서 토큰 하나에 걸리는 시간은 공개되지 않았습니다. 이번 값은 SGLang의 한 구성에서 나온 값이어서 B200에서 낼 수 있는 최대 속도인지도 확인하지 못했습니다.</li>
+</ul>
+</div></details>
+<details class="more"><summary><span>테스트하지 않은 항목</span></summary><div class="more-body prose">
+<ul>
+<li>Spot 회수가 일어났을 때의 동작과 다시 준비되기까지의 시간</li>
+<li>100만 토큰 컨텍스트와 긴 입력을 넣었을 때의 속도</li>
+<li>MXFP8과 BF16 가중치의 정답률과 속도</li>
+<li>DSpark를 활성화한 채 동시 실행 요청 수를 48개보다 높인 구성</li>
+<li>Bedrock에 같은 프롬프트를 보내 측정한 속도</li>
+<li>노드 여러 대로 나눈 구성과 온디맨드 노드에서 실행한 결과</li>
+<li>가중치를 복사하지 않고 마운트했을 때와 엔진 이미지를 Amazon ECR에서 받았을 때의 시작 시간</li>
+<li>자동 튜닝 결과를 다음 노드에서 다시 사용했을 때의 엔진 시작 시간</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>The open-weights model Amazon Ergo and serving it on AWS GPUs yourself</h2></header><div class="prose">
+<p>Amazon Ergo is a reasoning language model that Amazon's Frontier Model Research (FMR) organization <a href="https://www.aboutamazon.com/amazon-ergo" target="_blank" rel="noopener">announced</a> on December 1, 2026, and it is an open-weights model whose weights are published as well. The weights are the files of the trained model, and with them published, a model near the top of the open-weights models on Amazon's own table is no longer usable only through the Amazon Bedrock API and can run on GPUs in your own account.</p>
+<p>Ergo is aimed at software engineering and agentic work, and the benchmark table on the <a href="https://huggingface.co/Amazon-FMR/Ergo" target="_blank" rel="noopener">model card</a> compares it with seven open-weights models, Kimi K3.1 Pro among them. Ergo has the highest score in four of the twelve rows and comes second to Kimi K3.1 Pro in seven, and most of the values are Amazon's own runs.</p>
+<p>According to the model card, Ergo is a mixture-of-experts (MoE) model with 1.1 trillion parameters of which 55 billion are active per token. The published weights are 626 GB in the 4-bit MXFP4 format. The serving engines SGLang and vLLM (a serving engine is the program that loads a model into GPU memory and answers API requests) support Ergo from day one. The license is free of charge and allows running, fine-tuning, redistribution and use in commercial products, as long as you follow its acceptable use policy.</p>
+<p>When I put it on an existing Amazon EKS cluster myself, the preparation was moving the weights once to Amazon S3 in the same Region. After that I applied the manifests for a node pool of Karpenter, which creates nodes when they are needed, and for the serving Pod, and the OpenAI-compatible API answered about 10 minutes later. Because the weights are in S3, they are not downloaded from Hugging Face again when a Spot node (a discounted EC2 instance that AWS can take back) is interrupted.</p>
+<p>The same weights gave answers of the same quality as Bedrock, and what separated the two ways was the number of requests handled at once. A GPU node is billed the same amount per hour for one request or a thousand, so the cost per token falls as the node is filled with requests. With few requests Bedrock, where you pay only for the tokens you use, was cheaper.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ergo-self-hosting-vs-amazon-bedrock-assets/fig01-setup-en.png" alt="Two ways to use Ergo and the test setup. One side calls an Amazon Bedrock inference profile through the API, and the other copies the weights from Hugging Face to Amazon S3 and serves them with SGLang on a B200 Spot node in Amazon EKS" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Two ways to use Ergo and the test setup. I measured only the self-hosted side and used published values for Bedrock</figcaption></figure>
+<p>What I checked is the procedure and the time it takes, answer quality, speed and cost per token. I created one Spot node with 8 B200 GPUs in an Amazon EKS cluster in the Oregon Region, served Ergo with SGLang and measured it. I did not measure the Bedrock side and used the values in the AWS documentation and on a published measurement page.</p>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>Putting Ergo on AWS GPUs and recovering after a Spot interruption</h2><p class="lede">With the weights put once in Amazon S3 in the same Region, applying the manifests to the first response took 598 seconds, and a new node did not go back to Hugging Face.</p></header><div class="prose">
+<p>What you need is an Amazon EKS cluster with Karpenter, EKS Pod Identity (the feature that attaches an IAM role to a Pod) and the NVIDIA device plugin. Figure 2 shows method B of Figure 1 in detail. The sync Job moves the weights to S3 once, and after that an init container copies them from S3 to the node's NVMe disks every time a node starts.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ergo-self-hosting-vs-amazon-bedrock-assets/fig02-method-b-en.png" alt="Detailed architecture of method B. A sync Job on a node in a public subnet downloads the weights from Hugging Face through the internet gateway and uploads them once to an Amazon S3 bucket through the S3 gateway endpoint; on a B200 Spot node that Karpenter creates in a private subnet an init container copies the weights from S3 to the NVMe volume, and the SGLang container loads them onto the GPUs and answers through an OpenAI-compatible API" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Method B in detail. Only the sync node is in a public subnet, and I ran the sync again in this layout to check it</figcaption></figure>
+<p>Only the sync node is in a public subnet, which is a correction of my first run. In the first run about 650 GB of weights passed through the NAT gateway, and the data processing charge for that day was about 28 USD. When I ran the sync again on a node in a public subnet, about 2 MB passed through the NAT gateways, and the S3 traffic goes through the gateway endpoint.</p>
+<p>Below are the commands of the first run, with the arguments for the profile, the Region, the cluster and tags left out.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># 1. Model store: an S3 bucket and the IAM roles for the Pods (once)
+aws cloudformation deploy --stack-name &lt;stack-name&gt; \
+  --template-file infra/model-store.yaml --capabilities CAPABILITY_NAMED_IAM
+
+# 2. Loading the weights: from Hugging Face to S3 (once)
+kubectl apply -k jobs/model-sync
+
+# 3. GPU node pool: Karpenter NodePool and EC2NodeClass
+kubectl apply -f k8s/10-karpenter-ergo.yaml
+
+# 4. Serving: the namespace and settings, then the Pod
+kubectl apply -k k8s/20-ergo-base
+kubectl apply -f k8s/30-ergo-pod.yaml
+
+# 5. Cleanup: delete the Pod and the node pool, and confirm the GPU instance is gone
+./cleanup.sh gpu --yes</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Step</th><th>What it does</th><th>Time taken</th></tr>
+</thead>
+<tbody>
+<tr><td>Model store</td><td>Create the S3 bucket and the IAM roles for the Pods with CloudFormation</td><td>Once</td></tr>
+<tr><td>Loading the weights</td><td>Transfer the 80 files on Hugging Face to S3</td><td>Once, 820.6 seconds</td></tr>
+<tr><td>GPU node ready</td><td>Karpenter creates a Spot node and it joins the cluster</td><td class="num">104 seconds</td></tr>
+<tr><td>Copying the weights</td><td>An init container copies them from S3 to the node's NVMe disks</td><td class="num">50.6 seconds</td></tr>
+<tr><td>Waiting for the engine image</td><td>Wait for the image download that started earlier to finish</td><td class="num">87 seconds</td></tr>
+<tr><td>Engine start</td><td>Loading weights, preparing kernels, autotuning, capturing graphs</td><td class="num">353 seconds</td></tr>
+<tr><td>Applying the manifests to the first response</td><td>Including the waits between steps</td><td class="num">598 seconds</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> Steps to put Ergo on AWS GPUs and the time each took. From the GPU node step on, this is the record of the first run, and the second run on a new node had the same total</p>
+<p>Copying all the weights took less than 1 minute. They came from an S3 bucket in the same Region onto a volume that combines the node's eight NVMe disks into one. The largest share of the time was the engine start, and almost half of that was the autotuning of the attention kernels.</p>
+<p>A Spot node is interrupted after a two-minute notice, and the weights on its NVMe disks disappear with it. So what decides the recovery time is keeping everything a new node has to fetch again somewhere close. The original weights stay in S3 in the same Region, so a new node does not go through Hugging Face and starts again from the GPU node step in Table 1. The second run, where I deleted the node and created a new one, took this path, and its total was the same, including 51.6 seconds for the weight copy.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>What a new node fetches again</th><th>Where to keep it</th><th>How the node gets it</th><th>In this test</th></tr>
+</thead>
+<tbody>
+<tr><td>Weights</td><td>Amazon S3 in the same Region</td><td>An init container copies them to the NVMe disks</td><td>Used, 50.6 seconds</td></tr>
+<tr><td>Weights (no copy)</td><td>Amazon S3 in the same Region</td><td>The <a href="https://docs.aws.amazon.com/eks/latest/userguide/s3-csi.html" target="_blank" rel="noopener">Mountpoint for Amazon S3 CSI driver</a> mounts the bucket as a volume</td><td>Not tested</td></tr>
+<tr><td>Weights (file system)</td><td><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-files-mounting-eks.html" target="_blank" rel="noopener">Amazon S3 Files</a>, or <a href="https://docs.aws.amazon.com/fsx/latest/LustreGuide/overview-dra-data-repo.html" target="_blank" rel="noopener">Amazon FSx for Lustre</a> linked to the bucket</td><td>Mounted as a file system</td><td>Not tested</td></tr>
+<tr><td>Engine image</td><td>Amazon ECR in the same Region</td><td>Pulled in advance when the node starts</td><td>Pulled from Docker Hub. ECR not tested</td></tr>
+<tr><td>Autotuning result</td><td>Amazon S3</td><td>Copied to the cache path before the engine starts</td><td>Not tested</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> What a new node fetches again after a Spot interruption and where to keep it</p>
+<p>I had the weights copied so that the engine reads them from a local disk. Mounting has no copy step, but the engine then fetches from S3 while it reads, and I did not test how that changes the start-up time. The engine image came from Docker Hub, the copy tool s5cmd from GitHub and the init container image from Amazon ECR Public. A <a href="https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache-creating-rule.html" target="_blank" rel="noopener">pull through cache rule</a>, which keeps another registry's image in Amazon ECR, together with a copy tool built into the image, removes the dependence on the internet. Even with the weight copy and the image wait both gone, the 353 seconds of engine start remain. That is too long to respond to a burst of requests by adding a node, so self-hosting is run on capacity created in advance.</p>
+<p>When an interruption queue (an Amazon SQS queue that passes interruption notices to Karpenter) is configured, Karpenter <a href="https://docs.aws.amazon.com/eks/latest/best-practices/karpenter.html" target="_blank" rel="noopener">starts creating a new node</a> as soon as the notice arrives. This cluster had the queue configured, but no interruption happened during the test, so I could not check that behaviour. To keep the cost bounded, the serving Pod in this test was a single Pod and not a Deployment, so it has to become a Deployment to come back by itself after an interruption. The model card says a self-hosted deployment is responsible for its own safeguards.</p>
+<details class="more"><summary><span>Model store and loading the weights: the CloudFormation stack, the sync Job and a node pool in a public subnet</span></summary><div class="more-body prose">
+<p>The model store is one CloudFormation stack. It holds an S3 bucket that blocks public access and allows only TLS requests, and two IAM roles attached through EKS Pod Identity: the loading Job gets the write role and the serving Pod gets the read role. Below are the read role and its association from the template, with the role name left out.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>  ModelReaderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+      Policies:
+        - PolicyName: s3-read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub "${ModelBucket.Arn}/models/*"
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource: !GetAtt ModelBucket.Arn
+
+  ModelReaderAssociation:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties:
+      ClusterName: !Ref ClusterName
+      Namespace: !Ref ServingNamespace
+      ServiceAccount: !Ref ServingServiceAccount
+      RoleArn: !GetAtt ModelReaderRole.Arn</code></pre></div>
+<p>Loading the weights ran once as a Job on a Spot node without GPUs. The Job does not save the Hugging Face files to disk. It uploads them to S3 as they arrive and checks the hash of every file. Below is the summary the Job left, with the bucket name masked.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>{"event": "plan", "model": "models/Ergo", "repo": "Amazon-FMR/Ergo", "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26", "objects": 80, "bytes": 626100594960}
+{"event": "verified", "model": "models/Ergo", "s3": "s3://&lt;bucket&gt;/models/Ergo/", "objects": 80, "bytes": 626100594960, "expected_objects": 80, "expected_bytes": 626100594960, "match": true}
+{"event": "summary", "ok": true, "objects": 80, "bytes": 626100594960, "transferred": 80, "seconds": 820.6}</code></pre></div>
+<p>This Job ran on a node in a private subnet, so the download from Hugging Face passed through the NAT gateway. During the 14 minutes the Job ran, the CloudWatch metric <code>BytesInFromDestination</code> of the NAT gateway showed about 650 GB, packet headers included. The <a href="https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-pricing.html" target="_blank" rel="noopener">NAT gateway data processing charge</a> is 0.045 USD per GB in the Oregon Region by the AWS Price List API, and Cost Explorer recorded 28.07 USD for that day. This value is not final yet and includes the share of the images that the GPU nodes pulled later. Transfers between the nodes and the bucket went through the <a href="https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html" target="_blank" rel="noopener">S3 gateway endpoint</a> and did not incur this charge.</p>
+<p>So I changed the setup to run only the sync Job on a node in a public subnet. A node with a public IP downloads directly through the internet gateway and does not pass through the NAT gateway. Below are the parts that differ in the node pool for the sync and in the Job, with the tag that selects the subnets masked.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># EC2NodeClass (sync only): selects the public subnets and assigns a public IP
+spec:
+  subnetSelectorTerms:
+    - tags:
+        &lt;tag of the public subnets&gt;: &lt;value&gt;
+  associatePublicIPAddress: true
+---
+# NodePool (sync only): one 16-vCPU Spot node, with a taint that admits only the sync Job
+spec:
+  limits:
+    cpu: "16"
+  template:
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: sync-public
+      taints:
+        - key: sync-public
+          value: "true"
+          effect: NoSchedule
+---
+# Job: only the node selection and the toleration change
+spec:
+  template:
+    spec:
+      nodeSelector:
+        karpenter.sh/nodepool: sync-public
+      tolerations:
+        - key: sync-public
+          operator: Equal
+          value: "true"
+          effect: NoSchedule</code></pre></div>
+<p>Use this setup when the S3 gateway endpoint is also associated with the route tables of the public subnets and the security group of the nodes has no inbound rule open to the internet. Both were true in this VPC. A public IPv4 address is charged at 0.005 USD per hour.</p>
+<p>I ran the sync again with this setup on December 6, 2026. I left the weights that serving reads untouched, uploaded to a test prefix in the same bucket and deleted it after checking. Karpenter created a c6gn.4xlarge Spot node with a public IP in a public subnet, and the container started 65 seconds after the Job was created. It uploaded all 80 files in 800.4 seconds, and every hash and the object count matched. The first run took 820.6 seconds.</p>
+<p>During the first run 649.9 GB passed through the NAT gateway. This time the four NAT gateways of the VPC together carried about 2 MB while the Job ran (CloudWatch <code>BytesInFromDestination</code>). This value includes the traffic of other workloads on the same cluster. I estimate the cost of this run at about 0.1 USD for the Spot node and the S3 requests.</p>
+<p>Every new GPU node also pulled about 17.7 GB through the NAT gateway, the engine image included, which is about 0.8 USD each time. I left the GPU node in a private subnet. This part can be reduced by keeping the images in Amazon ECR in the same Region, as in the engine image row of Table 2, and I did not test that. The S3 storage cost, calculated at the standard storage price, is about 14.40 USD a month.</p>
+</div></details>
+<details class="more"><summary><span>Node configuration: Karpenter NodePool and EC2NodeClass</span></summary><div class="more-body prose">
+<p>I created the GPU node with a NodePool and an EC2NodeClass of its own for Ergo, without changing the existing node pools. Below are the parts that affected this test, with the cluster name masked.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: ergo
+spec:
+  amiSelectorTerms:
+    - alias: al2023@v20261119
+  role: KarpenterNodeRole-&lt;cluster&gt;
+  instanceStorePolicy: RAID0        # combine the 8 NVMe disks into one mount
+  userData: |
+    # Pull the engine image as soon as the node boots. It overlaps with the weight copy.
+    systemd-run --unit=prepull-sglang --no-block /bin/bash -c '
+      until ctr --namespace k8s.io version &gt;/dev/null 2&gt;&amp;1; do sleep 1; done
+      ctr --namespace k8s.io images pull docker.io/lmsysorg/sglang:ergo
+    '
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: ergo
+spec:
+  limits:
+    nvidia.com/gpu: "8"             # at most one node
+  template:
+    spec:
+      expireAfter: 110m             # expires after 110 minutes even if deletion is forgotten
+      terminationGracePeriod: 5m
+      requirements:
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot"]
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["p6-b200.48xlarge"]
+      taints:
+        - key: nvidia.com/gpu
+          value: "true"
+          effect: NoSchedule</code></pre></div>
+<p>The engine image is 15.6 GB and took 161.7 seconds to download from Docker Hub. The download started right after the node was ready and overlapped with the weight copy, and there were still 87 seconds of waiting after the copy finished. This VPC has ECR interface endpoints and an S3 gateway endpoint. I estimate that keeping the image in Amazon ECR in the same Region would take the download off the NAT gateway and shorten this interval, but I did not test it.</p>
+<p>There are two ways to place the image in ECR in advance. The commands below follow the documentation and were not run. With one image and a pinned tag, as in this setup, a one-time copy is simpler: create a repository and move the image with a tool that copies between registries directly, such as <a href="https://github.com/google/go-containerregistry/blob/main/cmd/crane/doc/crane_copy.md" target="_blank" rel="noopener">crane</a>. The copy downloads 15.6 GB from Docker Hub, so running it on a node in a public subnet, like the sync Job, avoids the NAT charge.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Way 1. A one-time copy
+aws ecr create-repository --repository-name sglang --region us-west-2
+aws ecr get-login-password --region us-west-2 \
+  | crane auth login &lt;account-id&gt;.dkr.ecr.us-west-2.amazonaws.com -u AWS --password-stdin
+crane copy docker.io/lmsysorg/sglang:ergo &lt;account-id&gt;.dkr.ecr.us-west-2.amazonaws.com/sglang:ergo
+
+# Way 2. A pull through cache rule. On the first pull from the ECR address, ECR creates the repository and stores the image
+aws ecr create-pull-through-cache-rule --ecr-repository-prefix docker-hub \
+  --upstream-registry-url registry-1.docker.io \
+  --credential-arn &lt;secret-arn&gt; --region us-west-2
+aws ecr get-login-password --region us-west-2 \
+  | docker login --username AWS --password-stdin &lt;account-id&gt;.dkr.ecr.us-west-2.amazonaws.com
+docker pull &lt;account-id&gt;.dkr.ecr.us-west-2.amazonaws.com/docker-hub/lmsysorg/sglang:ergo</code></pre></div>
+<p>A <a href="https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache.html" target="_blank" rel="noopener">pull through cache rule</a> fits when several Docker Hub images are used or the updates of a tag should be followed. Docker Hub requires authentication, so an access token goes into a Secrets Manager secret whose name starts with <code>ecr-pullthroughcache/</code>, and the rule points to it. According to the documentation, ECR checks Docker Hub at most once every 24 hours when a pull arrives, and still serves the stored image when the check fails.</p>
+<p>Either way, the <code>image</code> of the Pod and the address of the pre-pull in the EC2NodeClass change to the ECR address. The node role of this cluster carries the managed policy for pulling images from ECR (AmazonEC2ContainerRegistryPullOnly), so nothing has to be added for the Pod. The <code>ctr</code> used for the pre-pull does not use the kubelet's ECR authentication, so it needs an ECR token through its <code>--user</code> option. If the first pull through the cache rule is left to a node and the repository does not exist yet, the node role also needs the <code>ecr:CreateRepository</code> <a href="https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache-iam.html" target="_blank" rel="noopener">permission</a>. ECR storage costs 0.10 USD per GB per month in the Oregon Region, which is under 2 USD a month for this image.</p>
+</div></details>
+<details class="more"><summary><span>Serving Pod: weight copy, engine arguments and the start-up log</span></summary><div class="more-body prose">
+<p>An init container of the serving Pod copies the weights from S3 to the node's NVMe disks, and the engine container starts after it. Below is the part of the manifest that concerns the copy.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>initContainers:
+  - name: fetch                     # copy from S3 to the NVMe disks
+    command: ["python3", "/config/fetch.py"]
+    envFrom:
+      - configMapRef:
+          name: ergo-params         # bucket name, Region, prefix
+    env:
+      - name: DEST
+        value: /models/Ergo
+      - name: MIN_FREE_GB           # fail without copying unless it is the NVMe array
+        value: "700"
+      - name: NUMWORKERS
+        value: "256"
+      - name: CONCURRENCY
+        value: "16"
+      - name: PART_SIZE_MB
+        value: "64"
+    volumeMounts:
+      - name: models
+        mountPath: /models
+volumes:
+  - name: models
+    hostPath:
+      path: /mnt/k8s-disks/0/ergo   # the path that instanceStorePolicy: RAID0 mounts
+      type: DirectoryOrCreate</code></pre></div>
+<p>The copy uses s5cmd, a transfer tool for S3, and when it ends the number and size of the files are checked against the bucket. The init container downloads s5cmd from its GitHub release when it starts and checks the checksum before running it. Below is the log of the first run, where the 80 files arrived at 12.38 GB per second.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>{"event": "copied", "exit_code": 0, "bytes": 626100594960, "seconds": 50.6, "gb_per_s": 12.38}</code></pre></div>
+<p>The engine arguments follow the SGLang command that the <a href="https://docs.vultr.com/models/amazon-ergo/ergo" target="_blank" rel="noopener">Vultr documentation</a> validated on B200. Because the weights are read from a local path, the model name is set separately.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>containers:
+  - name: sglang
+    image: docker.io/lmsysorg/sglang:ergo
+    command: ["python3", "-m", "sglang.launch_server"]
+    args:
+      - --model-path=/models/Ergo
+      - --served-model-name=Amazon-FMR/Ergo
+      - --max-running-requests=1024
+      - --moe-a2a-backend=megamoe
+      - --enable-shared-experts-attn-tp
+      - --enable-fp32-lm-head
+      - --tool-call-parser=ergo
+      - --reasoning-parser=ergo
+      - --tp=8                      # tensor parallelism: the model is split across 8 GPUs
+      - --ep=8                      # expert parallelism: the expert layers are split across 8 GPUs
+      - --mem-fraction-static=0.8
+      - --trust-remote-code
+    resources:
+      limits:
+        nvidia.com/gpu: "8"
+    startupProbe:
+      httpGet: {path: /health, port: http}
+      periodSeconds: 5
+      timeoutSeconds: 5
+      failureThreshold: 720</code></pre></div>
+<p>Below are lines from the server log of the benchmark run. Loading the weights put 74.14 GB on each GPU in about 28 seconds, and the preparation after that took longer.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>[2026-12-05 11:54:58 TP7 EP7 PID1426] Load weight end. elapsed=27.91 s, type=ErgoForCausalLM, quant=mxfp4, avail mem=102.43 GB, mem usage=74.14 GB.
+[2026-12-05 11:55:28 TP0 EP0 PID958] Full KV Cache is allocated. dtype: torch.bfloat16, #tokens: 2473728, K size: 9.44 GB, V size: 9.44 GB
+[2026-12-05 11:55:29 TP2 EP2 PID1089] Running FlashInfer autotune with managed cache: /root/.cache/sglang/flashinfer/autotune/managed/5f71104f3fdd736e/rank_tp2_pp0_dp0
+[2026-12-05 11:59:31] The server is fired up and ready to roll!</code></pre></div>
+<p>In the first run the 353 seconds of engine start were made up of 26.87 seconds of loading weights, about 16 seconds of preparing kernels, 169 seconds of autotuning, 59 seconds for two graph captures and the waits between them. The autotuning result is saved in a cache path, and I did not test whether reusing that cache on the next node shortens the time.</p>
+</div></details>
+<details class="more"><summary><span>Checking the API response, and the cleanup command</span></summary><div class="more-body prose">
+<p>No Service was created, so I sent the requests from inside the Pod. I listed the models and then sent an arithmetic request, a Korean request, a tool-call request and a short load in turn.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ kubectl -n ergo exec ergo -c sglang -- python3 -c 'import urllib.request,json;print(urllib.request.urlopen("http://127.0.0.1:8000/v1/models",timeout=20).read().decode()[:300])'
+$ kubectl -n ergo exec -i ergo -c sglang -- python3 - http://127.0.0.1:8000 1,8,32,128 &lt; tools/smoke-requests.py</code></pre></div>
+<p>Below are lines from the result, with the reasoning text and some fields cut. The arithmetic question came back with the answer 395, and the weather question came back with a tool call.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>{"event": "models", "data": ["Amazon-FMR/Ergo"]}
+{"event": "chat_arithmetic", "seconds": 0.51, "finish": "stop", "usage": {"prompt_tokens": 67, "completion_tokens": 58, "reasoning_tokens": 54}, "content": "395"}
+{"event": "chat_tool", "seconds": 0.51, "finish": "tool_calls", "tool_calls": [{"type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"서울\"}"}}]}</code></pre></div>
+<p>When the test is over, delete the Pod and the node pool and confirm that no GPU instance is left. Below is the output of the cleanup script.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ ./cleanup.sh gpu --yes
+pod "ergo" deleted from ergo namespace
+ec2nodeclass.karpenter.k8s.aws "ergo" deleted
+nodepool.karpenter.sh "ergo" deleted
+ergo 풀의 인스턴스:
+GPU 정리 완료: 2026-12-05T11:00:05Z</code></pre></div>
+<p>I kept the S3 bucket and the weights for the next run, and they are billed for storage until they are deleted.</p>
+</div></details>
+<details class="more"><summary><span>Points missing from the documents or different from what I expected</span></summary><div class="more-body prose">
+<ul>
+<li>SGLang's <code>/health</code> generates one token before it answers, which took about 1.0 second. With the default Kubernetes probe timeout of 1 second the ready state could flap, so I set it to 5 seconds.</li>
+<li>The time to load the weights was not known in advance, so the start-up probe waits up to 60 minutes. The node itself is cleaned up by the expiry time of the NodePool.</li>
+<li>After termination was requested, the p6-b200.48xlarge stayed in the shutting-down state for about 10 minutes. Karpenter's NodeClaim and the EC2NodeClass were not deleted during that time either.</li>
+<li>Once the node is gone the Pod's log cannot be read. I saved the server log and the GPU state to files before deleting the node.</li>
+<li>The power drawn by the eight GPUs peaked at 7,270 W during the load test and was about 1,930 W with no requests.</li>
+</ul>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>Korean benchmark scores equal to Bedrock</h2><p class="lede">Accuracy of the self-hosted Ergo on Korean benchmarks was within 0.3 percentage points of the values measured on Bedrock.</p></header><div class="prose">
+<p>The first thing to check with self-hosting is whether the answers are the same. Nothing guarantees that the published weights and the serving engine match what runs inside Bedrock. I ran two Korean benchmarks and compared them with published measurements of the same benchmarks run with Ergo on Bedrock. CLIcK is 1,995 multiple-choice questions on Korean culture and language, and KoBALT-700 is 700 questions on Korean linguistics.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Benchmark</th><th>Self-hosted</th><th>Bedrock, published</th><th>Difference</th></tr>
+</thead>
+<tbody>
+<tr><td>CLIcK (1,995 questions)</td><td class="num">91.5%</td><td class="num">91.8%</td><td class="num">0.3 points lower</td></tr>
+<tr><td>KoBALT-700 (700 questions)</td><td class="num">78.7%</td><td class="num">78.7%</td><td class="num">Same</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> Accuracy on the Korean benchmarks. The self-hosted values are one run on December 5, 2026, and the Bedrock values were measured and published on December 2</p>
+<p>The CLIcK difference is 5 questions out of 1,995. Both sides are single runs, so this difference does not show that either is higher. By subject the gap reached about 7 points in subjects with few questions, but in both directions, and the overall scores matched. So I concluded that answer quality does not separate the two ways.</p>
+<p>Long reasoning was also the same on both sides. The model card says Ergo always reasons before it answers, and in this evaluation most of the output tokens were reasoning. 15 questions got no answer, 13 of them because reasoning used up the output limit. The Bedrock measurement also had 19 questions with no answer.</p>
+<p>Of eight coding tasks, six passed in the first run and eight in the second. The two that failed were also cases where reasoning hit the output limit and no code came out.</p>
+<details class="more"><summary><span>Evaluation method and the command</span></summary><div class="more-body prose">
+<p>The datasets are <code>EunsuKim/CLIcK</code> and <code>snunlp/KoBALT-700</code> on Hugging Face. KoBALT-700 is under a non-commercial license (CC BY-NC 4.0), so I used it only as evaluation input and show no question here.</p>
+<ul>
+<li>The CLIcK prompt gives the passage, the question and the choices and asks for the answer on the last line in the form <code>정답: X</code>. I wrote it to match the description on the measurement page I compared with, so the score can differ from one taken the standard way.</li>
+<li>KoBALT-700 used the format the dataset describes, which asks for one of ten choices.</li>
+<li>No sampling values were sent, so the model defaults applied, and the output limit was 32,768 tokens.</li>
+<li>Concurrency was 256 for CLIcK and 128 for KoBALT-700, and the two ran together. The Bedrock measurement used 16 and 12.</li>
+</ul>
+<p>The evaluation client ran inside the serving Pod. Below are the command and its log, where <code>시작</code> means start and <code>끝</code> means end.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ CLICK_CONCURRENCY=256 tools/run-bench.sh results/2026-12-05-ergo-b200-bench evals
+2026-12-05T12:16:54Z click 시작: concurrency=256 --max-tokens 32768
+2026-12-05T12:16:54Z kobalt 시작: concurrency=128 --max-tokens 32768
+2026-12-05T12:32:25Z click 끝: exit=0 결과 1995줄, 오류 0줄
+2026-12-05T12:33:54Z kobalt 끝: exit=0 결과 700줄, 오류 0줄</code></pre></div>
+</div></details>
+<details class="more"><summary><span>CLIcK accuracy by subject</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Subject</th><th>Questions</th><th>Self-hosted</th><th>Bedrock, published</th></tr>
+</thead>
+<tbody>
+<tr><td>Economy</td><td class="num">59</td><td class="num">98.3%</td><td class="num">100.0%</td></tr>
+<tr><td>Geography</td><td class="num">131</td><td class="num">93.1%</td><td class="num">92.4%</td></tr>
+<tr><td>History</td><td class="num">280</td><td class="num">83.9%</td><td class="num">83.9%</td></tr>
+<tr><td>Law</td><td class="num">219</td><td class="num">82.2%</td><td class="num">84.0%</td></tr>
+<tr><td>Politics</td><td class="num">84</td><td class="num">94.0%</td><td class="num">94.0%</td></tr>
+<tr><td>Popular culture</td><td class="num">41</td><td class="num">100.0%</td><td class="num">100.0%</td></tr>
+<tr><td>Society</td><td class="num">309</td><td class="num">94.8%</td><td class="num">95.1%</td></tr>
+<tr><td>Tradition</td><td class="num">222</td><td class="num">91.9%</td><td class="num">91.9%</td></tr>
+<tr><td>Functional language</td><td class="num">133</td><td class="num">94.0%</td><td class="num">96.2%</td></tr>
+<tr><td>Grammar</td><td class="num">232</td><td class="num">92.2%</td><td class="num">90.9%</td></tr>
+<tr><td>Reading</td><td class="num">285</td><td class="num">96.5%</td><td class="num">96.5%</td></tr>
+<tr><td>Culture, total</td><td class="num">1,345</td><td class="num">90.1%</td><td class="num">90.5%</td></tr>
+<tr><td>Language, total</td><td class="num">650</td><td class="num">94.5%</td><td class="num">94.5%</td></tr>
+</tbody>
+</table></div>
+<p class="cap">CLIcK accuracy by subject. Both sides are single runs</p>
+</div></details>
+<details class="more"><summary><span>KoBALT-700 accuracy by level and by field</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Group</th><th>Questions</th><th>Self-hosted</th><th>Bedrock, published</th></tr>
+</thead>
+<tbody>
+<tr><td>Level 1</td><td class="num">182</td><td class="num">97.8%</td><td class="num">97.2%</td></tr>
+<tr><td>Level 2</td><td class="num">220</td><td class="num">88.2%</td><td class="num">90.9%</td></tr>
+<tr><td>Level 3</td><td class="num">298</td><td class="num">60.1%</td><td class="num">58.4%</td></tr>
+<tr><td>Syntax</td><td class="num">300</td><td class="num">85.3%</td><td class="num">83.7%</td></tr>
+<tr><td>Semantics</td><td class="num">215</td><td class="num">76.3%</td><td class="num">77.2%</td></tr>
+<tr><td>Pragmatics</td><td class="num">81</td><td class="num">77.8%</td><td class="num">85.2%</td></tr>
+<tr><td>Phonetics and phonology</td><td class="num">62</td><td class="num">66.1%</td><td class="num">66.1%</td></tr>
+<tr><td>Morphology</td><td class="num">42</td><td class="num">64.3%</td><td class="num">57.1%</td></tr>
+</tbody>
+</table></div>
+<p class="cap">KoBALT-700 accuracy by level and by field. Both sides are single runs</p>
+<p>Pragmatics is 7.4 points lower on the self-hosted side and morphology 7.2 points higher. The two fields have 81 and 42 questions, so a few questions make a large difference.</p>
+</div></details>
+<details class="more"><summary><span>Questions with no answer and long reasoning</span></summary><div class="more-body prose">
+<p>CLIcK had 8 questions with no answer. In 6 the reasoning hit the output limit, and in 2 the answer was not in the required form. In KoBALT-700 all 7 hit the output limit.</p>
+<p>The output of one request averaged 1,939 tokens for CLIcK and 4,905 tokens for KoBALT-700, of which reasoning tokens were 94.8% for CLIcK and 99.2% for KoBALT-700. Half of the requests finished within 18.4 seconds on CLIcK and 60.5 seconds on KoBALT-700, but a question that ran to the limit took more than 13 minutes.</p>
+<p>The <a href="https://huggingface.co/Amazon-FMR/Ergo" target="_blank" rel="noopener">Hugging Face model card</a> says the reasoning effort is fixed and Ergo always reasons. The <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html" target="_blank" rel="noopener">Bedrock model card</a> lists <code>reasoning_effort</code> values, so the two documents differ. I could not confirm which description holds for self-hosting.</p>
+</div></details>
+<details class="more"><summary><span>Results of the eight coding tasks</span></summary><div class="more-body prose">
+<p>The 8 tasks and their 60 tests were written for this test. They are Python tasks such as merging intervals and fixing a bug in a binary search, and the code the model returned was graded by the tests.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Run</th><th>Server configuration</th><th>Tasks passed</th><th>Tests passed</th><th>Output tokens</th><th>Time (seconds)</th></tr>
+</thead>
+<tbody>
+<tr><td>First</td><td>Speculative decoding disabled</td><td class="num">6 / 8</td><td class="num">40 / 60</td><td class="num">61,927</td><td class="num">256.3</td></tr>
+<tr><td>Second</td><td>DSpark enabled</td><td class="num">8 / 8</td><td class="num">60 / 60</td><td class="num">39,088</td><td class="num">66.2</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Results of the coding tasks by run. Concurrency 4, output limit of 24,000 tokens per task</p>
+<p>The two tasks that failed in the first run spent the whole 24,000-token limit on reasoning, so no code came out. In the second run the reasoning for the same tasks finished within the limit. I estimate that the difference in the pass count comes from reasoning length, which varies from run to run, more than from the server configuration.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>Speed and throughput by number of concurrent requests</h2><p class="lede">The generation speed of one request was 117 tok/s, below the value in the Bedrock documentation, and the throughput of the whole node grew as concurrent requests increased.</p></header><div class="prose">
+<p>Speed has to be looked at in two parts. The tokens one request receives per second decide how long a person waits, and the tokens the whole node produces per second decide the cost. In this post tok/s means output tokens per second. I sent the same prompt at different levels of concurrency and measured both values, and the values in this chapter come from the configuration with speculative decoding disabled.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Concurrent requests</th><th>Node throughput (tok/s)</th><th>Speed of one request (tok/s)</th><th>Time to first token (ms)</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">1</td><td class="num">117.4</td><td class="num">117.8</td><td class="num">20</td></tr>
+<tr><td class="num">8</td><td class="num">756.4</td><td class="num">95.1</td><td class="num">39</td></tr>
+<tr><td class="num">32</td><td class="num">2,290.6</td><td class="num">72.4</td><td class="num">79</td></tr>
+<tr><td class="num">128</td><td class="num">6,765.7</td><td class="num">54.0</td><td class="num">218</td></tr>
+<tr><td class="num">256</td><td class="num">10,829.5</td><td class="num">43.5</td><td class="num">282</td></tr>
+<tr><td class="num">512</td><td class="num">15,620.1</td><td class="num">32.0</td><td class="num">753</td></tr>
+<tr><td class="num">1,024</td><td class="num">16,866.1</td><td class="num">17.4</td><td class="num">1,636</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 4.</b> Throughput and speed by number of concurrent requests. The speed of one request and the time to first token are medians, with speculative decoding disabled</p>
+<p>With one request the speed was 117 tok/s. The value on the <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html" target="_blank" rel="noopener">Bedrock model card</a> is over 400 output tokens per second, so this configuration is below a third of it. The <a href="https://www.aboutamazon.com/amazon-ergo" target="_blank" rel="noopener">official announcement</a> says Ergo on Bedrock is served on Trainium3, an AI chip of AWS, so the two values come from configurations on different hardware. The Bedrock value is what the document states, not a value measured with the same prompt.</p>
+<p>Node throughput kept growing up to 512 concurrent requests. At 1,024 it grew by only 8%, close to the limit of this configuration. At that point the speed of one request fell to 17 tok/s and the first token took 1.6 seconds. For interactive requests where a person waits, the speed of one request is the measure, and for work processed in bulk it is the throughput of the whole node. Self-hosting was strong on the second measure.</p>
+<details class="more"><summary><span>Load test method and the command</span></summary><div class="more-body prose">
+<p>The prompt is one English sentence asking for a step-by-step explanation of insertion in a B-tree, and the input is 65 tokens. Output was limited to 512 tokens, and in every request all 512 tokens were reasoning tokens. Sampling used temperature 1.0 and top_p 0.99, the values the model card recommends.</p>
+<p>At each level of concurrency every worker sent 3 requests in a row. The client ran inside the serving Pod, so the time to first token has no network round trip. Below are the command and part of its output, with a few fields left out.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ tools/run-bench.sh results/2026-12-05-ergo-b200-bench sweep
+2026-12-05T12:00:15Z sweep 시작: levels=1,2,4,8,16,32,64,128,256,512,1024 rounds=3
+{"event": "level", "concurrency": 1, "requests": 3, "errors": 0, "wall_seconds": 13.08, "output_tokens": 1536, "output_tokens_per_s": 117.4, "single_request_tokens_per_s_p50": 117.8, "ttft_p50": 0.02, "e2e_p50": 4.36}
+{"event": "level", "concurrency": 256, "requests": 768, "errors": 0, "wall_seconds": 36.31, "output_tokens": 393216, "output_tokens_per_s": 10829.5, "single_request_tokens_per_s_p50": 43.5, "ttft_p50": 0.2818, "e2e_p50": 12.056}
+{"event": "level", "concurrency": 1024, "requests": 3072, "errors": 0, "wall_seconds": 93.26, "output_tokens": 1572864, "output_tokens_per_s": 16866.1, "single_request_tokens_per_s_p50": 17.4, "ttft_p50": 1.6364, "e2e_p50": 30.833}
+2026-12-05T12:06:27Z sweep 끝: exit=0</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Full results by number of concurrent requests</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Concurrent requests</th><th>Node throughput (tok/s)</th><th>Speed of one request (tok/s)</th><th>Time to first token (ms)</th><th>Full response time (seconds)</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">1</td><td class="num">117.4</td><td class="num">117.8</td><td class="num">20</td><td class="num">4.36</td></tr>
+<tr><td class="num">2</td><td class="num">219.6</td><td class="num">111.5</td><td class="num">34</td><td class="num">4.62</td></tr>
+<tr><td class="num">4</td><td class="num">411.7</td><td class="num">103.5</td><td class="num">36</td><td class="num">4.97</td></tr>
+<tr><td class="num">8</td><td class="num">756.4</td><td class="num">95.1</td><td class="num">39</td><td class="num">5.42</td></tr>
+<tr><td class="num">16</td><td class="num">1,295.9</td><td class="num">82.5</td><td class="num">58</td><td class="num">6.25</td></tr>
+<tr><td class="num">32</td><td class="num">2,290.6</td><td class="num">72.4</td><td class="num">79</td><td class="num">7.13</td></tr>
+<tr><td class="num">64</td><td class="num">3,943.7</td><td class="num">62.5</td><td class="num">134</td><td class="num">8.31</td></tr>
+<tr><td class="num">128</td><td class="num">6,765.7</td><td class="num">54.0</td><td class="num">218</td><td class="num">9.68</td></tr>
+<tr><td class="num">256</td><td class="num">10,829.5</td><td class="num">43.5</td><td class="num">282</td><td class="num">12.06</td></tr>
+<tr><td class="num">512</td><td class="num">15,620.1</td><td class="num">32.0</td><td class="num">753</td><td class="num">16.75</td></tr>
+<tr><td class="num">1,024</td><td class="num">16,866.1</td><td class="num">17.4</td><td class="num">1,636</td><td class="num">30.83</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Full results by number of concurrent requests. Speeds and times are medians, and no level had an error</p>
+</div></details>
+<details class="more"><summary><span>Five scenarios and published vLLM values on the same hardware</span></summary><div class="more-body prose">
+<p>The public repository <a href="https://github.com/daekeun-ml/frontier-moe-serving-benchmark" target="_blank" rel="noopener">frontier-moe-serving-benchmark</a> published values for Ergo measured with vLLM, another serving engine, on the same B200 GPU configuration. I ran its five scenarios with the same input length, output length and concurrency and compared.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Scenario</th><th>Input / output tokens</th><th>Concurrent requests</th><th>SGLang (tok/s)</th><th>vLLM, published (tok/s)</th><th>Difference</th></tr>
+</thead>
+<tbody>
+<tr><td>Single request</td><td class="num">200 / 200</td><td class="num">1</td><td class="num">117.1</td><td class="num">98.0</td><td class="num">+19.5%</td></tr>
+<tr><td>Chat</td><td class="num">200 / 200</td><td class="num">8</td><td class="num">744.2</td><td class="num">647.4</td><td class="num">+15.0%</td></tr>
+<tr><td>High load</td><td class="num">200 / 200</td><td class="num">32</td><td class="num">2,197.7</td><td class="num">1,858.7</td><td class="num">+18.2%</td></tr>
+<tr><td>Summarization</td><td class="num">4,000 / 150</td><td class="num">8</td><td class="num">517.6</td><td class="num">523.8</td><td class="num">-1.2%</td></tr>
+<tr><td>Code generation</td><td class="num">300 / 1,000</td><td class="num">8</td><td class="num">752.2</td><td class="num">665.7</td><td class="num">+13.0%</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Node throughput by scenario. Speculative decoding is disabled, and the vLLM values are those the repository measured and published on December 2, 2026</p>
+<p>In four scenarios, all but the summarization scenario with its long input, SGLang was 13% to 19.5% higher. The engine, the build and the test client all differ, so this cannot be called a difference of the engine alone. No request failed and none had the wrong output length.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>DSpark for a faster single request and its limit of 48</h2><p class="lede">Enabling DSpark roughly doubled the speed of one request, but SGLang limited concurrent requests to 48, which lowered the upper limit of node throughput.</p></header><div class="prose">
+<p>As a way to raise the speed of one request, Amazon published DSpark alongside the model. According to its <a href="https://huggingface.co/Amazon-FMR/Ergo-dspark" target="_blank" rel="noopener">model card</a>, DSpark is a small draft model with 3.24 billion parameters that proposes the next eight tokens at once. The main model accepts only the leading part of the proposal that is correct, so the number of its computations falls by what it accepts. This method is called speculative decoding.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Concurrent requests</th><th>Speculative decoding disabled (tok/s)</th><th>DSpark enabled (tok/s)</th><th>Ratio</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">1</td><td class="num">117.4</td><td class="num">242.7</td><td class="num">2.07x</td></tr>
+<tr><td class="num">8</td><td class="num">756.4</td><td class="num">1,310.1</td><td class="num">1.73x</td></tr>
+<tr><td class="num">32</td><td class="num">2,290.6</td><td class="num">3,423.8</td><td class="num">1.49x</td></tr>
+<tr><td>Highest measured</td><td class="num">16,866.1 (at 1,024)</td><td class="num">4,155.1 (at 48)</td><td class="num"></td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 5.</b> Node throughput with speculative decoding disabled and with DSpark enabled. Same prompt and same output length</p>
+<p>With one request the speed doubled, and the ratio fell as requests increased. In the server log the main model accepted about 3 tokens at a time on average.</p>
+<p>There is a trade-off. With speculative decoding enabled, SGLang reset the number of requests it runs at once to 48, and the <a href="https://docs.sglang.io/cookbook/autoregressive/Amazon/Ergo" target="_blank" rel="noopener">SGLang documentation</a> gives the same default. At 48 the node throughput was 4,155 tok/s, a quarter of the highest value of the disabled configuration. The log says this value can be raised by setting it explicitly, but I did not test a raised configuration.</p>
+<p>So DSpark fits a small number of users who want fast responses, and the disabled configuration fits work that fills the node with requests.</p>
+<details class="more"><summary><span>DSpark configuration: the draft model and the added engine arguments</span></summary><div class="more-body prose">
+<p>The draft model <code>Amazon-FMR/Ergo-dspark</code> is 6.48 GB. A helper Pod on the node that was serving Ergo downloaded it from Hugging Face and verified the checksums, which took 5 seconds.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>{"event": "verified", "files": ["LICENSE.md", "README.md", "SHA256SUMS", "config.json", "model.safetensors"], "bytes": 6476228114, "seconds": 5.0, "mb_per_s": 1298.3, "bad": []}</code></pre></div>
+<p>Following the SGLang documentation I added three engine arguments and did not set the number of running requests. Below are the arguments that differ from the configuration with speculative decoding disabled.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Removed
+#   - --max-running-requests=1024
+# Added
+- --attention-backend=trtllm_mha
+- --speculative-algorithm=DSPARK
+- --speculative-draft-model-path=/models/Ergo-dspark</code></pre></div>
+<p>At start-up the server logged that it reset the number of running requests to 48.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>[2026-12-05 12:34:55] Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests.
+[2026-12-05 12:36:34 TP0 EP0 PID957] Initialized DSpark draft runner. attention_backend=trtllm_mha, model=DSparkDraftModel, gamma=8, verify_num_draft_tokens=9, ...
+[2026-12-05 12:40:57] The server is fired up and ready to roll!</code></pre></div>
+<p>After I applied the replacement Pod it took 383 seconds to become ready. The weights were still on the node's disk and were not copied again.</p>
+</div></details>
+<details class="more"><summary><span>Server log showing the number of accepted tokens</span></summary><div class="more-body prose">
+<p>For every decode batch SGLang logs the accepted length (<code>accept len</code>) and the accept rate (<code>accept rate</code>). Below is one log line with a single request.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>[2026-12-05 12:41:58 TP0 EP0 PID957] Decode batch, #running-req: 1, #full token: 448, full token usage: 0.00, #window_511 token: 448, window_511 token usage: 0.00, accept len: 2.83, accept rate: 0.23, cuda graph: True, gen throughput (token/s): 216.51, #queue-req: 0</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Work</th><th>Mean accepted length (tokens)</th><th>Mean accept rate</th></tr>
+</thead>
+<tbody>
+<tr><td>Five scenarios</td><td class="num">2.84</td><td class="num">0.23</td></tr>
+<tr><td>Load test by concurrency</td><td class="num">3.24</td><td class="num">0.28</td></tr>
+<tr><td>Coding tasks</td><td class="num">3.83</td><td class="num">0.35</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Accepted length and accept rate by work. Means of the decode batch lines in the server log</p>
+</div></details>
+<details class="more"><summary><span>Full results by concurrency with DSpark enabled</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Concurrent requests</th><th>Speculative decoding disabled (tok/s)</th><th>DSpark enabled (tok/s)</th><th>Ratio</th><th>Speed of one request with DSpark (tok/s)</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">1</td><td class="num">117.4</td><td class="num">242.7</td><td class="num">2.07</td><td class="num">253.5</td></tr>
+<tr><td class="num">2</td><td class="num">219.6</td><td class="num">415.0</td><td class="num">1.89</td><td class="num">212.6</td></tr>
+<tr><td class="num">4</td><td class="num">411.7</td><td class="num">816.3</td><td class="num">1.98</td><td class="num">222.4</td></tr>
+<tr><td class="num">8</td><td class="num">756.4</td><td class="num">1,310.1</td><td class="num">1.73</td><td class="num">179.8</td></tr>
+<tr><td class="num">16</td><td class="num">1,295.9</td><td class="num">2,297.4</td><td class="num">1.77</td><td class="num">152.1</td></tr>
+<tr><td class="num">32</td><td class="num">2,290.6</td><td class="num">3,423.8</td><td class="num">1.49</td><td class="num">119.5</td></tr>
+<tr><td class="num">48</td><td class="num">Not measured</td><td class="num">4,155.1</td><td class="num"></td><td class="num">101.3</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Full results with DSpark enabled. The speed of one request is a median, and no level had an error</p>
+<p>With one request the median time to first token was 30 ms, 10 ms away from the disabled configuration.</p>
+</div></details>
+<details class="more"><summary><span>DSpark results of the five scenarios and time to first token</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Scenario</th><th>SGLang with DSpark (tok/s)</th><th>vLLM with DSpark, published (tok/s)</th><th>Difference</th><th>First token, disabled (ms)</th><th>First token, DSpark (ms)</th></tr>
+</thead>
+<tbody>
+<tr><td>Single request</td><td class="num">210.6</td><td class="num">201.4</td><td class="num">+4.6%</td><td class="num">29.0</td><td class="num">37.7</td></tr>
+<tr><td>Chat</td><td class="num">1,074.6</td><td class="num">1,023.7</td><td class="num">+5.0%</td><td class="num">74.1</td><td class="num">55.2</td></tr>
+<tr><td>High load</td><td class="num">2,577.5</td><td class="num">2,482.3</td><td class="num">+3.8%</td><td class="num">248.4</td><td class="num">73.5</td></tr>
+<tr><td>Summarization</td><td class="num">620.6</td><td class="num">741.7</td><td class="num">-16.3%</td><td class="num">719.7</td><td class="num">160.2</td></tr>
+<tr><td>Code generation</td><td class="num">1,431.6</td><td class="num">1,280.0</td><td class="num">+11.8%</td><td class="num">125.7</td><td class="num">58.6</td></tr>
+</tbody>
+</table></div>
+<p class="cap">DSpark results by scenario and the time to first token (median) of my two configurations. The vLLM values are those the repository published</p>
+<p>In the summarization scenario with a 4,000-token input, the time to first token was 719.7 ms in the disabled configuration and 160.2 ms with DSpark. I could not confirm the cause of the difference. Besides speculative decoding, the two configurations differ in whether the attention backend is pinned, because the SGLang documentation says to set <code>--attention-backend trtllm_mha</code> explicitly under DSpark.</p>
+</div></details>
+<details class="more"><summary><span>Other published values measured with 8 H200 GPUs and vLLM</span></summary><div class="more-body prose">
+<p><a href="https://oss.zerojin.art/ergo" target="_blank" rel="noopener">A comparison of six self-hosted open-weights models</a> measured the same prompt on one p5en.48xlarge with 8 H200 GPUs, using vLLM with DSpark enabled. Its values are 140 tok/s at 1 concurrent request and 1,394 tok/s at 32. My B200 configuration gave 242.7 tok/s and 3,423.8 tok/s under the same conditions. The GPU and the engine both differ, so I treat this only as a reference.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>Cost per token that turns at about 150 concurrent requests</h2><p class="lede">The cost per 1 million output tokens fell below the Bedrock price of 3.00 USD only above about 150 concurrent requests, and below that Bedrock was cheaper.</p></header><div class="prose">
+<p>The cost per token of self-hosting is the hourly price of the node divided by the tokens it produced in that hour. The p6-b200.48xlarge with 8 B200 GPUs was 81.74 USD per hour on Spot on the day of the test, and it is billed the same with no requests. Bedrock is 3.00 USD per 1 million output tokens at the global cross-Region inference price on the <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html" target="_blank" rel="noopener">model card</a>.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ergo-self-hosting-vs-amazon-bedrock-assets/fig03-cost-crossing-en.png" alt="Cost per 1 million output tokens by number of concurrent requests. The lines for the Spot node and the On-Demand node fall as concurrency rises and meet the Bedrock line at 3.00 USD at about 150 and about 250 concurrent requests, while the line with DSpark enabled ends at 48 and does not reach the Bedrock line" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 3.</b> Cost per 1 million output tokens by number of concurrent requests. A calculation that assumes the node stays filled at that concurrency</figcaption></figure>
+<p>The self-hosting line meets the Bedrock line between 128 and 256 concurrent requests. A straight line between the two measured levels puts it at about 150 for Spot and about 250 for On-Demand, the full price that cannot be interrupted. With one request it was 193.40 USD per 1 million tokens, 64 times Bedrock. With 1,024 it fell to 1.35 USD, less than half the Bedrock price.</p>
+<p>This calculation assumes the node stays filled at that concurrency. If traffic comes only in part of the day, the price of the idle hours is added to the cost per token. The configuration with DSpark enabled fell only to 5.46 USD at 48 and did not reach the Bedrock price.</p>
+<p>In real work the two ways cost almost the same. In the 17 minutes that the two Korean benchmarks ran together, the node produced 7.3 million output tokens and the Spot price for that time was 23.16 USD. The same tokens at the Bedrock price come to 22.74 USD. Most questions finished within a few minutes, but the node ran almost empty until the few questions whose reasoning went to the output limit were done.</p>
+<details class="more"><summary><span>Calculation method and the source of the prices</span></summary><div class="more-body prose">
+<p>The cost per token was calculated with the formula below.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>Cost per 1 million output tokens (USD) = hourly price of the node / (output tokens per second x 3600 / 1000000)
+
+Example: 256 concurrent requests, Spot  81.74 / (10829.5 x 3600 / 1000000) = 2.10</code></pre></div>
+<ul>
+<li>The Spot price comes from the Spot price history of one Availability Zone in the Oregon Region on the day of the test, and the On-Demand price is 113.93 USD per hour. Neither was checked against the bill.</li>
+<li>The Bedrock price is for global cross-Region inference, which sends a request to one of several Regions. On the model card, cross-Region inference within the US is 3.30 USD for output.</li>
+<li>Input tokens are left out. Adding the Bedrock input price of 1.00 USD for the 65 input tokens of this prompt moves the meeting point on Spot down slightly, to about 144.</li>
+<li>The self-hosted side includes only the GPU node. Storage, network charges, the cluster fee and people's time are left out.</li>
+</ul>
+</div></details>
+<details class="more"><summary><span>Cost per token at every level of concurrency</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Concurrent requests</th><th>Spot (USD)</th><th>On-Demand (USD)</th><th>DSpark enabled, Spot (USD)</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">1</td><td class="num">193.40</td><td class="num">269.57</td><td class="num">93.55</td></tr>
+<tr><td class="num">2</td><td class="num">103.40</td><td class="num">144.11</td><td class="num">54.71</td></tr>
+<tr><td class="num">4</td><td class="num">55.15</td><td class="num">76.87</td><td class="num">27.82</td></tr>
+<tr><td class="num">8</td><td class="num">30.02</td><td class="num">41.84</td><td class="num">17.33</td></tr>
+<tr><td class="num">16</td><td class="num">17.52</td><td class="num">24.42</td><td class="num">9.88</td></tr>
+<tr><td class="num">32</td><td class="num">9.91</td><td class="num">13.82</td><td class="num">6.63</td></tr>
+<tr><td class="num">48</td><td class="num">Not measured</td><td class="num">Not measured</td><td class="num">5.46</td></tr>
+<tr><td class="num">64</td><td class="num">5.76</td><td class="num">8.02</td><td class="num">Over the limit</td></tr>
+<tr><td class="num">128</td><td class="num">3.36</td><td class="num">4.68</td><td class="num">Over the limit</td></tr>
+<tr><td class="num">256</td><td class="num">2.10</td><td class="num">2.92</td><td class="num">Over the limit</td></tr>
+<tr><td class="num">512</td><td class="num">1.45</td><td class="num">2.03</td><td class="num">Over the limit</td></tr>
+<tr><td class="num">1,024</td><td class="num">1.35</td><td class="num">1.88</td><td class="num">Over the limit</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Cost per 1 million output tokens by number of concurrent requests. Calculated from the measured throughput and the hourly price</p>
+</div></details>
+<details class="more"><summary><span>Cost calculation for the 17 minutes of evaluation</span></summary><div class="more-body prose">
+<p>The two benchmarks started together at 12:16:54 and ended at 12:33:54. In that time the node processed 830,919 input tokens and 7,302,114 output tokens, at a mean throughput of 7,171 tok/s.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Amount (USD)</th></tr>
+</thead>
+<tbody>
+<tr><td>Spot node for 17 minutes</td><td class="num">23.16</td></tr>
+<tr><td>On-Demand node for 17 minutes, had it been one</td><td class="num">32.22</td></tr>
+<tr><td>Bedrock price for the same tokens (input 0.83, output 21.91)</td><td class="num">22.74</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Prices for the 17 minutes of evaluation. The Bedrock price is the same token counts multiplied by the global cross-Region inference prices</p>
+<p>The evaluation started with 384 concurrent requests, the number fell as questions finished, and for the last few minutes only a few questions running to the output limit were left. The cost of this job was driven by the time until those last few questions finished.</p>
+</div></details>
+<details class="more"><summary><span>GPU cost of this test</span></summary><div class="more-body prose">
+<p>The GPU node ran twice. The first run, which checked serving, lasted 17 minutes 29 seconds and the benchmark run 58 minutes 15 seconds, and the price calculated from the Spot price history is 102.98 USD in total. It is a calculation that was not checked against the bill.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s7"><header class="sec-head"><p class="eyebrow">06</p><h2>Use cases that fit self-hosting and those that do not</h2><p class="lede">Self-hosting fits work that keeps more than 150 concurrent requests filled, and calling Bedrock fits lighter traffic and fast single responses.</p></header><div class="prose">
+<p>Looking at cost and performance together, each way has the advantage in a different range. With the node full, the cost per token of self-hosting fell below half the Bedrock price, but in that range the speed of one request was at its lowest. Bedrock has the same price per token whatever the number of requests, and no start-up time or operating work. Answer quality was the same, so the choice depends on how steadily you can keep the node filled with requests.</p>
+<p>Table 6 lists the use cases confirmed in this test and the conditions for using them.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Use case</th><th>What self-hosting does</th><th>Conditions</th></tr>
+</thead>
+<tbody>
+<tr><td>Batch work such as large evaluations and data generation</td><td>Send thousands of requests at once to fill the node, and delete the node when done</td><td>A few requests with long reasoning stretch the end, so set the output limit to suit the job</td></tr>
+<tr><td>Fixed capacity for a service with steady traffic</td><td>Handle on the node the requests of a service whose concurrency stays above the point where the cost turns</td><td>Include the price of quiet hours in the calculation, and create the node in advance</td></tr>
+<tr><td>Fast responses for a few users</td><td>Enable DSpark to raise the generation speed of one request</td><td>The concurrency limit drops, so use a separate node for work that needs throughput</td></tr>
+<tr><td>Experiments comparing serving engines and settings</td><td>Create a Spot node only for the time needed and measure while changing the configuration</td><td>Put the weights in storage in the same Region beforehand, and set an expiry time on the node</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 6.</b> Use cases that suit self-hosting. What this test confirmed and the conditions for using them</p>
+<p>Some uses do not fit. For a service with only tens of concurrent requests, Bedrock is cheaper. For an interactive service where the response speed of one request matters most, the value in the Bedrock documentation is higher than any configuration I measured. Work that runs only now and then does not fit either, because of the start-up time and the price paid during it.</p>
+<p>These results have limits. Every value is one run per condition, and the Bedrock values come from the documentation and from measurements other people published. Spot interruption and long contexts were not tested.</p>
+<p>First check the number of concurrent requests of your service today and how long that number holds. If it does not stay above 150, start on Bedrock. When a job that exceeds it appears, move only that job to a Spot node and calculate its cost per token the same way.</p>
+<p>Checked against the numbers in the <a href="https://www.aboutamazon.com/amazon-ergo" target="_blank" rel="noopener">official announcement</a>, the speed was not reproduced when self-hosting, the benchmark scores could not be checked, and the price was the one this post uses. The announced speed of over 400 output tokens per second is a value of Amazon Bedrock, where Ergo is served on AWS Trainium3 chips. The speed of a single request served on 8 B200 GPUs was below a third of that value, and about 60% of it with DSpark enabled. The announcement says this speed comes from co-designing the model, hardware and software, and this setup has NVIDIA GPUs as the hardware and SGLang as the serving engine. In this setup one token took about 8.5 ms to compute, and 400 tokens per second needs each token to finish within 2.5 ms.</p>
+<p>The announced price of 3 USD per 1 million output tokens is the Bedrock price used in the cost comparison. The twelve benchmarks in the announcement and its time and cost per task were not run in this test, so I could not check whether they hold. The announced speed therefore has to be read as a value of the Bedrock service, and the performance of the open weights on GPUs lies in the throughput of one node more than in the speed of one request. The cost per token falls below the announced price when there are enough requests to fill that throughput.</p>
+<details class="more"><summary><span>Evidence for the speed gap and conditions I could not check</span></summary><div class="more-body prose">
+<ul>
+<li>What the announcement says: the speed of over 400 tokens per second is a value of Bedrock served on Trainium3, and it comes from co-designing the model, hardware and software. The announcement gives no speed for self-hosting on GPUs.</li>
+<li>Turbo mode in the announcement: on Trainium3SR, which adds an SRAM-based chip to Trainium3, it says Ergo reaches 2,200 tokens per second. The explanation is that this chip takes on work from the token generation phase.</li>
+<li>What the measurement shows: the single-request speed in Table 4 converts to about 8.5 ms per token. Node throughput kept growing as concurrent requests were added, so GPU capacity was left over with one request, and the limit was the time to compute one token.</li>
+<li>Why DSpark stopped at about 60%: of the eight tokens the draft model proposes, the main model accepted about 3 on average, which doubled the speed.</li>
+<li>What I could not check: the conditions behind the announced value (prompt, output length, whether speculative decoding is used) and the time per token on Trainium3 are not published. This value comes from one SGLang configuration, so I could not check whether it is the highest speed B200 can reach either.</li>
+</ul>
+</div></details>
+<details class="more"><summary><span>Items not tested</span></summary><div class="more-body prose">
+<ul>
+<li>What happens on a Spot interruption and the time until serving is ready again</li>
+<li>The 1-million-token context and the speed with long inputs</li>
+<li>Accuracy and speed of the MXFP8 and BF16 weights</li>
+<li>A configuration with DSpark enabled and the number of running requests raised above 48</li>
+<li>The speed measured by sending the same prompt to Bedrock</li>
+<li>A configuration split across several nodes, and a run on an On-Demand node</li>
+<li>The start-up time with the weights mounted and not copied, and with the engine image pulled from Amazon ECR</li>
+<li>The engine start time when the autotuning result is reused on the next node</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://www.aboutamazon.com/amazon-ergo" target="_blank" rel="noopener">Introducing Amazon Ergo</a></td><td class="nowrap"><span class="l-ko">공식 발표</span><span class="l-en">Announcement</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://huggingface.co/Amazon-FMR/Ergo" target="_blank" rel="noopener">Amazon-FMR/Ergo model card</a></td><td class="nowrap"><span class="l-ko">모델 카드</span><span class="l-en">Model card</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://huggingface.co/Amazon-FMR/Ergo-dspark" target="_blank" rel="noopener">Amazon-FMR/Ergo-dspark model card</a></td><td class="nowrap"><span class="l-ko">모델 카드</span><span class="l-en">Model card</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html" target="_blank" rel="noopener">Amazon Ergo-1.0 (Amazon Bedrock model card)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://docs.aws.amazon.com/eks/latest/userguide/s3-csi.html" target="_blank" rel="noopener">Access Amazon S3 objects with Mountpoint for Amazon S3 CSI driver</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-files-mounting-eks.html" target="_blank" rel="noopener">Mounting S3 file systems on Amazon EKS</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://docs.aws.amazon.com/fsx/latest/LustreGuide/overview-dra-data-repo.html" target="_blank" rel="noopener">Overview of data repositories (Amazon FSx for Lustre User Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache-creating-rule.html" target="_blank" rel="noopener">Creating a pull through cache rule in Amazon ECR</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache.html" target="_blank" rel="noopener">Sync an upstream registry with an Amazon ECR private registry</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache-iam.html" target="_blank" rel="noopener">IAM permissions required to sync an upstream registry with an Amazon ECR private registry</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://github.com/google/go-containerregistry/blob/main/cmd/crane/doc/crane_copy.md" target="_blank" rel="noopener">crane copy (go-containerregistry)</a></td><td class="nowrap"><span class="l-ko">도구 문서</span><span class="l-en">Tool docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-12"><td class="num"><b>12</b></td><td class="t"><a href="https://docs.aws.amazon.com/eks/latest/best-practices/karpenter.html" target="_blank" rel="noopener">Karpenter (Amazon EKS Best Practices Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-13"><td class="num"><b>13</b></td><td class="t"><a href="https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html" target="_blank" rel="noopener">Gateway endpoints for Amazon S3</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-14"><td class="num"><b>14</b></td><td class="t"><a href="https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-pricing.html" target="_blank" rel="noopener">Pricing for NAT gateways (Amazon VPC User Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-15"><td class="num"><b>15</b></td><td class="t"><a href="https://docs.sglang.io/cookbook/autoregressive/Amazon/Ergo" target="_blank" rel="noopener">Amazon Ergo - SGLang Documentation</a></td><td class="nowrap"><span class="l-ko">엔진 문서</span><span class="l-en">Engine docs</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-16"><td class="num"><b>16</b></td><td class="t"><a href="https://docs.vultr.com/models/amazon-ergo/ergo" target="_blank" rel="noopener">Ergo Inference Instructions and Benchmark Results on NVIDIA GPUs</a></td><td class="nowrap"><span class="l-ko">참고 문서</span><span class="l-en">Reference</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-17"><td class="num"><b>17</b></td><td class="t"><a href="https://github.com/daekeun-ml/frontier-moe-serving-benchmark" target="_blank" rel="noopener">Frontier MoE Serving &amp; Benchmarking</a></td><td class="nowrap"><span class="l-ko">공개 측정값</span><span class="l-en">Published measurement</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-18"><td class="num"><b>18</b></td><td class="t"><a href="https://oss.zerojin.art/ergo" target="_blank" rel="noopener">오픈 웨이트 모델 6개 자체 호스팅 비교</a></td><td class="nowrap"><span class="l-ko">공개 측정값</span><span class="l-en">Published measurement</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-19"><td class="num"><b>19</b></td><td class="t"><a href="https://huggingface.co/datasets/EunsuKim/CLIcK" target="_blank" rel="noopener">EunsuKim/CLIcK</a></td><td class="nowrap"><span class="l-ko">데이터셋</span><span class="l-en">Dataset</span></td><td class="nowrap num">2026-12-05</td></tr>
+<tr id="src-20"><td class="num"><b>20</b></td><td class="t"><a href="https://huggingface.co/datasets/snunlp/KoBALT-700" target="_blank" rel="noopener">snunlp/KoBALT-700</a></td><td class="nowrap"><span class="l-ko">데이터셋</span><span class="l-en">Dataset</span></td><td class="nowrap num">2026-12-05</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">이 글의 수치는 2026년 12월 5일 미국 서부(오리건) 리전(us-west-2)의 계정 하나에서 직접 테스트한 결과입니다. 노드는 Karpenter가 만든 p6-b200.48xlarge Spot 인스턴스 한 대(NVIDIA B200 GPU 8장)입니다. 서빙 엔진은 SGLang의 Ergo용 컨테이너 이미지(lmsysorg/sglang:ergo)입니다. 가중치는 Hugging Face의 Amazon-FMR/Ergo(MXFP4, 리비전 6c3135eb)를 사용했고 텐서 병렬 8, 전문가 병렬 8로 실행했습니다.</span><span class="l-en">The numbers in this post come from my own test in one account in the US West (Oregon) Region (us-west-2) on December 5, 2026. The node is one p6-b200.48xlarge Spot instance (8 NVIDIA B200 GPUs) created by Karpenter. The serving engine is the SGLang container image for Ergo (lmsysorg/sglang:ergo). The weights are Amazon-FMR/Ergo on Hugging Face (MXFP4, revision 6c3135eb), served with tensor parallelism 8 and expert parallelism 8.</span></p>
+<p><span class="l-ko">모든 측정은 조건마다 한 번씩 실행한 값입니다. 부하 측정은 같은 프롬프트(입력 65토큰, 출력 512토큰)를 동시 요청 수마다 작업자당 3회 연속으로 보냈고 클라이언트는 서빙 Pod 안에서 실행해 네트워크 왕복 시간이 없습니다. 시나리오 다섯 개는 참고한 저장소와 같은 조건으로 만든 자체 클라이언트로 실행했고 프롬프트는 같은 방식으로 만들었지만 같은 글은 아닙니다.</span><span class="l-en">Every measurement is one run per condition. The load test sent the same prompt (65 input tokens, 512 output tokens) 3 times in a row per worker at each concurrency level, and the client ran inside the serving Pod, so there is no network round trip in the times. The five scenarios were run with my own client under the same conditions as the reference repository, with prompts built the same way but not the same text.</span></p>
+<p><span class="l-ko">CLIcK과 KoBALT-700은 샘플링 값을 주지 않고 모델 기본값으로 실행했고 출력 한도는 32,768토큰입니다. CLIcK의 프롬프트는 비교한 측정 페이지의 설명에 맞춰 새로 만들었으므로 표준 방식의 점수와 다를 수 있습니다. KoBALT-700은 CC BY-NC 4.0 라이선스의 데이터셋이어서 평가 입력으로만 사용했고 문항은 이 글에 싣지 않았습니다. 코딩 과제 8개와 채점 테스트 60개는 이 글을 위해 새로 만든 것입니다.</span><span class="l-en">CLIcK and KoBALT-700 were run with no sampling values, on the model defaults, with an output limit of 32,768 tokens. The CLIcK prompt was written anew to match the description on the measurement page I compared with, so the score can differ from one taken the standard way. KoBALT-700 is a CC BY-NC 4.0 dataset, so it was used only as evaluation input and no question appears in this post. The 8 coding tasks and their 60 tests were written for this post.</span></p>
+<p><span class="l-ko">Bedrock의 정답률은 2026년 12월 2일에 서울 리전에서 global.amazon.ergo-1.0 추론 프로파일로 측정해 공개된 페이지의 값이고 직접 측정하지 않았습니다. Bedrock의 단가는 같은 날 확인한 Bedrock 모델 카드의 글로벌 교차 리전 추론 가격(100만 토큰당 입력 1.00 USD, 출력 3.00 USD)입니다. vLLM과 H200의 값도 각 출처가 공개한 값입니다.</span><span class="l-en">The Bedrock accuracy values come from a published page measured on December 2, 2026 in the Seoul Region with the global.amazon.ergo-1.0 inference profile, and I did not measure them. The Bedrock prices are the global cross-Region inference prices on the Bedrock model card checked the same day (1.00 USD input and 3.00 USD output per 1 million tokens). The vLLM and H200 values are also the values their sources published.</span></p>
+<p><span class="l-ko">GPU 노드의 시간당 요금은 같은 날 Spot 가격 기록에서 구한 81.74 USD와 온디맨드 113.93 USD를 사용한 계산값이며 청구서와 대조하지 않았습니다. 토큰당 비용에는 GPU 노드의 요금만 넣었고 Amazon S3 저장 요금, 네트워크 요금, 클러스터 요금, 사람의 운영 시간은 넣지 않았습니다. 동시 요청 150개와 250개 안팎이라는 값은 측정한 두 단계 사이를 직선으로 이은 계산값입니다.</span><span class="l-en">The hourly price of the GPU node is a calculation from 81.74 USD taken from the Spot price history that day and 113.93 USD On-Demand, not checked against the bill. The cost per token includes only the GPU node and leaves out Amazon S3 storage, network charges, the cluster fee and people's time. The values of about 150 and about 250 concurrent requests are calculated by drawing a straight line between two measured levels.</span></p>
+<p><span class="l-ko">Spot 회수는 테스트 중에 일어나지 않았습니다. 새 노드에서 다시 시작하는 과정은 노드를 지우고 다시 만든 두 번째 실행으로 확인했습니다. 회수 뒤의 복구 방법 가운데 Mountpoint for Amazon S3 CSI 드라이버, Amazon S3 Files, Amazon FSx for Lustre는 테스트하지 않았습니다. 엔진 이미지를 Amazon ECR에 미리 두는 방법(한 번 복사, 풀스루 캐시 규칙)도 테스트하지 않았고 모두 AWS 문서로 확인한 내용입니다. 적재 Job을 퍼블릭 서브넷의 노드에서 실행하는 구성은 첫 실행 뒤에 고친 것이고 2026년 12월 6일에 시험용 접두사로 적재를 다시 실행해 확인한 뒤 그 접두사를 지웠습니다.</span><span class="l-en">No Spot interruption happened during the test. The start on a new node was confirmed by the second run, where the node was deleted and created again. Of the recovery methods, the Mountpoint for Amazon S3 CSI driver, Amazon S3 Files and Amazon FSx for Lustre were not tested. Placing the engine image in Amazon ECR in advance (a one-time copy or a pull through cache rule) was not tested either, and all of them are taken from the AWS documentation. The setup that runs the sync Job on a node in a public subnet is a correction made after the first run; I ran the sync again with it on December 6, 2026 into a test prefix and deleted that prefix after checking.</span></p>
+<p><span class="l-ko">본문의 명령과 출력에서 계정 ID, 스택 이름, 클러스터 이름, 버킷 이름, 노드 이름은 가렸습니다. 모델의 설명은 같은 날 확인한 Amazon의 발표문, Hugging Face 모델 카드, Bedrock 모델 카드, SGLang 문서를 기준으로 합니다. 발표문의 벤치마크 점수와 과제당 시간, 비용은 다시 실행하지 않았습니다.</span><span class="l-en">Account IDs, the stack name, the cluster name, the bucket name and node names are masked in the commands and output. The description of the model follows Amazon's announcement, the Hugging Face model card, the Bedrock model card and the SGLang documentation as checked the same day. The benchmark scores in the announcement and its time and cost per task were not run again.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  /* 접는 상자: 인쇄할 때는 모두 펼친다 */
+  window.addEventListener('beforeprint',function(){var ds=document.querySelectorAll('details.more');for(var i=0;i<ds.length;i++){ds[i].setAttribute('open','')}});
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
