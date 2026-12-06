@@ -1,0 +1,1539 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Amazon EBS Adaptive Volumes</title>
+<meta name="description" content="볼륨을 크게 만들어 두어도 기록한 데이터만큼만 스토리지 요금을 내는 Amazon EBS Adaptive Volumes(gp3a, io2a)를 서울 리전에서 직접 테스트했습니다. 유형만 바꿔서는 요금이 내려가지 않는 상황과 요금이 실제로 내려가는 볼륨의 조건을 정리했습니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/aws-core/amazon-ebs-adaptive-volumes/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --good-bg:#e4f2ea; --warn-bg:#f7eedb; --bad-bg:#f8e5e3;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+/* 고지: 게시일 줄 아래에 한 줄을 통째로 쓴다. 옮겨 싣는 글에는 없다 */
+.meta-top .notice{flex-basis:100%}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:4px 0 0;font-size:17px;line-height:1.6;color:var(--ink)}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 언어 이름과 복사 버튼이 있는 상자 */
+.snippet{border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden;min-width:0}
+.snippet-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px 6px 14px;background:var(--soft);border-bottom:1px solid var(--line)}
+.snippet-bar .lang{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent}
+button.copy{font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);cursor:pointer}
+button.copy:hover{border-color:var(--accent);color:var(--accent)}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:var(--good);color:var(--good)}
+/* 접는 상자: 명령, 로그, 전체 결과처럼 따라 하거나 검증하려는 독자가 펼쳐 보는 내용 */
+details.more{border:1px solid var(--line);border-radius:10px;background:var(--surface);min-width:0}
+details.more>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;font-size:13.5px;font-weight:700;color:var(--ink);cursor:pointer;list-style:none;border-radius:10px}
+details.more>summary::-webkit-details-marker{display:none}
+details.more>summary::before{content:"";flex:none;width:6px;height:6px;margin-left:2px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s}
+details.more[open]>summary::before{transform:rotate(45deg)}
+details.more>summary::after{content:"펼치기";margin-left:auto;font-size:12px;font-weight:400;color:var(--muted);white-space:nowrap}
+details.more[open]>summary::after{content:"접기"}
+html[data-lang="en"] details.more>summary::after{content:"Show"}
+html[data-lang="en"] details.more[open]>summary::after{content:"Hide"}
+details.more>summary:hover{color:var(--accent)}
+details.more[open]>summary{background:var(--soft);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.more-body{padding:16px 16px 18px}
+.more-body>:first-child{margin-top:0}
+.prose>details.more{margin-top:20px}
+.prose>details.more+*{margin-top:20px}
+.prose>details.more+details.more{margin-top:8px}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;white-space:nowrap;line-height:1.6}
+.pill.good{background:var(--good-bg);color:var(--good)}
+.pill.warn{background:var(--warn-bg);color:var(--warn)}
+.pill.bad{background:var(--bad-bg);color:var(--bad)}
+.pill.info{background:var(--soft);color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy,details.more>summary::after{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  details.more{break-inside:auto}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-06</span><span class="l-en">Published 2026-12-06</span></span><span>AWS Core</span><span><span class="l-ko">읽는 시간 10분</span><span class="l-en">10 min read</span></span><span class="wide basis" data-storyline="scenario" data-kind="feature"><span class="l-ko">직접 테스트: 서울 리전, m8g.4xlarge 1대와 EBS 볼륨 18개, 상황마다 1회 실행, fio 성능 비교 3회와 삭제 직후 fstrim 확인 4회 반복</span><span class="l-en">Tested first-hand: Seoul Region, one m8g.4xlarge and 18 EBS volumes, 1 run per situation, 3 rounds of the fio comparison and 4 of the fstrim-after-delete check</span></span><span class="wide notice"><span class="l-ko">이 글은 AWS의 공식 입장과 무관하며 개인이 테스트한 환경과 결과입니다.</span><span class="l-en">This post does not represent the official position of AWS. It reports the environment and the results of the author's own tests.</span></span></div>
+<h1><span class="l-ko">Amazon EBS Adaptive Volumes</span><span class="l-en">Amazon EBS Adaptive Volumes</span></h1>
+<p class="thesis"><span class="l-ko">Amazon EBS Adaptive Volumes는 프로비저닝한 크기 대신 볼륨에 기록된 데이터의 양으로 스토리지 요금을 계산하는 EBS 볼륨 유형(gp3a, io2a)입니다. 볼륨을 최대 사용량에 맞춰 크게 만들어 두어도 빈 공간에는 스토리지 요금이 과금되지 않으므로 용량 여유와 요금을 따로 정하게 됩니다. 서울 리전에서 볼륨 18개에 상황을 하나씩 배정해 직접 테스트해 보았습니다. EBS는 512 KiB 블록 단위로 사용량을 셌고 지운 공간은 TRIM이 도착한 다음 시간대부터 빠졌습니다. 인스턴스에 연결된 gp3 볼륨을 변환했을 때는 볼륨을 분리했다가 다시 연결하기 전까지 TRIM이 전달되지 않았습니다. gp3의 스토리지 요금에 포함된 성능이 gp3a에서는 별도 요금이어서 빈 공간이 250 GB를 넘지 않는 볼륨은 바꾸면 요금이 늘어납니다. 요금은 단가로 계산한 값이고 청구서와는 대조하지 못했습니다.</span><span class="l-en">Amazon EBS Adaptive Volumes are EBS volume types (gp3a, io2a) whose storage charge is calculated from the amount of data written to the volume instead of its provisioned size. Because empty space carries no storage charge even on a volume sized for its peak usage, capacity headroom and the bill become two separate decisions. I tested them in the Seoul Region with 18 volumes, one situation per volume. EBS counted usage in 512 KiB blocks, and deleted space left the count from the hour after a TRIM arrived. When I converted a gp3 volume that was attached to an instance, no TRIM reached it until the volume was detached and attached again. The performance that is included in the gp3 storage price is charged separately on gp3a, so a volume whose empty space does not exceed 250 GB costs more after the change. The costs are calculated from list prices and were not checked against a bill.</span></p>
+<div class="tags"><span>#Amazon EBS</span><span>#Adaptive Volumes</span><span>#gp3a</span><span>#io2a</span><span>#TRIM</span><span>#Elastic Volumes</span><span>#Cost Optimization</span></div>
+<ul class="facts"><li><span class="l-ko"><b>집계 단위</b>: EBS는 512 KiB 블록 단위로 사용량을 세므로 요금은 <code>df</code> 대신 CloudWatch 지표 <code>VolumeConsumedBytes</code>로 예상합니다.</span><span class="l-en"><b>Unit of counting</b>: EBS counts usage in 512 KiB blocks, so estimate the bill from the CloudWatch metric <code>VolumeConsumedBytes</code> instead of <code>df</code>.</span></li><li><span class="l-ko"><b>삭제</b>: 파일을 지워도 사용량은 TRIM이 도착한 다음 시간대에야 내려가고 XFS에서 삭제 직후에 실행한 <code>fstrim</code>은 방금 지운 파일을 놓쳤습니다.</span><span class="l-en"><b>Deletes</b>: deleting a file leaves the usage unchanged until the hour after a TRIM arrives, and on XFS an <code>fstrim</code> run right after the delete missed the file just deleted.</span></li><li><span class="l-ko"><b>전환</b>: 인스턴스에 연결된 gp3 볼륨을 gp3a로 바꾼 뒤에는 볼륨을 한 번 분리했다가 다시 연결해야 TRIM이 전달됩니다.</span><span class="l-en"><b>Conversion</b>: after an attached gp3 volume is changed to gp3a, it has to be detached and attached once before TRIM reaches it.</span></li><li><span class="l-ko"><b>성능</b>: IOPS와 처리량을 같게 맞춘 gp3와 gp3a는 fio 네 가지 부하에서 차이가 0.2%를 넘지 않았습니다.</span><span class="l-en"><b>Performance</b>: gp3 and gp3a with the same IOPS and throughput differed by no more than 0.2% under four fio workloads.</span></li><li><span class="l-ko"><b>요금</b>: gp3a는 사용량이 0이어도 성능 요금이 과금되어 빈 공간이 250 GB를 넘는 볼륨에서만 gp3보다 저렴합니다.</span><span class="l-en"><b>Cost</b>: gp3a charges for performance even at zero usage, so it costs less than gp3 only on a volume with more than 250 GB of empty space.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">넉넉하게 잡은 볼륨의 빈 공간에 내던 요금</a><a href="#ko-s2">1. 512 KiB 블록 단위로 집계되는 쓰기</a><a href="#ko-s3">2. TRIM 전까지 내려가지 않는 삭제</a><a href="#ko-s4">3. 변환 뒤 다시 연결해야 전달되는 TRIM</a><a href="#ko-s5">4. gp3와 같은 성능과 데이터 양에 따른 작업 시간</a><a href="#ko-s6">5. 빈 공간의 크기로 갈리는 요금과 사용 사례</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">The bill for the empty space of a generously sized volume</a><a href="#en-s2">1. Writes counted in 512 KiB blocks</a><a href="#en-s3">2. Deletes that stay counted until a TRIM</a><a href="#en-s4">3. TRIM that arrives only after the converted volume is attached again</a><a href="#en-s5">4. The same performance as gp3, and operation time by the amount of data</a><a href="#en-s6">5. Cost decided by the size of the empty space, and use cases</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>넉넉하게 잡은 볼륨의 빈 공간에 내던 요금</h2></header><div class="prose">
+<p>Amazon EBS 볼륨의 스토리지 요금은 볼륨을 만들 때 정한 크기 전체에 부과됩니다. 디스크가 가득 차는 장애를 피하려고 넉넉하게 잡은 빈 공간에도 요금을 내 왔고 볼륨 크기는 늘릴 수만 있어서 줄이려면 작은 볼륨을 새로 만들어 데이터를 옮겨야 했습니다.</p>
+<p>AWS가 2026년 11월 30일에 발표한 <a href="https://aws.amazon.com/about-aws/whats-new/2026/11/ebs-adaptive-volumes/" target="_blank" rel="noopener">Amazon EBS Adaptive Volumes</a>는 프로비저닝한 크기 대신 볼륨에 기록된 데이터의 양으로 스토리지 요금을 계산하는 볼륨 유형입니다. 범용 SSD인 <code>gp3a</code>와 프로비저닝된 IOPS SSD인 <code>io2a</code> 두 가지가 있고 볼륨 크기는 운영 체제가 보는 최대 용량을 정하는 값으로만 남습니다. 파일을 지운 뒤 운영 체제가 TRIM(지운 블록을 스토리지에 알리는 명령)을 보내면 EBS는 그 블록을 사용량에서 뺍니다. 이 기능을 사용하면 볼륨을 최대 사용량에 맞춰 크게 만들어 두고 데이터가 늘고 줄 때마다 볼륨 크기를 조정하는 일을 하지 않아도 됩니다.</p>
+<p>직접 테스트해 보니 볼륨 유형을 gp3a로 바꾸는 것만으로는 요금이 내려가지 않는 상황이 여럿이었습니다. EBS가 세는 사용량은 파일 시스템이 보여 주는 사용량과 다르고 지운 공간은 TRIM이 도착한 뒤에야 빠집니다. 인스턴스에 연결된 gp3 볼륨을 변환했을 때는 볼륨을 분리했다가 다시 연결하기 전까지 TRIM이 전달되지 않았습니다. gp3의 스토리지 요금에 포함된 3,000 IOPS와 125 MiB/s가 gp3a에서는 별도 요금이어서 작은 볼륨은 바꾸면 요금이 오히려 늘어납니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ebs-adaptive-volumes-assets/fig01-setup.png" alt="EC2 인스턴스 한 대에 연결한 EBS 볼륨을 상황별로 묶은 시험 구성도. 쓰기 묶음은 빈 볼륨, 파일 시스템만 만든 볼륨, 무작위 데이터와 0으로 채운 데이터, 띄엄띄엄 쓴 볼륨이고 삭제 묶음은 TRIM 없이 삭제, 삭제 뒤 fstrim, discard 옵션 마운트, 블록의 절반만 TRIM, 루트 볼륨입니다. 전환과 유형 묶음은 gp3에서 gp3a로 변환, 변환 뒤 인스턴스 중지와 시작, 되돌리기, io2a, 크기 확장이고 마지막 묶음은 1 TiB 볼륨의 요금 구간, 스냅샷, gp3와 gp3a의 성능 비교입니다. 왼쪽에는 측정한 항목, 아래에는 시간대를 나눠 실행한 이유가 있습니다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 시험 구성과 볼륨마다 배정한 상황</figcaption></figure>
+<p>서울 리전의 EC2 인스턴스 한 대에 볼륨을 여러 개 연결하고 상황마다 볼륨 하나를 배정했습니다. 상황은 쓰기, 삭제, 기존 볼륨의 전환, 큰 볼륨의 요금 구간과 성능으로 묶었고 상황마다 EBS가 집계한 사용량을 CloudWatch 지표 <code>VolumeConsumedBytes</code>로 확인했습니다. 이 지표는 한 시간에 값 하나가 나오고 그 시간대의 최대 사용량을 나타내므로 쓰기와 삭제를 서로 다른 시간대에 실행했습니다.</p>
+<p>남은 것은 상황마다 EBS가 사용량을 얼마로 세는지와 어느 볼륨을 바꿔야 요금이 실제로 내려가는가입니다.</p>
+<details class="more"><summary><span>시험 환경과 볼륨 구성</span></summary><div class="more-body prose">
+<p>시험에 사용한 구성입니다. 인스턴스는 프라이빗 서브넷에 두었고 명령은 AWS Systems Manager의 Run Command로 실행했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>값</th></tr>
+</thead>
+<tbody>
+<tr><td>리전</td><td>서울 리전(ap-northeast-2)의 가용 영역 한 곳</td></tr>
+<tr><td>인스턴스</td><td>m8g.4xlarge 1대, Amazon Linux 2023.12, 커널 6.18.65</td></tr>
+<tr><td>도구</td><td>fio 3.32, nvme-cli 2.13, AWS CLI 2.43.2</td></tr>
+<tr><td>상황별 볼륨</td><td>gp3a 100 GiB, 3,000 IOPS, 125 MiB/s. 상황마다 1개이고 모두 암호화</td></tr>
+<tr><td>유형이 다른 볼륨</td><td>gp3 100 GiB 2개(변환용, 성능 비교용), io2a 100 GiB에 1,000 IOPS 1개</td></tr>
+<tr><td>큰 볼륨</td><td>gp3a 1,024 GiB, 4,000 IOPS, 600 MiB/s</td></tr>
+<tr><td>스냅샷에서 복원한 볼륨</td><td>gp3a와 gp3 200 GiB 각 1개, 인스턴스에 연결하지 않음</td></tr>
+<tr><td>루트 볼륨</td><td>gp3a 30 GiB, XFS</td></tr>
+<tr><td>볼륨 수</td><td>루트 볼륨을 포함해 18개. 15개는 인스턴스에 연결하고 3개는 연결하지 않음</td></tr>
+<tr><td>사용량 지표</td><td><code>AWS/EBS</code> 네임스페이스의 <code>VolumeConsumedBytes</code>, 기간 3,600초의 Maximum</td></tr>
+</tbody>
+</table></div>
+<p class="cap">시험 환경(2026-12-06)</p>
+<p>gp3a 볼륨을 만든 명령과 응답의 일부입니다. <code>TrimOnAttach</code>를 지정하지 않았는데 <code>enabled</code>로 만들어졌습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ aws ec2 create-volume --availability-zone ap-northeast-2a --volume-type gp3a \
+    --size 100 --iops 3000 --throughput 125 --encrypted
+{"VolumeType": "gp3a", "Size": 100, "Iops": 3000, "Throughput": 125,
+ "TrimOnAttach": "enabled", "State": "creating", "Encrypted": true}</code></pre></div>
+<p>연결한 뒤 EC2 API가 보여 준 상태와 운영 체제가 본 장치입니다. gp3a와 io2a는 폐기 단위(DISC-GRAN)와 최대 폐기 크기(DISC-MAX)에 값이 있고 gp3는 0B로 나와 TRIM을 받지 않습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ aws ec2 describe-volumes --volume-ids &lt;볼륨 ID&gt; \
+    --query 'Volumes[0].{Type:VolumeType,TrimOnAttach:TrimOnAttach,TrimState:Attachments[0].TrimState}'
+{"Type":"gp3a","TrimOnAttach":"enabled","TrimState":"enabled"}
+{"Type":"io2a","TrimOnAttach":"enabled","TrimState":"enabled"}
+{"Type":"gp3","TrimOnAttach":"disabled","TrimState":"disabled"}
+
+$ lsblk -d -o NAME,SIZE,DISC-GRAN,DISC-MAX
+NAME      SIZE DISC-GRAN DISC-MAX
+nvme4n1   100G        4K       2T     # gp3a
+nvme8n1   100G        4K       2T     # io2a
+nvme10n1  100G        0B       0B     # gp3</code></pre></div>
+<p>사용량 지표를 조회한 명령입니다. 값은 바이트이고 이 글에서는 GiB(2<sup>30</sup>바이트)로 바꿔 적었습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ aws cloudwatch get-metric-statistics --namespace AWS/EBS \
+    --metric-name VolumeConsumedBytes --dimensions Name=VolumeId,Value=&lt;볼륨 ID&gt; \
+    --start-time 2026-12-06T14:00:00Z --end-time 2026-12-06T18:00:00Z \
+    --period 3600 --statistics Maximum Minimum</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><h2>1. 512 KiB 블록 단위로 집계되는 쓰기</h2><p class="lede">EBS는 한 번이라도 기록된 512 KiB 블록을 통째로 세었고 0으로 채운 데이터와 파일 시스템 메타데이터도 사용량에 포함했습니다.</p></header><div class="prose">
+<p>볼륨 여섯 개에 서로 다른 방식으로 데이터를 기록한 뒤 EBS가 집계한 사용량을 파일 시스템이 보여 주는 사용량(<code>df</code>)과 비교했습니다. 모두 100 GiB gp3a 볼륨이고 값은 쓰기를 실행한 시간대의 <code>VolumeConsumedBytes</code>입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>상황</th><th>기록한 양</th><th>파일 시스템 사용량(df)</th><th>EBS 사용량</th></tr>
+</thead>
+<tbody>
+<tr><td>빈 볼륨, 인스턴스에 연결하지 않음</td><td>없음</td><td>없음</td><td class="num">0</td></tr>
+<tr><td>XFS만 생성</td><td>없음</td><td class="num">0.729 GiB</td><td class="num">0.071 GiB</td></tr>
+<tr><td>ext4만 생성</td><td>없음</td><td class="num">24 KiB</td><td class="num">2.098 GiB</td></tr>
+<tr><td>XFS에 무작위 데이터 파일</td><td class="num">10 GiB</td><td class="num">10.729 GiB</td><td class="num">10.070 GiB</td></tr>
+<tr><td>XFS에 0으로 채운 파일</td><td class="num">10 GiB</td><td class="num">10.729 GiB</td><td class="num">10.070 GiB</td></tr>
+<tr><td>장치에 1 MiB마다 4 KiB씩 쓰기</td><td class="num">40 MiB</td><td>파일 시스템 없음</td><td class="num">5.000 GiB</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> 쓰기 방식별 파일 시스템 사용량과 EBS 사용량(100 GiB gp3a, 2026-12-06 14시대 UTC, 볼륨마다 1회)</p>
+<p>EBS 사용량은 모두 512 KiB의 배수였습니다. 1 MiB마다 4 KiB씩만 쓴 볼륨은 기록한 양이 40 MiB인데 사용량은 5.000 GiB로 집계됐습니다. 4 KiB가 닿은 블록 10,240개가 통째로 사용량이 된 것이고 기록한 양의 128배입니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ebs-adaptive-volumes-assets/fig02-blocks.png" alt="볼륨을 512 KiB 블록으로 나눠 그린 그림. 무작위 데이터 10 GiB를 이어서 쓴 볼륨은 모든 블록이 채워져 10.070 GiB로 집계됐고 0으로 채운 10 GiB도 같은 10.070 GiB로 집계됐습니다. 1 MiB마다 4 KiB씩 쓴 볼륨은 블록 두 개마다 한 개에 4 KiB만 기록됐지만 그 블록 전체가 포함되어 40 MiB가 5.000 GiB로 집계됐습니다. 오른쪽 표는 파일 시스템만 만든 볼륨으로 XFS는 df 0.729 GiB에 집계 0.071 GiB, ext4는 df 24 KiB에 집계 2.098 GiB입니다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 512 KiB 블록 단위로 집계되는 사용량</figcaption></figure>
+<p>0으로 채운 파일은 무작위 데이터와 똑같이 집계됐습니다. EBS는 블록에 든 내용을 구분하지 않으므로 볼륨 전체를 0으로 덮어쓰는 초기화나 전체 포맷을 하면 그만큼이 사용량으로 남습니다.</p>
+<p>파일 시스템을 만들기만 한 볼륨에서는 <code>df</code>와 EBS의 값이 양쪽으로 어긋났습니다. XFS는 <code>df</code>가 EBS 사용량보다 컸고 ext4는 <code>df</code>가 24 KiB인데 EBS 사용량이 2.098 GiB였습니다. ext4의 값이 큰 것은 마운트한 뒤 커널이 아이노드 테이블을 0으로 채우기 때문으로 추정합니다.</p>
+<p>그래서 gp3a의 요금을 예상할 때는 <code>df</code>가 아니라 <code>VolumeConsumedBytes</code>를 기준으로 삼아야 합니다. 이 지표는 gp3 볼륨에도 제공되므로 전환을 검토하는 볼륨이 있으면 지금 값을 먼저 확인하면 됩니다. 다만 gp3 볼륨의 값에는 지운 뒤 TRIM되지 않은 블록도 들어 있습니다. 작은 쓰기가 볼륨 전체에 흩어지는 워크로드는 파일 크기의 합보다 사용량이 크게 나옵니다.</p>
+<details class="more"><summary><span>명령과 출력: 파일 시스템 생성과 쓰기</span></summary><div class="more-body prose">
+<p>파일 시스템을 만든 명령과 결과입니다. <code>mkfs.xfs</code>는 기본값으로 장치 전체에 TRIM을 보내고 <code>-K</code>를 주면 보내지 않습니다. 볼륨이 처리한 TRIM 횟수는 <code>nvme amzn stats</code>의 <code>Trim Operations</code>로 확인했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ mkfs -t xfs -q /dev/nvme4n1          # 0.38초
+$ mount /dev/nvme4n1 /mnt/s02
+$ df -B1 --output=used /mnt/s02        # 782983168 (0.729 GiB)
+$ nvme amzn stats /dev/nvme4n1 | grep -i trim
+Trim Operations: 50
+
+$ mkfs -t ext4 -q /dev/nvme5n1         # 3.19초
+$ mount /dev/nvme5n1 /mnt/s03
+$ df -B1 --output=used /mnt/s03        # 24576 (0.000 GiB)
+Trim Operations: 51</code></pre></div>
+<p>10 GiB 파일은 fio로 1 MiB 단위 직접 쓰기로 기록했습니다. 무작위 데이터는 <code>--refill_buffers</code>, 0으로 채운 데이터는 <code>--zero_buffers</code>로 만들었습니다. 두 쓰기 모두 80.9초가 걸렸고 볼륨의 처리량 설정인 125 MiB/s에 맞는 속도입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ fio --name=w --filename=/mnt/s04/data --size=10g --rw=write --bs=1M --direct=1 \
+      --ioengine=libaio --iodepth=8 --refill_buffers --randrepeat=0
+$ fio --name=w --filename=/mnt/s05/data --size=10g --rw=write --bs=1M --direct=1 \
+      --ioengine=libaio --iodepth=8 --zero_buffers
+$ df -B1 --output=used /mnt/s04        # 11520401408 (10.729 GiB)
+$ df -B1 --output=used /mnt/s05        # 11520401408 (10.729 GiB)</code></pre></div>
+<p>띄엄띄엄 쓰기는 파일 시스템 없이 장치에 직접 했습니다. 4 KiB를 쓰고 1,020 KiB를 건너뛰는 것을 10 GiB 범위에서 되풀이해 1 MiB마다 4 KiB씩 10,240번을 썼습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ fio --name=sp --filename=/dev/nvme9n1 --size=10g --rw=write:1020k --bs=4k \
+      --direct=1 --ioengine=libaio --iodepth=8 --refill_buffers
+fio sparse write: 40960 KiB written in 10240 I/Os, 2.4 s</code></pre></div>
+</div></details>
+<details class="more"><summary><span>지표 값과 512 KiB 블록 수</span></summary><div class="more-body prose">
+<p><code>VolumeConsumedBytes</code>의 원래 값(바이트)을 512 KiB(524,288바이트)로 나눈 결과입니다. 모든 값이 나머지 없이 나누어졌습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>상황</th><th>VolumeConsumedBytes(바이트)</th><th>512 KiB 블록 수</th></tr>
+</thead>
+<tbody>
+<tr><td>XFS만 생성</td><td class="num">76,021,760</td><td class="num">145</td></tr>
+<tr><td>ext4만 생성</td><td class="num">2,252,865,536</td><td class="num">4,297</td></tr>
+<tr><td>XFS에 무작위 데이터 10 GiB</td><td class="num">10,812,915,712</td><td class="num">20,624</td></tr>
+<tr><td>XFS에 0으로 채운 10 GiB</td><td class="num">10,812,915,712</td><td class="num">20,624</td></tr>
+<tr><td>1 MiB마다 4 KiB씩 쓰기</td><td class="num">5,368,709,120</td><td class="num">10,240</td></tr>
+</tbody>
+</table></div>
+<p class="cap">지표 값과 블록 수(2026-12-06 14시대 UTC)</p>
+<p>무작위 데이터를 쓴 볼륨으로 스냅샷을 만들었을 때 스냅샷의 <code>FullSnapshotSizeInBytes</code>도 10,812,915,712바이트로 지표 값과 같았습니다.</p>
+<p>ext4 볼륨은 아이노드가 6,553,600개이고 아이노드 하나가 256바이트여서 아이노드 테이블이 1.56 GiB입니다. 여기에 저널 512 MiB를 더하면 2.06 GiB로 지표 값에 가깝습니다. 마운트한 뒤 커널이 이 영역을 0으로 채운 것으로 추정하며 <code>mkfs.ext4</code>의 옵션을 바꿔 확인하지는 않았습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><h2>2. TRIM 전까지 내려가지 않는 삭제</h2><p class="lede">파일을 지워도 사용량은 그대로였고 TRIM이 볼륨에 도착한 다음 시간대부터 내려갔습니다.</p></header><div class="prose">
+<p>파일 시스템은 파일을 지울 때 자기 메타데이터만 고치고 볼륨에는 알리지 않습니다. EBS가 보기에 그 블록은 여전히 기록된 블록입니다. 지운 공간을 볼륨에 알리는 방법은 두 가지입니다. <code>fstrim</code> 명령은 파일 시스템의 빈 공간을 한꺼번에 알리고 <code>discard</code> 마운트 옵션은 파일을 지울 때마다 알립니다. 10 GiB를 쓰고 지운 볼륨마다 방법을 다르게 해서 시간대별 사용량을 비교했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>상황</th><th>TRIM 시각</th><th>지운 뒤 df</th><th>14시대</th><th>15시대</th><th>16시대</th></tr>
+</thead>
+<tbody>
+<tr><td>삭제만 하고 TRIM은 보내지 않음</td><td>없음</td><td class="num">0.729</td><td class="num">10.070</td><td class="num">10.070</td><td class="num">10.070</td></tr>
+<tr><td>삭제 2초 뒤 <code>fstrim</code></td><td>14:45</td><td class="num">0.729</td><td class="num">3.589</td><td class="num">0.070</td><td class="num">0.070</td></tr>
+<tr><td><code>discard</code> 옵션으로 마운트하고 삭제</td><td>14:48</td><td class="num">0.729</td><td class="num">7.496</td><td class="num">0.071</td><td class="num">0.071</td></tr>
+<tr><td>512 KiB 블록마다 절반만 TRIM, 파일 시스템 없음</td><td>14:48에 절반, 15:00에 나머지</td><td>해당 없음</td><td class="num">10.000</td><td class="num">10.000</td><td class="num">0</td></tr>
+<tr><td>루트 볼륨, 삭제 14분 뒤 <code>fstrim</code></td><td>15:00</td><td class="num">2.221</td><td class="num">12.209</td><td class="num">12.209</td><td class="num">2.063</td></tr>
+<tr><td>1 TiB 볼륨, 600 GiB 파일을 300 GiB로 줄이고 <code>fstrim</code></td><td>15:34</td><td class="num">307.168</td><td>341.213(쓰는 중)</td><td class="num">600.508</td><td class="num">300.508</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> 삭제와 TRIM 상황별 시간대 사용량(GiB, <code>VolumeConsumedBytes</code>의 시간대 값, UTC, 2026-12-06)</p>
+<p>삭제만 한 볼륨은 <code>df</code>가 0.729 GiB로 내려간 뒤에도 세 시간대 내내 10.070 GiB로 집계됐습니다. TRIM을 보낸 볼륨은 다음 시간대에 파일 시스템 메타데이터만 남은 값으로 내려갔습니다. 1 TiB 볼륨도 파일을 절반으로 줄이고 <code>fstrim</code>을 실행한 다음 시간대에 그만큼 내려갔습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ebs-adaptive-volumes-assets/fig03-peak.png" alt="루트 볼륨의 세 시간대를 한 시간 축에 그린 그림. 14:44에 쓴 10 GiB 파일을 14:46에 지우자 df는 2.2 GiB로 내려갔지만 EBS 사용량은 15:00:31의 fstrim까지 12.2 GiB로 유지됐습니다. 시간대 값은 14시대와 15시대가 12.209 GiB이고 16시대가 2.063 GiB입니다. 오른쪽은 100 MiB/s로 12 GiB를 쓰자마자 TRIM한 7회의 결과로 TRIM하기 7초에서 58초 전까지 쓴 6.6 GiB에서 11.4 GiB가 그 시간대 값에 남았습니다. 쓰고 지운 뒤 TRIM한 10 GiB 2회는 3.5 GiB와 7.4 GiB가 남았고 XFS에서 삭제 직후에 실행한 fstrim은 4회 모두 지운 2 GiB를 빼고 TRIM했습니다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 3.</b> 삭제와 TRIM에 따른 시간대별 사용량</figcaption></figure>
+<p>TRIM은 그 시간대의 값을 낮추지 못했습니다. 루트 볼륨은 15시가 되고 31초 뒤에 <code>fstrim</code>을 실행했는데 15시대 값은 12.209 GiB 그대로였습니다. 시간대 값은 그 시간의 최대 사용량이고 AWS 문서에 따르면 요금도 시간대의 최대 사용량으로 계산합니다. 금방 지울 데이터도 그래서 요금에 남습니다. 쓰자마자 TRIM한 데이터는 9회 모두 쓴 양의 3분의 1 이상이 그 시간대 값에 집계됐습니다.</p>
+<p>삭제 직후에 실행한 <code>fstrim</code>은 방금 지운 파일을 놓쳤습니다. XFS 볼륨에서 <code>rm</code>과 <code>sync</code>에 이어 곧바로 실행한 <code>fstrim</code>은 4회 모두 지운 파일의 공간을 빼고 TRIM했고 3초 뒤에 실행한 <code>fstrim</code>은 전부 TRIM했습니다. XFS가 지운 파일의 블록을 <code>rm</code>이 끝난 뒤에 해제하기 때문으로 추정합니다. 이 순서로 지운 XFS 볼륨 5개 가운데 4개는 다음 시간대에도 사용량이 내려가지 않았고 <code>fstrim</code>을 한 번 더 실행한 뒤에야 내려갔습니다. 정리 스크립트에서 삭제와 <code>fstrim</code>을 이어 실행하면 지운 공간이 다음 <code>fstrim</code>까지 요금에 남습니다.</p>
+<p>512 KiB 블록의 절반만 TRIM한 볼륨은 사용량이 줄지 않았고 나머지 절반까지 TRIM한 뒤에 0이 됐습니다. 블록 전체가 TRIM되어야 사용량에서 빠집니다. 빈 공간이 작은 조각으로 흩어진 파일 시스템은 <code>fstrim</code>을 실행해도 <code>df</code>만큼 내려가지 않을 수 있습니다.</p>
+<p>TRIM은 누군가 실행해야 합니다. Amazon Linux 2023에는 <code>fstrim</code>을 실행하는 타이머가 활성화되어 있지만 주기가 일주일이고 타이머가 실행 시각을 최대 6일까지 무작위로 늦춥니다. 기본 설정 그대로면 지운 공간이 일주일 넘게 사용량에 남을 수 있습니다. 삭제가 잦은 볼륨은 타이머 주기를 줄이는 편이 맞습니다. AWS 문서는 삭제할 때마다 TRIM을 보내는 <code>discard</code> 옵션보다 주기적인 <code>fstrim</code>을 권장합니다.</p>
+<details class="more"><summary><span>명령과 출력: 삭제와 TRIM</span></summary><div class="more-body prose">
+<p>삭제만 한 볼륨입니다. 파일 시스템의 사용량은 바로 내려갔고 볼륨이 받은 TRIM은 0회입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ rm -f /mnt/s06/data; sync
+$ df -B1 --output=used /mnt/s06        # 782983168 (0.729 GiB)
+$ nvme amzn stats /dev/nvme13n1 | grep -i trim
+Trim Operations: 0</code></pre></div>
+<p>삭제한 뒤 <code>fstrim</code>을 실행한 볼륨입니다. 100 GiB 파일 시스템의 빈 공간 전체를 한 번에 알렸고 볼륨은 TRIM 32회로 받았습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ rm -f /mnt/s07/data; sync
+$ fstrim -v /mnt/s07
+/mnt/s07: 100 GiB (107374182400 bytes) trimmed
+fstrim rc=0 elapsed: 0.02 s
+Trim Operations: 32</code></pre></div>
+<p><code>discard</code> 옵션으로 마운트한 볼륨은 <code>fstrim</code> 없이 삭제만으로 TRIM이 전달됐습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ mount -o discard /dev/nvme7n1 /mnt/s08
+$ rm -f /mnt/s08/data; sync
+$ nvme amzn stats /dev/nvme7n1 | grep -i trim     # 22초 뒤
+Trim Operations: 3</code></pre></div>
+<p>512 KiB 블록의 절반만 TRIM한 방법입니다. 파일 시스템 없이 장치에 10 GiB를 쓴 뒤 256 KiB를 TRIM하고 256 KiB를 건너뛰는 것을 되풀이했습니다. 다음 시간대에는 시작 위치를 256 KiB로 옮겨 남은 절반을 같은 방법으로 TRIM했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ fio --name=ht --filename=/dev/nvme12n1 --offset=0k --size=10g --rw=trim:256k --bs=256k \
+      --ioengine=libaio --direct=1 --iodepth=8
+fio trim: 20480 I/Os, 5120.0 MiB trimmed, 16.7 s
+Trim Operations: 20480
+
+$ fio --name=ht --filename=/dev/nvme12n1 --offset=256k --size=10g --rw=trim:256k --bs=256k \
+      --ioengine=libaio --direct=1 --iodepth=64
+fio trim: 20480 I/Os, 5120.0 MiB trimmed, 17.7 s, 1155 trims/s
+Trim Operations: 40960</code></pre></div>
+<p>루트 볼륨의 10 GiB 파일은 계획에 없던 것입니다. 데이터 볼륨을 마운트하기 전에 쓰기 명령이 먼저 실행되어 파일이 루트 볼륨에 생겼습니다. 이 파일을 지우고 14분 뒤에 <code>fstrim</code>을 실행해 루트 볼륨의 상황으로 사용했고 그 뒤로는 마운트 지점이 아니면 쓰지 않도록 스크립트를 고쳤습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 2026-12-06T14:46:40Z 파일 삭제 전
+root df used: 13094739968 bytes (12.195 GiB)
+# 2026-12-06T15:00:31Z 삭제 14분 뒤
+root df used: 2384551936 bytes (2.221 GiB)
+$ fstrim -v /
+/: 30 GiB (32200699904 bytes) trimmed
+Trim Operations: 8</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Amazon Linux 2023의 fstrim 타이머와 주기 변경</span></summary><div class="more-body prose">
+<p>시험에 사용한 Amazon Linux 2023.12에는 <code>fstrim.timer</code>가 활성화되어 있고 주기는 일주일입니다. Amazon Linux가 넣어 둔 drop-in 파일이 실행 시각에 최대 6일의 무작위 지연을 붙여서 인스턴스를 시작한 날 기준으로 다음 실행이 닷새 뒤로 잡혀 있었습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ systemctl is-enabled fstrim.timer
+enabled
+$ systemctl list-timers fstrim.timer --no-pager
+NEXT                        LEFT        LAST PASSED UNIT         ACTIVATES
+Fri 2026-12-11 03:30:57 UTC 4 days left -    -      fstrim.timer fstrim.service
+$ systemctl cat fstrim.timer
+# /usr/lib/systemd/system/fstrim.timer
+[Timer]
+OnCalendar=weekly
+AccuracySec=1h
+Persistent=true
+RandomizedDelaySec=6000
+
+# /usr/lib/systemd/system/fstrim.timer.d/99-amazon-fstrim-schedule.conf
+[Timer]
+# Amazon Linux fstrim scheduling
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=6d
+AccuracySec=1h
+$ systemctl cat fstrim.service | grep ExecStart
+ExecStart=/usr/sbin/fstrim --listed-in /etc/fstab:/proc/self/mountinfo --verbose --quiet-unsupported</code></pre></div>
+<p>출력에서 <code>[Unit]</code>과 <code>[Install]</code> 부분, 주석 일부는 줄였습니다. 주기를 줄이려면 타이머에 drop-in 파일을 하나 더 둡니다. 아래는 매일 실행하도록 바꾸는 예이고 이번 시험에서는 적용하지 않았습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ sudo systemctl edit fstrim.timer
+[Timer]
+OnCalendar=
+OnCalendar=daily
+RandomizedDelaySec=1h
+
+$ sudo systemctl restart fstrim.timer</code></pre></div>
+</div></details>
+<details class="more"><summary><span>명령과 출력: 삭제 직후의 fstrim</span></summary><div class="more-body prose">
+<p>16시대에 XFS 볼륨에서 파일을 쓰고 <code>rm</code>, <code>sync</code>, <code>fstrim</code>을 한 스크립트에서 이어 실행했는데 쓴 양이 그 시간대 값에 전부 남은 볼륨이 있었습니다. 원인을 가리려고 17시대에 <code>fstrim</code>이 버린 양을 장치 통계로 확인했습니다. <code>/sys/block/&lt;장치&gt;/stat</code>의 열네 번째 값이 버린 섹터 수이고 섹터 하나는 512바이트입니다. XFS는 <code>fstrim</code>을 실행할 때마다 빈 공간 전체를 TRIM하므로 첫 <code>fstrim</code>이 지운 파일을 놓치면 이어 실행한 둘째 <code>fstrim</code>보다 파일 크기만큼 적게 버립니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># A: 삭제 직후
+$ rm -f /mnt/s14/race; sync
+$ fstrim /mnt/s14          # first
+$ fstrim /mnt/s14          # second
+
+# B: 3초 뒤
+$ rm -f /mnt/s14/race; sync; sleep 3
+$ fstrim /mnt/s14          # first
+$ fstrim /mnt/s14          # second
+
+$ awk '{print $14*512}' /sys/block/nvme2n1/stat      # fstrim 앞뒤로 읽어 차이를 계산
+
+rep 1 A  rm 17:38:29.056  fstrim 17:38:29.060  first fstrim 721.499 GiB  second fstrim 723.499 GiB  difference 2.000 GiB
+rep 1 B  rm 17:38:34.293  fstrim 17:38:37.298  first fstrim 723.499 GiB  second fstrim 723.499 GiB  difference 0.000 GiB
+rep 2 A  rm 17:38:42.508  fstrim 17:38:42.512  first fstrim 721.499 GiB  second fstrim 723.499 GiB  difference 2.000 GiB
+rep 2 B  rm 17:38:47.783  fstrim 17:38:50.788  first fstrim 723.499 GiB  second fstrim 723.499 GiB  difference 0.000 GiB
+rep 3 A  rm 17:38:56.039  fstrim 17:38:56.042  first fstrim 721.499 GiB  second fstrim 723.499 GiB  difference 2.000 GiB
+rep 3 B  rm 17:39:01.296  fstrim 17:39:04.301  first fstrim 723.499 GiB  second fstrim 723.499 GiB  difference 0.000 GiB
+rep 4 A  rm 17:39:09.516  fstrim 17:39:09.520  first fstrim 721.499 GiB  second fstrim 723.499 GiB  difference 2.000 GiB
+rep 4 B  rm 17:39:14.768  fstrim 17:39:17.774  first fstrim 723.499 GiB  second fstrim 723.499 GiB  difference 0.000 GiB
+df used 307.168 GiB, avail 716.332 GiB</code></pre></div>
+<p>1 TiB XFS 볼륨에 2 GiB 파일을 쓰고 지우는 것을 방식마다 4회 반복한 결과입니다. 출력의 시각에서 날짜는 줄였습니다. 삭제 4ms 뒤에 실행한 <code>fstrim</code>은 4회 모두 2 GiB를 덜 버렸고 3초 뒤에 실행한 <code>fstrim</code>은 둘째와 같은 양을 버렸습니다. 14시대에도 삭제 직후에 조회한 <code>df</code>가 지우기 전 값 그대로였던 볼륨이 있었습니다.</p>
+<p>ext4 볼륨에서 1 GiB 파일로 같은 확인을 했을 때는 삭제 직후의 <code>fstrim</code>도 지운 파일이 있던 영역을 TRIM했습니다. ext4는 이미 TRIM한 블록 그룹을 건너뛰므로 둘째 <code>fstrim</code>은 버린 양이 0입니다. 마운트한 뒤의 첫 <code>fstrim</code>은 빈 공간 전체를 TRIM하므로 그 회차와 출력의 차이 열은 뺐습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>rep 1 B  rm 17:44:33.328  fstrim 17:44:36.334  first fstrim 1.121 GiB  second fstrim 0.000 GiB
+rep 2 A  rm 17:44:45.984  fstrim 17:44:45.988  first fstrim 1.121 GiB  second fstrim 0.000 GiB
+rep 2 B  rm 17:44:55.637  fstrim 17:44:58.642  first fstrim 1.121 GiB  second fstrim 0.000 GiB
+rep 3 A  rm 17:45:08.317  fstrim 17:45:08.322  first fstrim 1.125 GiB  second fstrim 0.000 GiB
+rep 3 B  rm 17:45:18.021  fstrim 17:45:21.026  first fstrim 1.121 GiB  second fstrim 0.000 GiB</code></pre></div>
+<p>16시대에 <code>rm</code>, <code>sync</code>, <code>fstrim</code>을 이어 실행한 XFS 볼륨의 시간대 값입니다. 17:40에 이 볼륨들에 <code>fstrim</code>을 한 번 더 실행했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>볼륨과 16시대에 쓴 양</th><th>15시대</th><th>16시대</th><th>17시대</th><th>18시대</th></tr>
+</thead>
+<tbody>
+<tr><td>무작위 10 GiB가 있던 볼륨, 4 GiB</td><td class="num">10.070</td><td class="num">14.070</td><td class="num">14.070</td><td class="num">10.070</td></tr>
+<tr><td>gp3에서 변환한 볼륨, 12 GiB</td><td class="num">10.071</td><td class="num">17.070</td><td class="num">17.070</td><td class="num">5.070</td></tr>
+<tr><td>io2a 볼륨, 12 GiB</td><td class="num">10.071</td><td class="num">17.070</td><td class="num">17.070</td><td class="num">5.070</td></tr>
+<tr><td>XFS만 만든 볼륨, 6 GiB를 쓰고 90초 뒤 삭제</td><td class="num">0.102</td><td class="num">6.102</td><td class="num">6.102</td><td class="num">0.102</td></tr>
+<tr><td>0으로 채운 10 GiB가 있던 볼륨, 12 GiB</td><td class="num">10.070</td><td class="num">20.599</td><td class="num">10.070</td><td class="num">10.070</td></tr>
+</tbody>
+</table></div>
+<p class="cap">삭제 직후에 fstrim을 실행한 XFS 볼륨의 시간대 사용량(GiB, UTC, 2026-12-06)</p>
+<p>다섯 볼륨 가운데 네 볼륨은 17시대에도 16시대 값 그대로였습니다. 0으로 채운 파일이 있던 볼륨은 16시대의 <code>fstrim</code>이 파일을 포함해서 17시대에 원래 값으로 돌아왔습니다. gp3에서 변환한 볼륨과 io2a 볼륨은 15시대에 5 GiB 파일 하나를 TRIM한 뒤여서 시험 파일이 없을 때의 사용량이 18시대 값인 5.070 GiB입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ fstrim -v /mnt/s04
+/mnt/s04: 100 GiB (107374182400 bytes) trimmed
+2026-12-06T17:40:02.052Z /mnt/s04  discarded 89.937 GiB  df used 10.729 GiB  avail 89.208 GiB</code></pre></div>
+<p>시험한 환경은 커널 6.18.65, xfsprogs 6.12.0이고 마운트 옵션은 기본값입니다. XFS가 지운 파일의 블록을 나중에 해제한다는 원인은 추정이며 커널을 추적해 확인하지는 않았습니다.</p>
+</div></details>
+<details class="more"><summary><span>쓰자마자 TRIM한 데이터의 집계</span></summary><div class="more-body prose">
+<p>일정한 속도로 쓰고 곧바로 TRIM했을 때 그 시간대 값에 얼마가 남는지 확인했습니다. 집계된 양은 그 시간대 값에서 볼륨의 원래 사용량을 뺀 값입니다. 쓰기 속도가 일정하므로 집계된 양을 속도로 나누면 쓰기를 시작하고 몇 초까지 쓴 양이 집계됐는지 알 수 있습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ fio --name=ramp --filename=/dev/nvme8n1 --offset=0g --size=12g --rw=write --bs=1M --direct=1 \
+      --ioengine=libaio --iodepth=4 --rate=100m --refill_buffers
+$ blkdiscard -o 0 -l 12884901888 /dev/nvme8n1
+
+2026-12-06T17:41:00.200Z write start
+fio: 12582912 KiB written, 102402 KiB/s, runtime 122.877 s
+2026-12-06T17:43:03.548Z write end
+2026-12-06T17:43:03.581Z blkdiscard done
+Trim Operations: 4</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>볼륨과 TRIM 방법</th><th>쓴 양</th><th>쓰기 시간</th><th>집계된 양</th><th>쓴 양 대비</th><th>집계되지 않은 분량</th></tr>
+</thead>
+<tbody>
+<tr><td>ext4 볼륨, 삭제 직후 <code>fstrim</code>, 16시대</td><td>12 GiB</td><td>123초</td><td>11.440 GiB</td><td>95.3%</td><td>마지막 6.9초</td></tr>
+<tr><td>XFS 볼륨, 삭제 직후 <code>fstrim</code>, 16시대</td><td>12 GiB</td><td>123초</td><td>10.528 GiB</td><td>87.7%</td><td>마지막 15.6초</td></tr>
+<tr><td>1 MiB마다 4 KiB씩 쓴 볼륨, <code>blkdiscard</code>, 16시대</td><td>12 GiB</td><td>123초</td><td>6.631 GiB</td><td>55.3%</td><td>마지막 55.5초</td></tr>
+<tr><td>1 MiB마다 4 KiB씩 쓴 볼륨, <code>blkdiscard</code>, 17시대</td><td>12 GiB</td><td>123초</td><td>9.490 GiB</td><td>79.1%</td><td>마지막 26.2초</td></tr>
+<tr><td>절반 TRIM을 시험한 볼륨, <code>blkdiscard</code>, 17시대</td><td>12 GiB</td><td>123초</td><td>6.559 GiB</td><td>54.7%</td><td>마지막 56.2초</td></tr>
+<tr><td>성능 비교에 사용한 볼륨, <code>blkdiscard</code>, 17시대</td><td>12 GiB</td><td>123초</td><td>8.031 GiB</td><td>66.9%</td><td>마지막 41.2초</td></tr>
+<tr><td>XFS 볼륨, 삭제 3초 뒤 <code>fstrim</code>, 17시대</td><td>12 GiB</td><td>123초</td><td>6.642 GiB</td><td>55.4%</td><td>마지막 58.4초</td></tr>
+</tbody>
+</table></div>
+<p class="cap">쓰자마자 TRIM한 회차별 집계(100 GiB gp3a, UTC, 2026-12-06, 회차마다 1회)</p>
+<p>집계되지 않은 분량은 7회 모두 TRIM 직전 60초 안이었습니다. 같은 볼륨에서 두 번 실행한 회차는 마지막으로 집계된 시각이 16:02:51과 17:42:52로 분 안에서 거의 같은 초였습니다. EBS가 볼륨마다 1분에 한 번쯤 사용량을 확인하고 그 가운데 가장 큰 값을 시간대 값으로 삼는다고 보면 맞는 결과입니다. 이 해석은 추정이고 AWS 문서에는 집계 주기가 나와 있지 않습니다.</p>
+<p>표 2에서 삭제 뒤 곧바로 TRIM을 받은 두 볼륨도 쓴 양의 35%와 74%가 그 시간대 값에 남았습니다. XFS에서 삭제 직후의 <code>fstrim</code>이 파일을 놓친 회차는 쓴 양 전부가 집계되므로 이 표에서 뺐습니다.</p>
+</div></details>
+<details class="more"><summary><span>지표가 나오는 시각과 조회 단위</span></summary><div class="more-body prose">
+<p><code>VolumeConsumedBytes</code>는 시간대가 끝난 뒤에 나옵니다. 1분마다 조회해 볼륨마다 값이 처음 나타난 시각을 기록했습니다. 어느 시간대나 시간대가 끝나고 31분에서 32분 뒤였습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>시간대</th><th>처음 나타난 볼륨</th><th>마지막으로 나타난 볼륨</th></tr>
+</thead>
+<tbody>
+<tr><td>14시대</td><td>15:30:47</td><td>15:31:58</td></tr>
+<tr><td>15시대</td><td>16:31:06</td><td>16:32:17</td></tr>
+<tr><td>16시대</td><td>17:31:02</td><td>17:32:13</td></tr>
+<tr><td>17시대</td><td>18:30:59</td><td>18:32:09</td></tr>
+<tr><td>18시대</td><td>19:31:09</td><td>19:32:18</td></tr>
+</tbody>
+</table></div>
+<p class="cap">시간대 값이 처음 조회된 시각(UTC, 2026-12-06)</p>
+<p>값은 시간대마다 하나이고 Maximum과 Minimum이 같았습니다. 기간을 60초나 300초로 바꿔 조회해도 시간대마다 값 하나만 나왔습니다. 삭제만 한 볼륨의 조회 결과입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ aws cloudwatch get-metric-statistics --namespace AWS/EBS --metric-name VolumeConsumedBytes \
+      --dimensions Name=VolumeId,Value=&lt;볼륨 ID&gt; --start-time 2026-12-06T14:00:00Z \
+      --end-time 2026-12-06T19:00:00Z --period 3600 --statistics Maximum Minimum \
+      --query 'sort_by(Datapoints,&amp;Timestamp)[].[Timestamp,Maximum,Minimum]' --output text
+2026-12-06T14:00:00+00:00	10812915712.0	10812915712.0
+2026-12-06T15:00:00+00:00	10812915712.0	10812915712.0
+2026-12-06T16:00:00+00:00	10812915712.0	10812915712.0
+2026-12-06T17:00:00+00:00	10812915712.0	10812915712.0
+2026-12-06T18:00:00+00:00	10812915712.0	10812915712.0</code></pre></div>
+<p>사용량을 낮춘 효과를 지표로 확인하려면 TRIM을 실행한 시간대의 다음 시간대가 끝나고 30분쯤 더 기다려야 합니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><h2>3. 변환 뒤 다시 연결해야 전달되는 TRIM</h2><p class="lede">연결된 gp3 볼륨은 마운트한 채 gp3a로 바뀌었지만 TRIM은 볼륨을 분리했다가 다시 연결한 뒤에야 전달됐습니다.</p></header><div class="prose">
+<p>운영 중인 gp3 볼륨은 Elastic Volumes(볼륨을 연결한 채 크기, 성능, 유형을 바꾸는 기능)로 유형만 바꿔 gp3a로 옮깁니다. 5 GiB 파일 두 개를 쓰고 하나를 지운 gp3 볼륨을 XFS로 마운트한 채 변환했습니다. 변환하는 동안 볼륨은 마운트된 상태 그대로였고 완료된 뒤 유형은 gp3a로 표시됐습니다. 그런데 변환이 끝난 직후의 <code>fstrim</code>은 gp3였을 때와 같은 오류로 실패했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>시점</th><th>유형</th><th>TrimOnAttach</th><th>TrimState</th><th>장치의 폐기 단위</th><th>fstrim</th></tr>
+</thead>
+<tbody>
+<tr><td>변환 전</td><td>gp3</td><td>disabled</td><td>disabled</td><td>0B</td><td>실패</td></tr>
+<tr><td>변환 완료 직후</td><td>gp3a</td><td>enabled</td><td>disabled</td><td>0B</td><td>실패</td></tr>
+<tr><td>분리했다가 다시 연결한 뒤</td><td>gp3a</td><td>enabled</td><td>enabled</td><td>4K</td><td>성공</td></tr>
+<tr><td>변환 뒤 인스턴스를 중지했다가 시작(다른 볼륨)</td><td>gp3a</td><td>enabled</td><td>disabled</td><td>0B</td><td>파일 시스템 없는 볼륨</td></tr>
+<tr><td>gp3a에서 gp3로 되돌린 뒤(다른 볼륨)</td><td>gp3</td><td>enabled</td><td>enabled</td><td>4K</td><td>성공</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> 유형을 바꾼 볼륨의 TRIM 설정과 상태(EC2 API와 <code>lsblk</code>로 확인, 2026-12-06)</p>
+<p>EC2 API는 TRIM에 관한 값을 두 개 보여 줍니다. <code>TrimOnAttach</code>는 볼륨의 설정이고 다음에 연결할 때 TRIM을 지원할지를 정합니다. <code>TrimState</code>는 지금 맺어진 연결의 상태이고 연결이 유지되는 동안 바뀌지 않습니다. 변환은 앞의 값만 <code>enabled</code>로 바꾸므로 연결을 새로 맺기 전까지 운영 체제는 이 볼륨을 TRIM을 받지 않는 장치로 봅니다. AWS 문서도 gp3나 io2에서 변환한 볼륨은 한 번 분리했다가 다시 연결해야 한다고 안내합니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ebs-adaptive-volumes-assets/fig04-convert.png" alt="gp3에서 gp3a로 바꾼 볼륨의 세 가지 상태. 변환 전에는 유형 gp3, TrimOnAttach와 TrimState 모두 disabled, 장치의 폐기 단위 0B이고 fstrim이 실패합니다. 마운트한 채 유형을 변환하면 유형은 gp3a, TrimOnAttach는 enabled가 되지만 TrimState는 disabled, 폐기 단위는 0B 그대로여서 fstrim이 실패합니다. 볼륨을 분리했다가 다시 연결하면 TrimState가 enabled, 폐기 단위가 4K로 바뀌고 fstrim이 성공합니다. 아래에는 인스턴스 중지 후 시작으로는 바뀌지 않는다는 것, 두 설정의 차이, gp3로 되돌린 볼륨의 상태가 있습니다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 4.</b> gp3에서 gp3a로 변환한 볼륨의 TRIM 상태 변화</figcaption></figure>
+<p>볼륨을 언마운트하고 분리했다가 다시 연결하니 <code>TrimState</code>가 <code>enabled</code>로 바뀌었고 <code>fstrim</code>이 성공했습니다. 인스턴스를 중지했다가 시작하는 것으로는 바뀌지 않았습니다. 변환만 한 다른 볼륨을 연결한 채 인스턴스를 중지하고 시작했는데 <code>TrimState</code>는 <code>disabled</code> 그대로였습니다. 루트 볼륨은 실행 중인 인스턴스에서 분리할 수 없으므로 인스턴스를 중지한 상태에서 분리와 재연결을 해야 합니다. 루트 볼륨의 이 절차는 직접 실행하지 않았습니다.</p>
+<p>다시 연결하기 전까지는 요금 체계만 gp3a로 바뀐 상태입니다. gp3 볼륨은 TRIM을 받지 않으므로 그동안 지운 파일의 블록이 모두 사용량에 남아 있습니다. 이 볼륨도 파일 하나를 지운 뒤였지만 변환 전과 변환 직후의 사용량은 10.071 GiB로 같았고 다시 연결해 <code>fstrim</code>을 실행한 뒤에야 5.070 GiB로 내려갔습니다. 변환 뒤의 첫 <code>fstrim</code>은 gp3로 운영하는 동안 지운 공간을 한꺼번에 돌려주는 작업입니다.</p>
+<p>다른 전환도 확인했습니다. gp3a를 gp3로 되돌린 볼륨은 TRIM 설정이 그대로 남아 gp3에서도 <code>fstrim</code>이 성공했습니다. io2a 볼륨은 gp3a와 같은 방식으로 사용량이 집계됐고 TRIM 뒤에 내려갔습니다. 스냅샷에서 복원한 gp3a 볼륨은 연결하지 않았는데도 만든 시간대부터 스냅샷의 데이터 양인 10.070 GiB로 집계됐습니다. 볼륨 수정은 볼륨마다 24시간에 네 번까지여서 유형 변환과 크기 변경, 성능 변경을 이어서 할 때는 횟수를 미리 따져 둬야 합니다.</p>
+<details class="more"><summary><span>명령과 출력: 변환, fstrim 실패, 분리와 재연결</span></summary><div class="more-body prose">
+<p>변환 전 상태와 변환 명령, 진행 상태입니다. 볼륨은 XFS로 마운트한 채였습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 2026-12-06T15:00:30Z 변환 전
+{"Type":"gp3","Size":100,"Iops":3000,"Thr":125,"TrimOnAttach":"disabled","TrimState":"disabled"}
+
+$ aws ec2 modify-volume --volume-id &lt;볼륨 ID&gt; --volume-type gp3a
+$ aws ec2 describe-volumes-modifications --volume-ids &lt;볼륨 ID&gt;
+2026-12-06T15:00:33Z  modifying   0    gp3 -&gt; gp3a
+2026-12-06T15:00:36Z  optimizing  0
+2026-12-06T15:04:15Z  optimizing  57
+2026-12-06T15:05:41Z  optimizing  82
+2026-12-06T15:10:48Z  completed   100
+
+# 2026-12-06T15:10:48Z 변환 완료 뒤
+{"Type":"gp3a","Size":100,"Iops":3000,"Thr":125,"TrimOnAttach":"enabled","TrimState":"disabled"}</code></pre></div>
+<p>변환이 끝난 직후의 <code>fstrim</code>입니다. 변환 전 gp3였을 때와 같은 오류입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ fstrim -v /mnt/s11
+fstrim: /mnt/s11: the discard operation is not supported
+$ lsblk -d -o NAME,SIZE,DISC-GRAN,DISC-MAX /dev/nvme10n1
+NAME      SIZE DISC-GRAN DISC-MAX
+nvme10n1  100G        0B       0B</code></pre></div>
+<p>언마운트하고 볼륨을 분리했다가 같은 장치 이름으로 다시 연결했습니다. 분리 요청부터 연결 완료까지 21초가 걸렸습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ umount /mnt/s11
+$ aws ec2 detach-volume --volume-id &lt;볼륨 ID&gt;                 # 15:10:57
+$ aws ec2 wait volume-available --volume-ids &lt;볼륨 ID&gt;        # 15:11:14
+$ aws ec2 attach-volume --volume-id &lt;볼륨 ID&gt; --instance-id &lt;인스턴스 ID&gt; --device /dev/sdo
+# 2026-12-06T15:11:18Z 연결 완료
+{"Type":"gp3a","Size":100,"Iops":3000,"Thr":125,"TrimOnAttach":"enabled","TrimState":"enabled"}
+
+$ lsblk -d -o NAME,SIZE,DISC-GRAN,DISC-MAX /dev/nvme10n1
+NAME      SIZE DISC-GRAN DISC-MAX
+nvme10n1  100G        4K       2T
+$ mount /dev/nvme10n1 /mnt/s11
+$ fstrim -v /mnt/s11
+/mnt/s11: 100 GiB (107374182400 bytes) trimmed
+fstrim rc=0 elapsed: 0.02 s
+Trim Operations: 31</code></pre></div>
+</div></details>
+<details class="more"><summary><span>명령과 출력: 인스턴스 중지와 시작, gp3로 되돌리기</span></summary><div class="more-body prose">
+<p>성능 비교에 사용한 gp3 볼륨을 gp3a로 변환한 뒤 볼륨을 연결한 채 인스턴스를 중지했다가 시작했습니다. 중지한 동안에도 시작한 뒤에도 <code>TrimState</code>는 <code>disabled</code>였고 운영 체제가 본 폐기 단위도 0B였습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 2026-12-06T15:52:08Z 변환 완료 뒤
+{"Type":"gp3a","TrimOnAttach":"enabled","TrimState":"disabled","Att":"attached"}
+
+$ aws ec2 stop-instances --instance-ids &lt;인스턴스 ID&gt;          # 15:52:11
+# 2026-12-06T15:52:43Z stopped
+{"Type":"gp3a","TrimOnAttach":"enabled","TrimState":"disabled","Att":"attached"}
+$ aws ec2 start-instances --instance-ids &lt;인스턴스 ID&gt;         # 15:52:44
+# 2026-12-06T15:53:01Z running
+{"Type":"gp3a","TrimOnAttach":"enabled","TrimState":"disabled","Att":"attached"}
+
+$ lsblk -d -o NAME,SIZE,DISC-GRAN,DISC-MAX /dev/nvme3n1
+NAME     SIZE DISC-GRAN DISC-MAX
+nvme3n1  100G        0B       0B</code></pre></div>
+<p>gp3a 볼륨을 마운트한 채 gp3로 되돌렸습니다. 유형은 요청 몇 초 뒤에 gp3로 표시됐고 두 TRIM 값은 <code>enabled</code>로 남았습니다. 되돌린 gp3 볼륨에서 <code>fstrim</code>이 성공했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 2026-12-06T16:00:02Z 되돌리기 전
+{"Type":"gp3a","TrimOnAttach":"enabled","TrimState":"enabled","Att":"attached"}
+$ aws ec2 modify-volume --volume-id &lt;볼륨 ID&gt; --volume-type gp3
+# 2026-12-06T16:00:09Z 요청 몇 초 뒤
+{"Type":"gp3","TrimOnAttach":"enabled","TrimState":"enabled","Att":"attached"}
+2026-12-06T16:00:10Z  optimizing  5
+2026-12-06T16:01:39Z  completed   100
+
+$ fstrim -v /mnt/s07
+/mnt/s07: 100 GiB (107374182400 bytes) trimmed
+fstrim rc=0 elapsed: 0.03 s
+$ lsblk -d -o NAME,SIZE,DISC-GRAN,DISC-MAX /dev/nvme4n1
+NAME     SIZE DISC-GRAN DISC-MAX
+nvme4n1  100G        4K       2T</code></pre></div>
+<p>TRIM 설정은 <code>modify-volume</code>의 <code>--trim-on-attach</code> 옵션으로 따로 바꿀 수 있고 이 값도 볼륨을 다시 연결할 때 적용됩니다. 이 옵션은 실행해 보지 않았습니다.</p>
+</div></details>
+<details class="more"><summary><span>전환 상황별 시간대 사용량</span></summary><div class="more-body prose">
+<p>이 장에서 다룬 볼륨의 <code>VolumeConsumedBytes</code> 시간대 값입니다. 표의 위 세 볼륨은 16시대에 쓰자마자 TRIM하는 시험에도 사용했습니다. 삭제 직후의 <code>fstrim</code>이 시험 파일을 놓쳐서 16시대와 17시대 값에는 그 파일이 들어 있고 <code>fstrim</code>을 한 번 더 실행한 다음인 18시대 값에는 들어 있지 않습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>볼륨과 실행한 일</th><th>14시대</th><th>15시대</th><th>16시대</th><th>17시대</th><th>18시대</th></tr>
+</thead>
+<tbody>
+<tr><td>gp3에서 변환한 볼륨, 15시대에 다시 연결하고 <code>fstrim</code></td><td class="num">10.071</td><td class="num">10.071</td><td class="num">17.070</td><td class="num">17.070</td><td class="num">5.070</td></tr>
+<tr><td>io2a 볼륨, 15시대에 파일 하나를 지우고 <code>fstrim</code></td><td class="num">10.071</td><td class="num">10.071</td><td class="num">17.070</td><td class="num">17.070</td><td class="num">5.070</td></tr>
+<tr><td>15시대에 100 GiB에서 500 GiB로 늘린 볼륨</td><td class="num">0.071</td><td class="num">0.102</td><td class="num">6.102</td><td class="num">6.102</td><td class="num">0.102</td></tr>
+<tr><td>16시대에 gp3로 되돌린 볼륨</td><td class="num">3.589</td><td class="num">0.070</td><td class="num">0.070</td><td class="num">0.070</td><td class="num">0.070</td></tr>
+<tr><td>스냅샷에서 복원한 gp3a 볼륨, 연결하지 않음</td><td>생성 전</td><td class="num">10.070</td><td class="num">10.070</td><td class="num">10.070</td><td class="num">10.070</td></tr>
+<tr><td>스냅샷에서 복원한 gp3 볼륨, 연결하지 않음</td><td>생성 전</td><td class="num">10.070</td><td class="num">10.070</td><td class="num">10.070</td><td class="num">10.070</td></tr>
+</tbody>
+</table></div>
+<p class="cap">전환 상황별 시간대 사용량(GiB, UTC, 2026-12-06)</p>
+<p>크기를 100 GiB에서 500 GiB로 늘린 볼륨은 파일 시스템을 확장하면서 생긴 메타데이터 32 MiB만큼만 사용량이 늘었습니다.</p>
+<p>gp3에서 변환한 볼륨과 io2a 볼륨은 15시대의 첫 12분 안에 <code>fstrim</code>을 실행했지만 15시대 값은 그대로였습니다. 시간대 값은 그 시간대의 최대 사용량이기 때문입니다. 복원한 두 볼륨의 값은 스냅샷의 <code>FullSnapshotSizeInBytes</code>와 같았고 원본 볼륨의 값과도 같았습니다.</p>
+</div></details>
+<details class="more"><summary><span>운영 중인 gp3 볼륨의 전환 순서</span></summary><div class="more-body prose">
+<p>이번 시험에서 확인한 동작을 순서로 정리했습니다.</p>
+<ol>
+<li>전환할 볼륨의 <code>VolumeConsumedBytes</code>와 파일 시스템 사용량을 확인합니다. gp3 볼륨의 지표에는 지운 뒤 TRIM되지 않은 블록이 포함되어 있으므로 전환 뒤의 사용량은 두 값 사이에 놓입니다.</li>
+<li><code>modify-volume --volume-type gp3a</code>로 유형을 바꿉니다. 볼륨은 연결한 채 사용할 수 있습니다.</li>
+<li>변환이 <code>completed</code>가 되면 점검 시간에 볼륨을 언마운트하고 분리했다가 다시 연결합니다. 루트 볼륨은 인스턴스를 중지한 뒤에 합니다.</li>
+<li><code>describe-volumes</code>에서 <code>TrimState</code>가 <code>enabled</code>인지 확인하고 <code>fstrim</code>을 한 번 실행합니다.</li>
+<li>다음 시간대의 <code>VolumeConsumedBytes</code>가 내려갔는지 확인하고 <code>fstrim</code> 주기를 정합니다.</li>
+</ol>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><h2>4. gp3와 같은 성능과 데이터 양에 따른 작업 시간</h2><p class="lede">같은 IOPS와 처리량으로 맞춘 gp3와 gp3a는 fio 네 가지 부하와 스냅샷 생성 시간에서 차이가 없었습니다.</p></header><div class="prose">
+<p>요금 체계가 달라도 성능이 같아야 전환을 검토할 수 있습니다. 크기와 성능 설정이 같은 gp3와 gp3a 볼륨에 10 GiB를 채운 뒤 같은 fio 부하를 60초씩 실행했습니다. 볼륨 순서를 바꿔 가며 3회 반복했고 표의 값은 중앙값입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>부하</th><th>gp3</th><th>gp3a</th><th>평균 지연 시간(gp3)</th><th>평균 지연 시간(gp3a)</th></tr>
+</thead>
+<tbody>
+<tr><td>4 KiB 무작위 쓰기, 큐 깊이 1</td><td class="num">1,161 IOPS</td><td class="num">1,161 IOPS</td><td class="num">0.860ms</td><td class="num">0.860ms</td></tr>
+<tr><td>4 KiB 무작위 읽기, 큐 깊이 1</td><td class="num">1,780 IOPS</td><td class="num">1,781 IOPS</td><td class="num">0.561ms</td><td class="num">0.560ms</td></tr>
+<tr><td>4 KiB 읽기 70%와 쓰기 30%, 큐 깊이 32</td><td class="num">3,000 IOPS</td><td class="num">3,000 IOPS</td><td class="num">10.64ms</td><td class="num">10.64ms</td></tr>
+<tr><td>1 MiB 순차 쓰기, 큐 깊이 8</td><td class="num">125.1 MiB/s</td><td class="num">125.1 MiB/s</td><td class="num">63.85ms</td><td class="num">63.85ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 4.</b> 같은 설정의 gp3와 gp3a에서 측정한 fio 결과(100 GiB, 3,000 IOPS, 125 MiB/s, 3회 중앙값, 2026-12-06)</p>
+<p>네 가지 부하 모두 두 유형의 차이가 0.2%를 넘지 않았고 99번째 백분위 지연 시간도 같은 범위였습니다. 큐 깊이를 높인 부하에서는 두 볼륨 모두 설정한 IOPS와 처리량에 정확히 걸렸습니다. gp3a가 gp3와 같은 성능을 낸다는 AWS의 설명과 일치합니다.</p>
+<p>스냅샷과 유형 변환처럼 EBS가 데이터를 옮기는 작업도 확인했습니다. 데이터 양이 같은 gp3와 gp3a 볼륨의 스냅샷을 동시에 시작했더니 10분 3초와 10분 4초에 끝났습니다. 유형 변환은 같은 양의 데이터가 든 볼륨 두 개에서 7분과 10분이 걸렸습니다. AWS 문서는 이런 작업의 시간이 옮기는 데이터 양에 따라 달라진다고 설명합니다.</p>
+<p>TRIM 자체의 부담은 작았습니다. 파일을 지운 뒤의 <code>fstrim</code>은 XFS에서 0.2초 안에, ext4에서 0.7초에 끝났습니다. 다만 AWS 문서에 따르면 TRIM도 쓰기처럼 프로비저닝한 IOPS와 처리량을 사용합니다. 작게 나눠 2만 번 보낸 TRIM은 초당 1,200회 정도로 처리됐습니다.</p>
+<p>측정은 100 GiB 볼륨과 3,000 IOPS에서만 했습니다. IOPS가 높은 볼륨과 1 TiB를 넘는 볼륨, io2a의 성능은 확인하지 못했고 AWS도 gp3나 io2에서 옮기기 전에 워크로드로 먼저 시험하라고 안내합니다.</p>
+<details class="more"><summary><span>fio 명령과 회차별 결과</span></summary><div class="more-body prose">
+<p>두 볼륨은 파일 시스템 없이 장치에 직접 부하를 줬습니다. 먼저 10 GiB를 채우고 부하마다 5초의 예열 뒤 60초를 측정했습니다. 한 번에 한 볼륨만 실행했고 회차마다 gp3와 gp3a의 순서를 바꿨습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ fio --name=fill --filename=/dev/nvme14n1 --size=10g --rw=write --bs=1M --direct=1 \
+      --ioengine=libaio --iodepth=8 --refill_buffers
+
+# 부하마다 공통 옵션
+$ fio --filename=/dev/nvme14n1 --size=10g --direct=1 --ioengine=libaio --time_based \
+      --runtime=60 --ramp_time=5 --randrepeat=0 --refill_buffers --output-format=json \
+      --name=randwrite-4k-qd1 --rw=randwrite --bs=4k --iodepth=1
+      --name=randread-4k-qd1  --rw=randread  --bs=4k --iodepth=1
+      --name=randrw-4k-qd32   --rw=randrw --rwmixread=70 --bs=4k --iodepth=32
+      --name=seqwrite-1m-qd8  --rw=write --bs=1M --iodepth=8</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>부하</th><th>유형</th><th>1회</th><th>2회</th><th>3회</th><th>p99 지연 시간(3회)</th></tr>
+</thead>
+<tbody>
+<tr><td>4 KiB 무작위 쓰기, 큐 깊이 1 (IOPS)</td><td>gp3</td><td class="num">1,161.2</td><td class="num">1,160.3</td><td class="num">1,161.1</td><td>0.971, 0.971, 0.954ms</td></tr>
+<tr><td>4 KiB 무작위 쓰기, 큐 깊이 1 (IOPS)</td><td>gp3a</td><td class="num">1,160.9</td><td class="num">1,160.7</td><td class="num">1,160.2</td><td>0.946, 0.938, 0.946ms</td></tr>
+<tr><td>4 KiB 무작위 읽기, 큐 깊이 1 (IOPS)</td><td>gp3</td><td class="num">1,779.7</td><td class="num">1,779.2</td><td class="num">1,780.6</td><td>0.831, 0.815, 0.823ms</td></tr>
+<tr><td>4 KiB 무작위 읽기, 큐 깊이 1 (IOPS)</td><td>gp3a</td><td class="num">1,783.1</td><td class="num">1,781.1</td><td class="num">1,779.2</td><td>0.815, 0.823, 0.823ms</td></tr>
+<tr><td>읽기 70%와 쓰기 30%, 큐 깊이 32 (읽기 IOPS와 쓰기 IOPS)</td><td>gp3</td><td>2,095.7과 903.8</td><td>2,104.9와 894.6</td><td>2,099.7과 899.8</td><td>읽기 11.076, 10.945, 10.945ms</td></tr>
+<tr><td>읽기 70%와 쓰기 30%, 큐 깊이 32 (읽기 IOPS와 쓰기 IOPS)</td><td>gp3a</td><td>2,102.2와 897.3</td><td>2,101.0과 898.5</td><td>2,100.1과 899.4</td><td>읽기 10.945, 10.945, 10.945ms</td></tr>
+<tr><td>1 MiB 순차 쓰기, 큐 깊이 8 (MiB/s)</td><td>gp3</td><td class="num">125.07</td><td class="num">125.04</td><td class="num">125.07</td><td>64.225, 72.876, 64.225ms</td></tr>
+<tr><td>1 MiB 순차 쓰기, 큐 깊이 8 (MiB/s)</td><td>gp3a</td><td class="num">125.07</td><td class="num">125.07</td><td class="num">125.07</td><td>64.225, 64.225, 64.225ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap">fio 회차별 결과(m8g.4xlarge, Amazon Linux 2023, fio 3.32, 2026-12-06)</p>
+</div></details>
+<details class="more"><summary><span>스냅샷, 유형 변환, 크기 확장, 초기화에 걸린 시간</span></summary><div class="more-body prose">
+<p>시작과 완료 시각은 EC2 API가 돌려준 값입니다. 작업마다 한 번씩 실행한 결과입니다. 초기화의 완료 시각은 <code>describe-volume-status</code>를 10초마다 조회해 얻었습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>작업</th><th>볼륨과 데이터 양</th><th>걸린 시간</th></tr>
+</thead>
+<tbody>
+<tr><td>스냅샷 생성(첫 스냅샷)</td><td>gp3a 100 GiB, 10.07 GiB</td><td>9분 41초</td></tr>
+<tr><td>스냅샷 생성(동시에 시작)</td><td>gp3 100 GiB, 10 GiB</td><td>10분 3초</td></tr>
+<tr><td>스냅샷 생성(동시에 시작)</td><td>gp3a 100 GiB, 10 GiB</td><td>10분 4초</td></tr>
+<tr><td>gp3에서 gp3a로 변환</td><td>100 GiB, 10.07 GiB</td><td>10분 14초</td></tr>
+<tr><td>gp3에서 gp3a로 변환</td><td>100 GiB, 10 GiB</td><td>6분 59초</td></tr>
+<tr><td>gp3a에서 gp3로 변환</td><td>100 GiB, 0.07 GiB</td><td>1분 35초</td></tr>
+<tr><td>gp3a 크기 확장(100 GiB에서 500 GiB)</td><td>0.07 GiB</td><td>5분 11초. 새 크기는 요청 6초 뒤에 보임</td></tr>
+<tr><td>스냅샷에서 복원한 볼륨의 초기화(기본 속도, 연결하지 않음)</td><td>gp3a 200 GiB, 스냅샷 10.07 GiB</td><td>1시간 34분</td></tr>
+<tr><td>스냅샷에서 복원한 볼륨의 초기화(기본 속도, 연결하지 않음)</td><td>gp3 200 GiB, 스냅샷 10.07 GiB</td><td>1시간 47분</td></tr>
+</tbody>
+</table></div>
+<p class="cap">EBS 작업별 소요 시간(서울 리전, 2026-12-06, 작업마다 1회)</p>
+<p>같은 양의 데이터가 든 볼륨 두 개의 변환 시간이 3분 넘게 달랐습니다. AWS 문서도 볼륨 수정에 걸리는 시간이 볼륨 크기에 꼭 비례하지는 않는다고 설명합니다.</p>
+</div></details>
+<details class="more"><summary><span>TRIM 처리 시간</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>상황</th><th>TRIM 명령 수</th><th>걸린 시간</th></tr>
+</thead>
+<tbody>
+<tr><td>100 GiB XFS에서 10 GiB 파일 삭제 뒤 <code>fstrim</code></td><td class="num">32</td><td>0.02초</td></tr>
+<tr><td>1 TiB XFS에서 파일을 300 GiB 줄인 뒤 <code>fstrim</code></td><td class="num">190</td><td>0.16초</td></tr>
+<tr><td>100 GiB ext4에서 12 GiB 파일 삭제 뒤 <code>fstrim</code></td><td class="num">796</td><td>0.70초</td></tr>
+<tr><td>장치에 256 KiB씩 나눠 보낸 TRIM, 큐 깊이 8</td><td class="num">20,480</td><td>16.7초</td></tr>
+<tr><td>장치에 256 KiB씩 나눠 보낸 TRIM, 큐 깊이 64</td><td class="num">20,480</td><td>17.7초</td></tr>
+</tbody>
+</table></div>
+<p class="cap">TRIM 명령 수와 처리 시간(gp3a, 3,000 IOPS와 125 MiB/s. 1 TiB 볼륨은 4,000 IOPS와 600 MiB/s)</p>
+<p>TRIM 명령 수는 <code>nvme amzn stats</code>의 <code>Trim Operations</code>가 늘어난 값입니다. 작게 나눈 TRIM은 큐 깊이를 높여도 초당 처리 횟수가 늘지 않았습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><h2>5. 빈 공간의 크기로 갈리는 요금과 사용 사례</h2><p class="lede">gp3a는 사용량이 0이어도 성능 요금이 과금되어 빈 공간이 250 GB를 넘는 볼륨에서만 gp3보다 저렴했습니다.</p></header><div class="prose">
+<p>gp3는 스토리지 요금에 3,000 IOPS와 125 MiB/s가 포함되어 있고 gp3a는 IOPS와 처리량 요금을 처음부터 별도로 냅니다. 서울 리전 단가로 계산하면 이 성능의 요금은 한 달에 22.80 USD이고 gp3 스토리지 250 GB의 요금과 같습니다. 성능을 같게 맞춘 gp3a는 빈 공간이 그보다 클 때부터 gp3보다 저렴해집니다. AWS 문서가 제시하는 기준과 같은 값입니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ebs-adaptive-volumes-assets/fig05-breakeven.png" alt="사용한 스토리지에 따른 월 요금 그래프. gp3는 볼륨 크기마다 수평선이고 500 GB는 45.60달러, 1,000 GB는 91.20달러, 2,000 GB는 182.40달러입니다. gp3a는 사용량 0에서 22.80달러로 시작해 사용량에 따라 올라가고 500 GB에서 기울기가 낮아집니다. gp3a 선이 gp3 500 GB 선과 만나는 사용량은 250 GB, 1,000 GB 선과 만나는 사용량은 833 GB이고 2,000 GB 선과는 만나지 않습니다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 5.</b> 사용량에 따른 gp3와 gp3a의 월 요금(서울 리전 단가로 계산한 값)</figcaption></figure>
+<p>그림에서 gp3a 선이 gp3의 수평선 아래에 있는 구간이 요금이 내려가는 구간입니다. 사용량이 500 GB를 넘으면 넘는 부분의 단가가 25% 낮아져서 1,500 GB 이상인 볼륨은 가득 차도 gp3a가 저렴합니다. 그 사이 크기의 볼륨은 사용률로 갈립니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>볼륨 크기</th><th>사용량</th><th>gp3</th><th>gp3a</th><th>판단</th></tr>
+</thead>
+<tbody>
+<tr><td>30 GB</td><td>3 GB</td><td class="num">2.74</td><td class="num">23.07</td><td>gp3. 부트 볼륨은 바꾸면 8배가 넘습니다</td></tr>
+<tr><td>100 GB</td><td>10 GB</td><td class="num">9.12</td><td class="num">23.71</td><td>gp3</td></tr>
+<tr><td>500 GB</td><td>100 GB</td><td class="num">45.60</td><td class="num">31.92</td><td>gp3a</td></tr>
+<tr><td>1,000 GB</td><td>300 GB</td><td class="num">91.20</td><td class="num">50.16</td><td>gp3a</td></tr>
+<tr><td>1,000 GB</td><td>900 GB</td><td class="num">91.20</td><td class="num">95.76</td><td>gp3. 사용량이 833 GB를 넘으면 뒤집힙니다</td></tr>
+<tr><td>2,000 GB</td><td>2,000 GB</td><td class="num">182.40</td><td class="num">171.00</td><td>gp3a</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 5.</b> 볼륨 크기와 사용량별 월 요금(USD, 3,000 IOPS와 125 MiB/s, 서울 리전 단가 2026-12-06 조회, 계산값)</p>
+<p>io2a는 계산이 더 단순합니다. IOPS 단가가 io2와 같고 스토리지 단가는 io2와 같거나 낮아서 어느 조건에서도 io2보다 비싸지지 않습니다. 여러 가용 영역에 걸친 볼륨이 필요한 경우가 아니면 io2를 유지할 이유를 요금에서는 찾지 못했습니다.</p>
+<p>이 금액은 단가와 사용량으로 계산한 값입니다. 청구 내역은 시험 다음 날에야 집계되므로 사용량 지표와 청구 금액이 일치하는지는 확인하지 못했습니다.</p>
+<h3>사용하기 좋은 사례</h3>
+<p>이번 시험에서 확인한 동작을 기준으로 정리한 사례입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>사용 사례</th><th>이 기능으로 하는 일</th><th>조건</th></tr>
+</thead>
+<tbody>
+<tr><td>데이터 증가에 대비해 크게 만든 데이터베이스 볼륨</td><td>볼륨 크기는 최대 사용량에 맞춰 두고 기록된 데이터만큼만 스토리지 요금을 냅니다</td><td>빈 공간이 250 GB를 넘거나 볼륨이 1,500 GB 이상일 것</td></tr>
+<tr><td>데이터가 주기적으로 늘었다 줄어드는 볼륨</td><td>삭제한 공간을 TRIM으로 반환해 다음 시간대부터 사용량을 낮춥니다</td><td><code>fstrim</code>을 삭제 주기에 맞춰 실행하되 삭제 직후는 피할 것</td></tr>
+<tr><td>운영 중인 큰 gp3 볼륨의 전환</td><td>볼륨을 연결한 채 유형을 gp3a로 바꿉니다</td><td>변환 뒤 볼륨을 한 번 분리했다가 다시 연결하고 <code>fstrim</code>을 실행할 것</td></tr>
+<tr><td>io2 볼륨</td><td>같은 IOPS 요금으로 스토리지 요금을 사용량 기준으로 바꿉니다</td><td>여러 가용 영역에 걸친 볼륨이 필요하지 않을 것</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 6.</b> Adaptive Volumes를 사용하기 좋은 사례와 조건</p>
+<p>맞지 않는 용도도 있습니다. 부트 볼륨과 250 GB 이하 볼륨은 gp3가 저렴하고 500 GB에서 1,250 GB 사이의 볼륨은 사용률이 높으면 gp3a가 더 비쌉니다. 매시간 가득 찼다가 비워지는 임시 공간은 시간대의 최대값으로 집계되므로 지운 만큼 요금이 내려가지 않습니다. TRIM이 전달되지 않는 구성에서는 삭제한 공간이 사용량에 그대로 남습니다.</p>
+<details class="more"><summary><span>서울 리전 단가와 계산식</span></summary><div class="more-body prose">
+<p>AWS Price List API에서 2026-12-06에 조회한 서울 리전 단가입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>gp3</th><th>gp3a</th><th>io2</th><th>io2a</th></tr>
+</thead>
+<tbody>
+<tr><td>스토리지(GB당 월)</td><td>0.0912, 프로비저닝한 크기</td><td>0.0912, 사용량 500 GB까지</td><td>0.1278, 프로비저닝한 크기</td><td>0.1278, 사용량 500 GB까지</td></tr>
+<tr><td>스토리지, 500 GB 초과분</td><td>같음</td><td>0.0684</td><td>같음</td><td>0.1026</td></tr>
+<tr><td>IOPS(IOPS당 월)</td><td>0.0057, 3,000 초과분</td><td>0.0057, 전부</td><td>0.0666부터 구간별</td><td>io2와 같음</td></tr>
+<tr><td>처리량(MiB/s당 월)</td><td>0.0456, 125 초과분</td><td>0.0456, 전부</td><td>해당 없음</td><td>해당 없음</td></tr>
+</tbody>
+</table></div>
+<p class="cap">서울 리전 EBS 단가(USD, 2026-12-06 조회)</p>
+<p>계산에 사용한 식입니다. 사용량은 EBS가 집계한 값(<code>VolumeConsumedBytes</code>)이고 파일 시스템의 사용량이 아닙니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">python</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>GP3_GB, IOPS, THR = 0.0912, 0.0057, 0.0456    # USD, 서울 리전
+T1, T2, TIER = 0.0912, 0.0684, 500            # gp3a 사용량 단가와 구간
+
+def gp3(size_gb, iops=3000, thr=125):
+    return GP3_GB * size_gb + IOPS * max(0, iops - 3000) + THR * max(0, thr - 125)
+
+def gp3a(used_gb, iops=3000, thr=125):
+    return T1 * min(used_gb, TIER) + T2 * max(0, used_gb - TIER) + IOPS * iops + THR * thr
+
+gp3a(0)                    # 22.80, 사용량이 0일 때의 요금
+gp3a(0) / GP3_GB           # 250.0, gp3 스토리지로 환산한 GB
+gp3a(0, iops=1000)         # 11.40, IOPS를 최소값 1,000으로 낮췄을 때</code></pre></div>
+<p>gp3a의 IOPS 최소값은 1,000입니다. 3,000 IOPS가 필요하지 않은 볼륨은 IOPS를 1,000으로 낮추면 성능 요금이 11.40 USD가 되고 기준이 되는 빈 공간도 125 GB로 내려갑니다. IOPS와 처리량을 gp3의 포함 범위보다 높게 잡은 볼륨은 두 유형의 차이가 22.80 USD로 유지됩니다.</p>
+</div></details>
+<details class="more"><summary><span>볼륨 크기별 손익분기 사용량</span></summary><div class="more-body prose">
+<p>볼륨 크기마다 gp3a의 요금이 gp3와 같아지는 사용량입니다. 사용량이 이 값보다 적으면 gp3a가 저렴합니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>볼륨 크기(GB)</th><th>gp3 월 요금</th><th>손익분기 사용량(GB)</th><th>볼륨 크기 대비</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">250 이하</td><td class="num">22.80 이하</td><td>없음</td><td>항상 gp3가 저렴</td></tr>
+<tr><td class="num">300</td><td class="num">27.36</td><td class="num">50</td><td class="num">17%</td></tr>
+<tr><td class="num">500</td><td class="num">45.60</td><td class="num">250</td><td class="num">50%</td></tr>
+<tr><td class="num">750</td><td class="num">68.40</td><td class="num">500</td><td class="num">67%</td></tr>
+<tr><td class="num">1,000</td><td class="num">91.20</td><td class="num">833</td><td class="num">83%</td></tr>
+<tr><td class="num">1,250</td><td class="num">114.00</td><td class="num">1,167</td><td class="num">93%</td></tr>
+<tr><td class="num">1,500 이상</td><td class="num">136.80 이상</td><td>볼륨 크기</td><td>가득 차도 gp3a가 저렴</td></tr>
+</tbody>
+</table></div>
+<p class="cap">볼륨 크기별 손익분기 사용량(USD, 3,000 IOPS와 125 MiB/s, 계산값)</p>
+</div></details>
+<details class="more"><summary><span>확인하지 못한 항목</span></summary><div class="more-body prose">
+<ul>
+<li>청구서의 금액과 사용 유형별 사용량. 청구 내역은 하루 뒤에 집계됩니다.</li>
+<li>AWS Compute Optimizer의 gp3a 권장. 권장이 나오려면 며칠치 지표가 필요합니다.</li>
+<li>1 TiB를 넘는 볼륨의 변환 시간과 스냅샷 시간. 100 GiB 볼륨에서만 측정했습니다.</li>
+<li>io2a의 성능. io2a는 사용량 집계와 TRIM만 확인했습니다.</li>
+<li>Windows와 LVM, 소프트웨어 RAID 구성에서 TRIM이 전달되는지.</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>The bill for the empty space of a generously sized volume</h2></header><div class="prose">
+<p>The storage charge of an Amazon EBS volume applies to the whole size chosen when the volume is created. You have been paying for the empty space you keep to avoid a full disk, and since a volume can only grow, shrinking one means creating a smaller volume and moving the data.</p>
+<p><a href="https://aws.amazon.com/about-aws/whats-new/2026/11/ebs-adaptive-volumes/" target="_blank" rel="noopener">Amazon EBS Adaptive Volumes</a>, announced by AWS on November 30, 2026, are volume types whose storage charge is calculated from the amount of data written to the volume instead of its provisioned size. There are two of them, the General Purpose SSD <code>gp3a</code> and the Provisioned IOPS SSD <code>io2a</code>, and the volume size remains only as the maximum capacity the operating system sees. When the operating system sends a TRIM (a command that tells the storage which blocks were deleted) after files are removed, EBS takes those blocks out of the usage. With this feature you can size a volume for its peak usage and no longer adjust the size every time the data grows or shrinks.</p>
+<p>When I tested it, there were several situations where changing the volume type to gp3a alone did not lower the bill. The usage EBS counts differs from the usage the file system shows, and deleted space leaves the count only after a TRIM arrives. When I converted a gp3 volume that was attached to an instance, no TRIM reached it until the volume was detached and attached again. The 3,000 IOPS and 125 MiB/s that are included in the gp3 storage price are charged separately on gp3a, so a small volume costs more after the change.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ebs-adaptive-volumes-assets/fig01-setup-en.png" alt="The test setup: EBS volumes attached to one EC2 instance, grouped by situation. The write group holds an empty volume, volumes with only a file system, random data, zero-filled data and a sparsely written volume. The delete group holds a delete without TRIM, a delete followed by fstrim, a mount with the discard option, a TRIM of half of every block and the root volume. The conversion and type group holds a gp3 to gp3a conversion, an instance stop and start after a conversion, a conversion back, io2a and a size increase. The last group holds the pricing tier of a 1 TiB volume, snapshots and the performance comparison of gp3 and gp3a. The left side lists what was measured and the bottom explains why the actions were spread over clock hours" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> The test setup and the situation assigned to each volume</figcaption></figure>
+<p>I attached several volumes to one EC2 instance in the Seoul Region and gave each situation its own volume. The situations fall into writes, deletes, converting existing volumes, and the pricing tier and performance of larger volumes, and for each one I read the usage EBS counted from the CloudWatch metric <code>VolumeConsumedBytes</code>. The metric has one value per hour that stands for the peak usage of that hour, so I ran writes and deletes in different clock hours.</p>
+<p>What is left to find out is how much usage EBS counts in each situation and which volumes actually get a lower bill when they are changed.</p>
+<details class="more"><summary><span>Test environment and volumes</span></summary><div class="more-body prose">
+<p>This is the setup used in the test. The instance sat in a private subnet, and commands ran through Run Command of AWS Systems Manager.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Value</th></tr>
+</thead>
+<tbody>
+<tr><td>Region</td><td>One Availability Zone of the Seoul Region (ap-northeast-2)</td></tr>
+<tr><td>Instance</td><td>One m8g.4xlarge, Amazon Linux 2023.12, kernel 6.18.65</td></tr>
+<tr><td>Tools</td><td>fio 3.32, nvme-cli 2.13, AWS CLI 2.43.2</td></tr>
+<tr><td>Volumes per situation</td><td>gp3a, 100 GiB, 3,000 IOPS, 125 MiB/s. One per situation, all encrypted</td></tr>
+<tr><td>Volumes of other types</td><td>Two gp3 volumes of 100 GiB (one to convert, one for the performance comparison) and one io2a volume of 100 GiB with 1,000 IOPS</td></tr>
+<tr><td>Large volume</td><td>gp3a, 1,024 GiB, 4,000 IOPS, 600 MiB/s</td></tr>
+<tr><td>Volumes restored from a snapshot</td><td>One gp3a and one gp3 volume of 200 GiB, not attached to an instance</td></tr>
+<tr><td>Root volume</td><td>gp3a, 30 GiB, XFS</td></tr>
+<tr><td>Number of volumes</td><td>18 including the root volume. 15 attached to the instance, 3 not attached</td></tr>
+<tr><td>Usage metric</td><td><code>VolumeConsumedBytes</code> in the <code>AWS/EBS</code> namespace, Maximum over a period of 3,600 seconds</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Test environment (2026-12-06)</p>
+<p>This is the command that created a gp3a volume, with part of the response. I did not set <code>TrimOnAttach</code>, and the volume was created with <code>enabled</code>.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ aws ec2 create-volume --availability-zone ap-northeast-2a --volume-type gp3a \
+    --size 100 --iops 3000 --throughput 125 --encrypted
+{"VolumeType": "gp3a", "Size": 100, "Iops": 3000, "Throughput": 125,
+ "TrimOnAttach": "enabled", "State": "creating", "Encrypted": true}</code></pre></div>
+<p>After the attach, this is the state the EC2 API showed and the device the operating system saw. gp3a and io2a have values for the discard granularity (DISC-GRAN) and the maximum discard size (DISC-MAX), and gp3 shows 0B and takes no TRIM.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ aws ec2 describe-volumes --volume-ids &lt;volume ID&gt; \
+    --query 'Volumes[0].{Type:VolumeType,TrimOnAttach:TrimOnAttach,TrimState:Attachments[0].TrimState}'
+{"Type":"gp3a","TrimOnAttach":"enabled","TrimState":"enabled"}
+{"Type":"io2a","TrimOnAttach":"enabled","TrimState":"enabled"}
+{"Type":"gp3","TrimOnAttach":"disabled","TrimState":"disabled"}
+
+$ lsblk -d -o NAME,SIZE,DISC-GRAN,DISC-MAX
+NAME      SIZE DISC-GRAN DISC-MAX
+nvme4n1   100G        4K       2T     # gp3a
+nvme8n1   100G        4K       2T     # io2a
+nvme10n1  100G        0B       0B     # gp3</code></pre></div>
+<p>This is the command that read the usage metric. The values are bytes, and this post writes them in GiB (2<sup>30</sup> bytes).</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ aws cloudwatch get-metric-statistics --namespace AWS/EBS \
+    --metric-name VolumeConsumedBytes --dimensions Name=VolumeId,Value=&lt;volume ID&gt; \
+    --start-time 2026-12-06T14:00:00Z --end-time 2026-12-06T18:00:00Z \
+    --period 3600 --statistics Maximum Minimum</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><h2>1. Writes counted in 512 KiB blocks</h2><p class="lede">EBS counted every 512 KiB block that was written even once as a whole, and it counted zero-filled data and file system metadata as usage too.</p></header><div class="prose">
+<p>I wrote data to six volumes in different ways and compared the usage EBS counted with the usage the file system reports (<code>df</code>). All of them are 100 GiB gp3a volumes, and the values are <code>VolumeConsumedBytes</code> for the hour in which the write ran.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Situation</th><th>Data written</th><th>File system usage (df)</th><th>EBS usage</th></tr>
+</thead>
+<tbody>
+<tr><td>Empty volume, never attached to an instance</td><td>None</td><td>None</td><td class="num">0</td></tr>
+<tr><td>XFS created, nothing else</td><td>None</td><td class="num">0.729 GiB</td><td class="num">0.071 GiB</td></tr>
+<tr><td>ext4 created, nothing else</td><td>None</td><td class="num">24 KiB</td><td class="num">2.098 GiB</td></tr>
+<tr><td>A file of random data on XFS</td><td class="num">10 GiB</td><td class="num">10.729 GiB</td><td class="num">10.070 GiB</td></tr>
+<tr><td>A zero-filled file on XFS</td><td class="num">10 GiB</td><td class="num">10.729 GiB</td><td class="num">10.070 GiB</td></tr>
+<tr><td>4 KiB written to the device every 1 MiB</td><td class="num">40 MiB</td><td>No file system</td><td class="num">5.000 GiB</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> File system usage and EBS usage by the way data was written (100 GiB gp3a, the 14:00 hour UTC on 2026-12-06, one run per volume)</p>
+<p>Every EBS usage value was a multiple of 512 KiB. The volume that got only 4 KiB every 1 MiB had 40 MiB written to it, and its usage was counted as 5.000 GiB. Each of the 10,240 blocks that a 4 KiB write touched became usage as a whole, which is 128 times the data written.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ebs-adaptive-volumes-assets/fig02-blocks-en.png" alt="A volume drawn as 512 KiB blocks. On the volume that got 10 GiB of random data written back to back every block is filled and 10.070 GiB is counted, and 10 GiB of zeros is counted as the same 10.070 GiB. On the volume that got 4 KiB every 1 MiB only one block in two holds 4 KiB, yet the whole block is counted, so 40 MiB is counted as 5.000 GiB. The table on the right shows volumes with only a file system: XFS has 0.729 GiB in df and 0.071 GiB counted, ext4 has 24 KiB in df and 2.098 GiB counted" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Usage counted per 512 KiB block</figcaption></figure>
+<p>The zero-filled file was counted exactly like the random data. EBS does not look at what a block holds, so zeroing a whole volume or running a full format leaves that much as usage.</p>
+<p>On the volumes that only got a file system, <code>df</code> and the EBS value were off in both directions. On XFS <code>df</code> was larger than the EBS value, and ext4 showed 24 KiB in <code>df</code> while EBS counted 2.098 GiB. I assume the ext4 value is large because the kernel zeroes the inode tables after the mount.</p>
+<p>So the bill of a gp3a volume has to be estimated from <code>VolumeConsumedBytes</code>, not from <code>df</code>. The metric exists for gp3 volumes too, so check the current value of a volume you are thinking of converting. The value of a gp3 volume does include blocks that were deleted and never trimmed, though. A workload that scatters small writes across a volume gets more usage than the sum of its file sizes.</p>
+<details class="more"><summary><span>Commands and output: creating the file systems and writing</span></summary><div class="more-body prose">
+<p>These are the commands that created the file systems, with their results. <code>mkfs.xfs</code> sends a TRIM for the whole device by default and skips it with <code>-K</code>. The number of TRIM operations a volume processed comes from <code>Trim Operations</code> in <code>nvme amzn stats</code>.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ mkfs -t xfs -q /dev/nvme4n1          # 0.38 s
+$ mount /dev/nvme4n1 /mnt/s02
+$ df -B1 --output=used /mnt/s02        # 782983168 (0.729 GiB)
+$ nvme amzn stats /dev/nvme4n1 | grep -i trim
+Trim Operations: 50
+
+$ mkfs -t ext4 -q /dev/nvme5n1         # 3.19 s
+$ mount /dev/nvme5n1 /mnt/s03
+$ df -B1 --output=used /mnt/s03        # 24576 (0.000 GiB)
+Trim Operations: 51</code></pre></div>
+<p>The 10 GiB files were written with fio as direct 1 MiB writes. <code>--refill_buffers</code> produced the random data and <code>--zero_buffers</code> the zeros. Both writes took 80.9 seconds, which matches the 125 MiB/s throughput setting of the volumes.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ fio --name=w --filename=/mnt/s04/data --size=10g --rw=write --bs=1M --direct=1 \
+      --ioengine=libaio --iodepth=8 --refill_buffers --randrepeat=0
+$ fio --name=w --filename=/mnt/s05/data --size=10g --rw=write --bs=1M --direct=1 \
+      --ioengine=libaio --iodepth=8 --zero_buffers
+$ df -B1 --output=used /mnt/s04        # 11520401408 (10.729 GiB)
+$ df -B1 --output=used /mnt/s05        # 11520401408 (10.729 GiB)</code></pre></div>
+<p>The sparse write went straight to the device without a file system. Writing 4 KiB and skipping 1,020 KiB, repeated over a 10 GiB range, gave 10,240 writes of 4 KiB, one per 1 MiB.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ fio --name=sp --filename=/dev/nvme9n1 --size=10g --rw=write:1020k --bs=4k \
+      --direct=1 --ioengine=libaio --iodepth=8 --refill_buffers
+fio sparse write: 40960 KiB written in 10240 I/Os, 2.4 s</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Metric values and the number of 512 KiB blocks</span></summary><div class="more-body prose">
+<p>The raw <code>VolumeConsumedBytes</code> values (bytes) divided by 512 KiB (524,288 bytes). Every value divided without a remainder.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Situation</th><th>VolumeConsumedBytes (bytes)</th><th>512 KiB blocks</th></tr>
+</thead>
+<tbody>
+<tr><td>XFS created, nothing else</td><td class="num">76,021,760</td><td class="num">145</td></tr>
+<tr><td>ext4 created, nothing else</td><td class="num">2,252,865,536</td><td class="num">4,297</td></tr>
+<tr><td>10 GiB of random data on XFS</td><td class="num">10,812,915,712</td><td class="num">20,624</td></tr>
+<tr><td>10 GiB of zeros on XFS</td><td class="num">10,812,915,712</td><td class="num">20,624</td></tr>
+<tr><td>4 KiB written every 1 MiB</td><td class="num">5,368,709,120</td><td class="num">10,240</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Metric values and block counts (the 14:00 hour UTC on 2026-12-06)</p>
+<p>When I took a snapshot of the volume with the random data, the snapshot's <code>FullSnapshotSizeInBytes</code> was 10,812,915,712 bytes too, the same as the metric value.</p>
+<p>The ext4 volume has 6,553,600 inodes of 256 bytes each, so its inode tables take 1.56 GiB. Adding the 512 MiB journal gives 2.06 GiB, close to the metric value. I assume the kernel zeroed these areas after the mount; I did not confirm it by changing the <code>mkfs.ext4</code> options.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><h2>2. Deletes that stay counted until a TRIM</h2><p class="lede">Deleting a file left the usage unchanged, and it went down from the hour after a TRIM reached the volume.</p></header><div class="prose">
+<p>When a file is deleted, the file system updates only its own metadata and does not tell the volume. To EBS those blocks are still written blocks. There are two ways to tell the volume about freed space. The <code>fstrim</code> command reports all the free space of a file system at once, and the <code>discard</code> mount option reports it on every delete. I wrote 10 GiB to each volume, deleted it with a different method per volume and compared the usage hour by hour.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Case</th><th>Time of the TRIM</th><th>df after the delete</th><th>14:00 hour</th><th>15:00 hour</th><th>16:00 hour</th></tr>
+</thead>
+<tbody>
+<tr><td>Delete only, no TRIM</td><td>none</td><td class="num">0.729</td><td class="num">10.070</td><td class="num">10.070</td><td class="num">10.070</td></tr>
+<tr><td><code>fstrim</code> 2 seconds after the delete</td><td>14:45</td><td class="num">0.729</td><td class="num">3.589</td><td class="num">0.070</td><td class="num">0.070</td></tr>
+<tr><td>Delete on a volume mounted with <code>discard</code></td><td>14:48</td><td class="num">0.729</td><td class="num">7.496</td><td class="num">0.071</td><td class="num">0.071</td></tr>
+<tr><td>Half of every 512 KiB block trimmed, no file system</td><td>half at 14:48, the rest at 15:00</td><td>n/a</td><td class="num">10.000</td><td class="num">10.000</td><td class="num">0</td></tr>
+<tr><td>Root volume, <code>fstrim</code> 14 minutes after the delete</td><td>15:00</td><td class="num">2.221</td><td class="num">12.209</td><td class="num">12.209</td><td class="num">2.063</td></tr>
+<tr><td>1 TiB volume, a 600 GiB file cut to 300 GiB, then <code>fstrim</code></td><td>15:34</td><td class="num">307.168</td><td>341.213 (still writing)</td><td class="num">600.508</td><td class="num">300.508</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Hourly usage per delete and TRIM case (GiB, hourly value of <code>VolumeConsumedBytes</code>, UTC, 2026-12-06)</p>
+<p>The volume where I only deleted the file was counted at 10.070 GiB for all three hours, although <code>df</code> had dropped to 0.729 GiB. The volumes that received a TRIM went down in the next hour to the value that leaves only the file system metadata. The 1 TiB volume also went down by that much in the hour after I cut the file in half and ran <code>fstrim</code>.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ebs-adaptive-volumes-assets/fig03-peak-en.png" alt="Three hours of the root volume on one time axis. A 10 GiB file written at 14:44 was deleted at 14:46 and df dropped to 2.2 GiB, but the usage EBS counted stayed at 12.2 GiB until the fstrim at 15:00:31. The hourly value is 12.209 GiB for the 14:00 and 15:00 hours and 2.063 GiB for the 16:00 hour. The right side shows 7 runs in which 12 GiB written at 100 MiB/s was trimmed right after the write: 6.6 to 11.4 GiB, the amount written up to 7 to 58 seconds before the TRIM, stayed in the value of the hour. In the 2 runs where 10 GiB was written, deleted and then trimmed, 3.5 GiB and 7.4 GiB stayed, and on XFS the fstrim right after a delete left out the deleted 2 GiB in all 4 runs" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 3.</b> Hourly usage after a delete and a TRIM</figcaption></figure>
+<p>A TRIM did not lower the value of the hour it ran in. On the root volume I ran <code>fstrim</code> 31 seconds into the 15:00 hour, and the value of that hour stayed at 12.209 GiB. The hourly value is the peak usage of that hour, and according to the AWS documentation the charge is also based on the peak usage of the hour. That is why data deleted soon after it is written still lands on the bill. In all 9 runs where I trimmed data right after writing it, a third or more of what was written was counted in the value of that hour.</p>
+<p>An <code>fstrim</code> that ran right after a delete missed the file that had just been deleted. On an XFS volume, the <code>fstrim</code> that followed <code>rm</code> and <code>sync</code> at once left out the space of the deleted file in all 4 runs, and the <code>fstrim</code> that ran 3 seconds later trimmed all of it. My estimate is that XFS frees the blocks of a deleted file after <code>rm</code> has returned. Of the 5 XFS volumes I had cleared in this order, 4 kept their usage in the next hour too, and it went down only after I ran <code>fstrim</code> once more. A cleanup script that runs the delete and <code>fstrim</code> back to back leaves the deleted space on the bill until the next <code>fstrim</code>.</p>
+<p>The volume where I trimmed only half of each 512 KiB block kept its usage, and it reached 0 after I trimmed the other half as well. A block leaves the usage only when all of it is trimmed. On a file system whose free space is scattered in small pieces, usage may not come down as far as <code>df</code> does even after an <code>fstrim</code>.</p>
+<p>Someone has to run the TRIM. Amazon Linux 2023 ships with a timer that runs <code>fstrim</code> enabled, but its interval is one week and the timer delays each run by a random time of up to 6 days. With the default setting, freed space can stay in the usage for more than a week. For a volume with frequent deletes, a shorter timer interval fits better. The AWS documentation recommends a periodic <code>fstrim</code> over the <code>discard</code> option, which sends a TRIM on every delete.</p>
+<details class="more"><summary><span>Commands and output: delete and TRIM</span></summary><div class="more-body prose">
+<p>This is the volume where I only deleted the file. The usage of the file system dropped at once, and the volume received 0 TRIM operations.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ rm -f /mnt/s06/data; sync
+$ df -B1 --output=used /mnt/s06        # 782983168 (0.729 GiB)
+$ nvme amzn stats /dev/nvme13n1 | grep -i trim
+Trim Operations: 0</code></pre></div>
+<p>This is the volume where I ran <code>fstrim</code> after the delete. It reported all the free space of the 100 GiB file system in one run, and the volume received it as 32 TRIM operations.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ rm -f /mnt/s07/data; sync
+$ fstrim -v /mnt/s07
+/mnt/s07: 100 GiB (107374182400 bytes) trimmed
+fstrim rc=0 elapsed: 0.02 s
+Trim Operations: 32</code></pre></div>
+<p>On the volume mounted with the <code>discard</code> option, the delete alone delivered the TRIM without an <code>fstrim</code>.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ mount -o discard /dev/nvme7n1 /mnt/s08
+$ rm -f /mnt/s08/data; sync
+$ nvme amzn stats /dev/nvme7n1 | grep -i trim     # 22 seconds later
+Trim Operations: 3</code></pre></div>
+<p>This is how I trimmed only half of each 512 KiB block. I wrote 10 GiB to the device without a file system, then repeated trimming 256 KiB and skipping 256 KiB. In the next hour I moved the start offset to 256 KiB and trimmed the remaining half the same way.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ fio --name=ht --filename=/dev/nvme12n1 --offset=0k --size=10g --rw=trim:256k --bs=256k \
+      --ioengine=libaio --direct=1 --iodepth=8
+fio trim: 20480 I/Os, 5120.0 MiB trimmed, 16.7 s
+Trim Operations: 20480
+
+$ fio --name=ht --filename=/dev/nvme12n1 --offset=256k --size=10g --rw=trim:256k --bs=256k \
+      --ioengine=libaio --direct=1 --iodepth=64
+fio trim: 20480 I/Os, 5120.0 MiB trimmed, 17.7 s, 1155 trims/s
+Trim Operations: 40960</code></pre></div>
+<p>The 10 GiB file on the root volume was not planned. The write command ran before the data volume was mounted, so the file was created on the root volume. I deleted this file, ran <code>fstrim</code> 14 minutes later and used it as the root volume case, and after that I changed the script so that it refuses to write to a path that is not a mount point.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># 2026-12-06T14:46:40Z before the file was deleted
+root df used: 13094739968 bytes (12.195 GiB)
+# 2026-12-06T15:00:31Z 14 minutes after the delete
+root df used: 2384551936 bytes (2.221 GiB)
+$ fstrim -v /
+/: 30 GiB (32200699904 bytes) trimmed
+Trim Operations: 8</code></pre></div>
+</div></details>
+<details class="more"><summary><span>The fstrim timer of Amazon Linux 2023 and how to change its interval</span></summary><div class="more-body prose">
+<p>On the Amazon Linux 2023.12 used in the test, <code>fstrim.timer</code> is enabled and its interval is one week. A drop-in file that Amazon Linux installs adds a random delay of up to 6 days to the run time, so on the day the instance was launched the next run was scheduled five days later.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ systemctl is-enabled fstrim.timer
+enabled
+$ systemctl list-timers fstrim.timer --no-pager
+NEXT                        LEFT        LAST PASSED UNIT         ACTIVATES
+Fri 2026-12-11 03:30:57 UTC 4 days left -    -      fstrim.timer fstrim.service
+$ systemctl cat fstrim.timer
+# /usr/lib/systemd/system/fstrim.timer
+[Timer]
+OnCalendar=weekly
+AccuracySec=1h
+Persistent=true
+RandomizedDelaySec=6000
+
+# /usr/lib/systemd/system/fstrim.timer.d/99-amazon-fstrim-schedule.conf
+[Timer]
+# Amazon Linux fstrim scheduling
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=6d
+AccuracySec=1h
+$ systemctl cat fstrim.service | grep ExecStart
+ExecStart=/usr/sbin/fstrim --listed-in /etc/fstab:/proc/self/mountinfo --verbose --quiet-unsupported</code></pre></div>
+<p>I cut the <code>[Unit]</code> and <code>[Install]</code> parts and some comments from the output. To shorten the interval, add one more drop-in file to the timer. The example below changes it to a daily run, and I did not apply it in this test.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ sudo systemctl edit fstrim.timer
+[Timer]
+OnCalendar=
+OnCalendar=daily
+RandomizedDelaySec=1h
+
+$ sudo systemctl restart fstrim.timer</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Commands and output: fstrim right after a delete</span></summary><div class="more-body prose">
+<p>In the 16:00 hour I wrote a file on XFS volumes and ran <code>rm</code>, <code>sync</code> and <code>fstrim</code> back to back in one script, and on some volumes everything written stayed in the value of that hour. To find the cause, in the 17:00 hour I read how much each <code>fstrim</code> discarded from the device statistics. The fourteenth value of <code>/sys/block/&lt;device&gt;/stat</code> is the number of discarded sectors, and a sector is 512 bytes. XFS trims all free space on every <code>fstrim</code>, so a first <code>fstrim</code> that misses the deleted file discards less than the second one by the size of the file.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># A: right after the delete
+$ rm -f /mnt/s14/race; sync
+$ fstrim /mnt/s14          # first
+$ fstrim /mnt/s14          # second
+
+# B: 3 seconds later
+$ rm -f /mnt/s14/race; sync; sleep 3
+$ fstrim /mnt/s14          # first
+$ fstrim /mnt/s14          # second
+
+$ awk '{print $14*512}' /sys/block/nvme2n1/stat      # read before and after each fstrim
+
+rep 1 A  rm 17:38:29.056  fstrim 17:38:29.060  first fstrim 721.499 GiB  second fstrim 723.499 GiB  difference 2.000 GiB
+rep 1 B  rm 17:38:34.293  fstrim 17:38:37.298  first fstrim 723.499 GiB  second fstrim 723.499 GiB  difference 0.000 GiB
+rep 2 A  rm 17:38:42.508  fstrim 17:38:42.512  first fstrim 721.499 GiB  second fstrim 723.499 GiB  difference 2.000 GiB
+rep 2 B  rm 17:38:47.783  fstrim 17:38:50.788  first fstrim 723.499 GiB  second fstrim 723.499 GiB  difference 0.000 GiB
+rep 3 A  rm 17:38:56.039  fstrim 17:38:56.042  first fstrim 721.499 GiB  second fstrim 723.499 GiB  difference 2.000 GiB
+rep 3 B  rm 17:39:01.296  fstrim 17:39:04.301  first fstrim 723.499 GiB  second fstrim 723.499 GiB  difference 0.000 GiB
+rep 4 A  rm 17:39:09.516  fstrim 17:39:09.520  first fstrim 721.499 GiB  second fstrim 723.499 GiB  difference 2.000 GiB
+rep 4 B  rm 17:39:14.768  fstrim 17:39:17.774  first fstrim 723.499 GiB  second fstrim 723.499 GiB  difference 0.000 GiB
+df used 307.168 GiB, avail 716.332 GiB</code></pre></div>
+<p>This is the result of writing and deleting a 2 GiB file on the 1 TiB XFS volume, 4 times per variant. The date is cut from the times in the output. The <code>fstrim</code> that ran 4 ms after the delete discarded 2 GiB less in all 4 runs, and the <code>fstrim</code> that ran 3 seconds later discarded as much as the second one. In the 14:00 hour there was also a volume whose <code>df</code>, read right after the delete, still showed the value from before it.</p>
+<p>When I ran the same check on the ext4 volume with a 1 GiB file, the <code>fstrim</code> right after the delete did trim the area where the file had been. ext4 skips block groups it has already trimmed, so the second <code>fstrim</code> discards 0. The first <code>fstrim</code> after a mount trims all free space, so I left out that run and the difference column of the output.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>rep 1 B  rm 17:44:33.328  fstrim 17:44:36.334  first fstrim 1.121 GiB  second fstrim 0.000 GiB
+rep 2 A  rm 17:44:45.984  fstrim 17:44:45.988  first fstrim 1.121 GiB  second fstrim 0.000 GiB
+rep 2 B  rm 17:44:55.637  fstrim 17:44:58.642  first fstrim 1.121 GiB  second fstrim 0.000 GiB
+rep 3 A  rm 17:45:08.317  fstrim 17:45:08.322  first fstrim 1.125 GiB  second fstrim 0.000 GiB
+rep 3 B  rm 17:45:18.021  fstrim 17:45:21.026  first fstrim 1.121 GiB  second fstrim 0.000 GiB</code></pre></div>
+<p>These are the hourly values of the XFS volumes on which I ran <code>rm</code>, <code>sync</code> and <code>fstrim</code> back to back in the 16:00 hour. At 17:40 I ran <code>fstrim</code> on these volumes once more.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Volume and amount written in the 16:00 hour</th><th>15:00 hour</th><th>16:00 hour</th><th>17:00 hour</th><th>18:00 hour</th></tr>
+</thead>
+<tbody>
+<tr><td>Volume holding 10 GiB of random data, 4 GiB</td><td class="num">10.070</td><td class="num">14.070</td><td class="num">14.070</td><td class="num">10.070</td></tr>
+<tr><td>Volume converted from gp3, 12 GiB</td><td class="num">10.071</td><td class="num">17.070</td><td class="num">17.070</td><td class="num">5.070</td></tr>
+<tr><td>io2a volume, 12 GiB</td><td class="num">10.071</td><td class="num">17.070</td><td class="num">17.070</td><td class="num">5.070</td></tr>
+<tr><td>Volume with only XFS, 6 GiB deleted 90 seconds after the write</td><td class="num">0.102</td><td class="num">6.102</td><td class="num">6.102</td><td class="num">0.102</td></tr>
+<tr><td>Volume holding 10 GiB of zeros, 12 GiB</td><td class="num">10.070</td><td class="num">20.599</td><td class="num">10.070</td><td class="num">10.070</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Hourly usage of the XFS volumes where fstrim ran right after the delete (GiB, UTC, 2026-12-06)</p>
+<p>Four of the five volumes still had the value of the 16:00 hour in the 17:00 hour. On the volume that held the zero-filled file, the <code>fstrim</code> of the 16:00 hour did cover the file, so it was back at its original value in the 17:00 hour. The volume converted from gp3 and the io2a volume had one 5 GiB file trimmed in the 15:00 hour, so their usage without the test file is the value of the 18:00 hour, 5.070 GiB.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ fstrim -v /mnt/s04
+/mnt/s04: 100 GiB (107374182400 bytes) trimmed
+2026-12-06T17:40:02.052Z /mnt/s04  discarded 89.937 GiB  df used 10.729 GiB  avail 89.208 GiB</code></pre></div>
+<p>The environment was kernel 6.18.65 and xfsprogs 6.12.0 with default mount options. The cause, that XFS frees the blocks of a deleted file later, is an estimate, and I did not confirm it by tracing the kernel.</p>
+</div></details>
+<details class="more"><summary><span>How data trimmed right after the write was counted</span></summary><div class="more-body prose">
+<p>I checked how much stays in the value of the hour when data is written at a fixed rate and trimmed at once. The counted amount is the value of that hour minus the usage the volume had before. Because the write rate is fixed, dividing the counted amount by the rate tells how many seconds into the write the counted data goes.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ fio --name=ramp --filename=/dev/nvme8n1 --offset=0g --size=12g --rw=write --bs=1M --direct=1 \
+      --ioengine=libaio --iodepth=4 --rate=100m --refill_buffers
+$ blkdiscard -o 0 -l 12884901888 /dev/nvme8n1
+
+2026-12-06T17:41:00.200Z write start
+fio: 12582912 KiB written, 102402 KiB/s, runtime 122.877 s
+2026-12-06T17:43:03.548Z write end
+2026-12-06T17:43:03.581Z blkdiscard done
+Trim Operations: 4</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Volume and how it was trimmed</th><th>Written</th><th>Write time</th><th>Counted</th><th>Share of the write</th><th>Part not counted</th></tr>
+</thead>
+<tbody>
+<tr><td>ext4 volume, <code>fstrim</code> right after the delete, 16:00 hour</td><td>12 GiB</td><td>123 s</td><td>11.440 GiB</td><td>95.3%</td><td>last 6.9 s</td></tr>
+<tr><td>XFS volume, <code>fstrim</code> right after the delete, 16:00 hour</td><td>12 GiB</td><td>123 s</td><td>10.528 GiB</td><td>87.7%</td><td>last 15.6 s</td></tr>
+<tr><td>Volume written 4 KiB every 1 MiB, <code>blkdiscard</code>, 16:00 hour</td><td>12 GiB</td><td>123 s</td><td>6.631 GiB</td><td>55.3%</td><td>last 55.5 s</td></tr>
+<tr><td>Volume written 4 KiB every 1 MiB, <code>blkdiscard</code>, 17:00 hour</td><td>12 GiB</td><td>123 s</td><td>9.490 GiB</td><td>79.1%</td><td>last 26.2 s</td></tr>
+<tr><td>Half-TRIM volume, <code>blkdiscard</code>, 17:00 hour</td><td>12 GiB</td><td>123 s</td><td>6.559 GiB</td><td>54.7%</td><td>last 56.2 s</td></tr>
+<tr><td>Volume of the performance test, <code>blkdiscard</code>, 17:00 hour</td><td>12 GiB</td><td>123 s</td><td>8.031 GiB</td><td>66.9%</td><td>last 41.2 s</td></tr>
+<tr><td>XFS volume, <code>fstrim</code> 3 seconds after the delete, 17:00 hour</td><td>12 GiB</td><td>123 s</td><td>6.642 GiB</td><td>55.4%</td><td>last 58.4 s</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Counted amount per write-then-TRIM run (100 GiB gp3a, UTC, 2026-12-06, one run each)</p>
+<p>In all 7 runs the part that was not counted lay within the last 60 seconds before the TRIM. On the volume I ran twice, the last counted moment was 16:02:51 and 17:42:52, almost the same second of the minute. The results fit if EBS reads the usage of each volume about once a minute and takes the largest reading as the value of the hour. This reading is an estimate, and the AWS documentation does not state the interval.</p>
+<p>The two volumes of Table 2 that received a TRIM right after the delete also kept 35% and 74% of what was written in the value of that hour. The runs where the <code>fstrim</code> right after a delete missed the file on XFS are left out of this table, because everything written is counted there.</p>
+</div></details>
+<details class="more"><summary><span>When the metric appears and its period</span></summary><div class="more-body prose">
+<p><code>VolumeConsumedBytes</code> appears after the hour has ended. I queried it every minute and logged when the value of each volume first appeared. For every hour it was 31 to 32 minutes after the hour ended.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Hour</th><th>First volume to appear</th><th>Last volume to appear</th></tr>
+</thead>
+<tbody>
+<tr><td>14:00 hour</td><td>15:30:47</td><td>15:31:58</td></tr>
+<tr><td>15:00 hour</td><td>16:31:06</td><td>16:32:17</td></tr>
+<tr><td>16:00 hour</td><td>17:31:02</td><td>17:32:13</td></tr>
+<tr><td>17:00 hour</td><td>18:30:59</td><td>18:32:09</td></tr>
+<tr><td>18:00 hour</td><td>19:31:09</td><td>19:32:18</td></tr>
+</tbody>
+</table></div>
+<p class="cap">When the hourly value was first returned (UTC, 2026-12-06)</p>
+<p>There is one value per hour, and Maximum and Minimum were equal. Querying with a period of 60 or 300 seconds still returned one value per hour. This is the query result for the delete-only volume.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ aws cloudwatch get-metric-statistics --namespace AWS/EBS --metric-name VolumeConsumedBytes \
+      --dimensions Name=VolumeId,Value=&lt;volume ID&gt; --start-time 2026-12-06T14:00:00Z \
+      --end-time 2026-12-06T19:00:00Z --period 3600 --statistics Maximum Minimum \
+      --query 'sort_by(Datapoints,&amp;Timestamp)[].[Timestamp,Maximum,Minimum]' --output text
+2026-12-06T14:00:00+00:00	10812915712.0	10812915712.0
+2026-12-06T15:00:00+00:00	10812915712.0	10812915712.0
+2026-12-06T16:00:00+00:00	10812915712.0	10812915712.0
+2026-12-06T17:00:00+00:00	10812915712.0	10812915712.0
+2026-12-06T18:00:00+00:00	10812915712.0	10812915712.0</code></pre></div>
+<p>To see in the metric that usage went down, wait for the hour after the one in which the TRIM ran to end, and then about 30 minutes more.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><h2>3. TRIM that arrives only after the converted volume is attached again</h2><p class="lede">An attached gp3 volume changed to gp3a while it stayed mounted, but TRIM reached it only after the volume was detached and attached again.</p></header><div class="prose">
+<p>A gp3 volume in service moves to gp3a by changing only its type with Elastic Volumes (the feature that changes the size, performance or type of a volume while it is attached). I converted a gp3 volume, on which I had written two 5 GiB files and deleted one, while it was mounted with XFS. The volume stayed mounted throughout the conversion, and once it completed the type showed as gp3a. But an <code>fstrim</code> right after the conversion failed with the same error as when the volume was gp3.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Point in time</th><th>Type</th><th>TrimOnAttach</th><th>TrimState</th><th>Device discard granularity</th><th>fstrim</th></tr>
+</thead>
+<tbody>
+<tr><td>Before the conversion</td><td>gp3</td><td>disabled</td><td>disabled</td><td>0B</td><td>Fails</td></tr>
+<tr><td>Right after the conversion completed</td><td>gp3a</td><td>enabled</td><td>disabled</td><td>0B</td><td>Fails</td></tr>
+<tr><td>After a detach and attach</td><td>gp3a</td><td>enabled</td><td>enabled</td><td>4K</td><td>Succeeds</td></tr>
+<tr><td>Instance stopped and started after a conversion (another volume)</td><td>gp3a</td><td>enabled</td><td>disabled</td><td>0B</td><td>Volume without a file system</td></tr>
+<tr><td>After a conversion from gp3a back to gp3 (another volume)</td><td>gp3</td><td>enabled</td><td>enabled</td><td>4K</td><td>Succeeds</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> TRIM setting and state of volumes whose type was changed (from the EC2 API and <code>lsblk</code>, 2026-12-06)</p>
+<p>The EC2 API shows two values about TRIM. <code>TrimOnAttach</code> is a setting of the volume and decides whether TRIM is supported at the next attach. <code>TrimState</code> is the state of the current attachment and does not change while the attachment lasts. The conversion sets only the first one to <code>enabled</code>, so until a new attachment is made the operating system sees the volume as a device that takes no TRIM. The AWS documentation also says a volume converted from gp3 or io2 has to be detached and attached once.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ebs-adaptive-volumes-assets/fig04-convert-en.png" alt="Three states of a volume changed from gp3 to gp3a. Before the conversion the type is gp3, TrimOnAttach and TrimState are both disabled, the device discard unit is 0B and fstrim fails. After the type is converted while the volume stays mounted, the type is gp3a and TrimOnAttach is enabled, but TrimState is still disabled and the discard unit still 0B, so fstrim fails. After the volume is detached and attached again, TrimState becomes enabled, the discard unit becomes 4K and fstrim succeeds. The cards below show that an instance stop and start does not change it, the difference between the two settings, and the state of a volume converted back to gp3" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 4.</b> How the TRIM state of a volume changes when it is converted from gp3 to gp3a</figcaption></figure>
+<p>After I unmounted the volume, detached it and attached it again, <code>TrimState</code> changed to <code>enabled</code> and <code>fstrim</code> succeeded. Stopping and starting the instance did not change it. I stopped and started the instance with another converted volume attached, and its <code>TrimState</code> stayed <code>disabled</code>. A root volume cannot be detached from a running instance, so the detach and attach has to be done while the instance is stopped. I did not run that procedure on a root volume.</p>
+<p>Until the volume is attached again, only the pricing has changed to gp3a. A gp3 volume takes no TRIM, so every block of the files deleted so far is still in the usage. This volume had one file deleted too, but its usage was 10.071 GiB both before and right after the conversion, and it went down to 5.070 GiB only after I attached the volume again and ran <code>fstrim</code>. The first <code>fstrim</code> after a conversion returns, in one go, the space deleted while the volume ran as gp3.</p>
+<p>I checked other changes as well. A volume converted from gp3a back to gp3 kept its TRIM setting, and <code>fstrim</code> succeeded on gp3 too. The io2a volume had its usage counted the same way as gp3a, and the usage went down after a TRIM. A gp3a volume restored from a snapshot was counted at 10.070 GiB, the amount of data in the snapshot, from the hour it was created, although it was never attached. A volume can be modified four times in 24 hours, so count the modifications ahead when a type conversion is followed by a size or performance change.</p>
+<details class="more"><summary><span>Commands and output: conversion, failed fstrim, detach and attach</span></summary><div class="more-body prose">
+<p>The state before the conversion, the conversion command and its progress. The volume stayed mounted with XFS.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># 2026-12-06T15:00:30Z before the conversion
+{"Type":"gp3","Size":100,"Iops":3000,"Thr":125,"TrimOnAttach":"disabled","TrimState":"disabled"}
+
+$ aws ec2 modify-volume --volume-id &lt;volume ID&gt; --volume-type gp3a
+$ aws ec2 describe-volumes-modifications --volume-ids &lt;volume ID&gt;
+2026-12-06T15:00:33Z  modifying   0    gp3 -&gt; gp3a
+2026-12-06T15:00:36Z  optimizing  0
+2026-12-06T15:04:15Z  optimizing  57
+2026-12-06T15:05:41Z  optimizing  82
+2026-12-06T15:10:48Z  completed   100
+
+# 2026-12-06T15:10:48Z after the conversion completed
+{"Type":"gp3a","Size":100,"Iops":3000,"Thr":125,"TrimOnAttach":"enabled","TrimState":"disabled"}</code></pre></div>
+<p>The <code>fstrim</code> right after the conversion completed. It is the same error as before the conversion, when the volume was gp3.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ fstrim -v /mnt/s11
+fstrim: /mnt/s11: the discard operation is not supported
+$ lsblk -d -o NAME,SIZE,DISC-GRAN,DISC-MAX /dev/nvme10n1
+NAME      SIZE DISC-GRAN DISC-MAX
+nvme10n1  100G        0B       0B</code></pre></div>
+<p>I unmounted the volume, detached it and attached it again under the same device name. From the detach request to the completed attach took 21 seconds.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ umount /mnt/s11
+$ aws ec2 detach-volume --volume-id &lt;volume ID&gt;                 # 15:10:57
+$ aws ec2 wait volume-available --volume-ids &lt;volume ID&gt;        # 15:11:14
+$ aws ec2 attach-volume --volume-id &lt;volume ID&gt; --instance-id &lt;instance ID&gt; --device /dev/sdo
+# 2026-12-06T15:11:18Z attached
+{"Type":"gp3a","Size":100,"Iops":3000,"Thr":125,"TrimOnAttach":"enabled","TrimState":"enabled"}
+
+$ lsblk -d -o NAME,SIZE,DISC-GRAN,DISC-MAX /dev/nvme10n1
+NAME      SIZE DISC-GRAN DISC-MAX
+nvme10n1  100G        4K       2T
+$ mount /dev/nvme10n1 /mnt/s11
+$ fstrim -v /mnt/s11
+/mnt/s11: 100 GiB (107374182400 bytes) trimmed
+fstrim rc=0 elapsed: 0.02 s
+Trim Operations: 31</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Commands and output: instance stop and start, conversion back to gp3</span></summary><div class="more-body prose">
+<p>I converted the gp3 volume used in the performance comparison to gp3a and then stopped and started the instance with the volume attached. <code>TrimState</code> was <code>disabled</code> both while the instance was stopped and after it started, and the discard granularity the operating system saw was still 0B.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># 2026-12-06T15:52:08Z after the conversion completed
+{"Type":"gp3a","TrimOnAttach":"enabled","TrimState":"disabled","Att":"attached"}
+
+$ aws ec2 stop-instances --instance-ids &lt;instance ID&gt;          # 15:52:11
+# 2026-12-06T15:52:43Z stopped
+{"Type":"gp3a","TrimOnAttach":"enabled","TrimState":"disabled","Att":"attached"}
+$ aws ec2 start-instances --instance-ids &lt;instance ID&gt;         # 15:52:44
+# 2026-12-06T15:53:01Z running
+{"Type":"gp3a","TrimOnAttach":"enabled","TrimState":"disabled","Att":"attached"}
+
+$ lsblk -d -o NAME,SIZE,DISC-GRAN,DISC-MAX /dev/nvme3n1
+NAME     SIZE DISC-GRAN DISC-MAX
+nvme3n1  100G        0B       0B</code></pre></div>
+<p>I converted a gp3a volume back to gp3 while it was mounted. The type showed as gp3 a few seconds after the request, and both TRIM values stayed <code>enabled</code>. <code>fstrim</code> succeeded on the gp3 volume after the conversion back.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># 2026-12-06T16:00:02Z before the conversion back
+{"Type":"gp3a","TrimOnAttach":"enabled","TrimState":"enabled","Att":"attached"}
+$ aws ec2 modify-volume --volume-id &lt;volume ID&gt; --volume-type gp3
+# 2026-12-06T16:00:09Z a few seconds after the request
+{"Type":"gp3","TrimOnAttach":"enabled","TrimState":"enabled","Att":"attached"}
+2026-12-06T16:00:10Z  optimizing  5
+2026-12-06T16:01:39Z  completed   100
+
+$ fstrim -v /mnt/s07
+/mnt/s07: 100 GiB (107374182400 bytes) trimmed
+fstrim rc=0 elapsed: 0.03 s
+$ lsblk -d -o NAME,SIZE,DISC-GRAN,DISC-MAX /dev/nvme4n1
+NAME     SIZE DISC-GRAN DISC-MAX
+nvme4n1  100G        4K       2T</code></pre></div>
+<p>The TRIM setting can be changed on its own with the <code>--trim-on-attach</code> option of <code>modify-volume</code>, and that value also takes effect when the volume is attached again. I did not run this option.</p>
+</div></details>
+<details class="more"><summary><span>Hourly usage per conversion case</span></summary><div class="more-body prose">
+<p>These are the hourly values of <code>VolumeConsumedBytes</code> for the volumes in this chapter. I also used the first three volumes of the table for the write-then-TRIM test in the 16:00 hour. The <code>fstrim</code> right after the delete missed the test file, so the values of the 16:00 and 17:00 hours include that file, and the value of the 18:00 hour, after I ran <code>fstrim</code> once more, does not.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Volume and what was done</th><th>14:00 hour</th><th>15:00 hour</th><th>16:00 hour</th><th>17:00 hour</th><th>18:00 hour</th></tr>
+</thead>
+<tbody>
+<tr><td>Volume converted from gp3, attached again and trimmed in the 15:00 hour</td><td class="num">10.071</td><td class="num">10.071</td><td class="num">17.070</td><td class="num">17.070</td><td class="num">5.070</td></tr>
+<tr><td>io2a volume, one file deleted and trimmed in the 15:00 hour</td><td class="num">10.071</td><td class="num">10.071</td><td class="num">17.070</td><td class="num">17.070</td><td class="num">5.070</td></tr>
+<tr><td>Volume grown from 100 GiB to 500 GiB in the 15:00 hour</td><td class="num">0.071</td><td class="num">0.102</td><td class="num">6.102</td><td class="num">6.102</td><td class="num">0.102</td></tr>
+<tr><td>Volume converted back to gp3 in the 16:00 hour</td><td class="num">3.589</td><td class="num">0.070</td><td class="num">0.070</td><td class="num">0.070</td><td class="num">0.070</td></tr>
+<tr><td>gp3a volume restored from a snapshot, not attached</td><td>not created yet</td><td class="num">10.070</td><td class="num">10.070</td><td class="num">10.070</td><td class="num">10.070</td></tr>
+<tr><td>gp3 volume restored from a snapshot, not attached</td><td>not created yet</td><td class="num">10.070</td><td class="num">10.070</td><td class="num">10.070</td><td class="num">10.070</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Hourly usage per conversion case (GiB, UTC, 2026-12-06)</p>
+<p>The volume whose size I raised from 100 GiB to 500 GiB gained only the 32 MiB of metadata that growing the file system created.</p>
+<p>On the volume converted from gp3 and on the io2a volume I ran <code>fstrim</code> within the first 12 minutes of the 15:00 hour, but the value of that hour did not change. The hourly value is the peak usage of that hour. The values of the two restored volumes equaled the <code>FullSnapshotSizeInBytes</code> of the snapshot and the value of the source volume.</p>
+</div></details>
+<details class="more"><summary><span>Steps for moving a gp3 volume that is in service</span></summary><div class="more-body prose">
+<p>These steps put the behavior confirmed in this test in order.</p>
+<ol>
+<li>Check the <code>VolumeConsumedBytes</code> of the volume and the usage of its file system. The metric of a gp3 volume includes blocks that were deleted and never trimmed, so the usage after the move lies between the two values.</li>
+<li>Change the type with <code>modify-volume --volume-type gp3a</code>. The volume stays attached and usable.</li>
+<li>Once the modification is <code>completed</code>, unmount the volume in a maintenance window, detach it and attach it again. For a root volume, stop the instance first.</li>
+<li>Confirm that <code>TrimState</code> is <code>enabled</code> in <code>describe-volumes</code> and run <code>fstrim</code> once.</li>
+<li>Check that <code>VolumeConsumedBytes</code> of the next hour went down, then decide the <code>fstrim</code> schedule.</li>
+</ol>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><h2>4. The same performance as gp3, and operation time by the amount of data</h2><p class="lede">gp3 and gp3a set to the same IOPS and throughput showed no difference under four fio workloads or in snapshot creation time.</p></header><div class="prose">
+<p>A different pricing model is only worth considering if the performance is the same. I filled a gp3 volume and a gp3a volume of the same size and performance settings with 10 GiB and ran the same fio workloads for 60 seconds each. I repeated this three times, alternating the order of the volumes, and the table shows the medians.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Workload</th><th>gp3</th><th>gp3a</th><th>Mean latency (gp3)</th><th>Mean latency (gp3a)</th></tr>
+</thead>
+<tbody>
+<tr><td>4 KiB random write, queue depth 1</td><td class="num">1,161 IOPS</td><td class="num">1,161 IOPS</td><td class="num">0.860ms</td><td class="num">0.860ms</td></tr>
+<tr><td>4 KiB random read, queue depth 1</td><td class="num">1,780 IOPS</td><td class="num">1,781 IOPS</td><td class="num">0.561ms</td><td class="num">0.560ms</td></tr>
+<tr><td>4 KiB, 70% read and 30% write, queue depth 32</td><td class="num">3,000 IOPS</td><td class="num">3,000 IOPS</td><td class="num">10.64ms</td><td class="num">10.64ms</td></tr>
+<tr><td>1 MiB sequential write, queue depth 8</td><td class="num">125.1 MiB/s</td><td class="num">125.1 MiB/s</td><td class="num">63.85ms</td><td class="num">63.85ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 4.</b> fio results on gp3 and gp3a with the same settings (100 GiB, 3,000 IOPS, 125 MiB/s, median of 3 rounds, 2026-12-06)</p>
+<p>Under all four workloads the two types differed by no more than 0.2%, and the 99th percentile latency was in the same range. With a deeper queue both volumes sat exactly at the configured IOPS and throughput. This agrees with the AWS statement that gp3a delivers the same performance as gp3.</p>
+<p>I also looked at operations where EBS moves data, such as snapshots and type conversions. Snapshots of a gp3 and a gp3a volume holding the same amount of data, started together, finished in 10 minutes 3 seconds and 10 minutes 4 seconds. Type conversion took 7 minutes and 10 minutes on two volumes that held the same amount of data. The AWS documentation says the time of these operations depends on how much data they move.</p>
+<p>TRIM itself was light. An <code>fstrim</code> after deleting a file finished within 0.2 seconds on XFS and in 0.7 seconds on ext4. According to the AWS documentation, though, TRIM uses the provisioned IOPS and throughput just as writes do. A TRIM split into 20,000 small requests was processed at about 1,200 requests per second.</p>
+<p>I measured on 100 GiB volumes at 3,000 IOPS only. I did not check volumes with higher IOPS, volumes larger than 1 TiB or the performance of io2a, and AWS also advises testing with your own workload before moving from gp3 or io2.</p>
+<details class="more"><summary><span>fio commands and results per round</span></summary><div class="more-body prose">
+<p>The load went straight to the devices, without a file system. I first filled 10 GiB and then measured each workload for 60 seconds after a 5-second ramp. Only one volume ran at a time, and the order of gp3 and gp3a alternated between rounds.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ fio --name=fill --filename=/dev/nvme14n1 --size=10g --rw=write --bs=1M --direct=1 \
+      --ioengine=libaio --iodepth=8 --refill_buffers
+
+# options shared by every workload
+$ fio --filename=/dev/nvme14n1 --size=10g --direct=1 --ioengine=libaio --time_based \
+      --runtime=60 --ramp_time=5 --randrepeat=0 --refill_buffers --output-format=json \
+      --name=randwrite-4k-qd1 --rw=randwrite --bs=4k --iodepth=1
+      --name=randread-4k-qd1  --rw=randread  --bs=4k --iodepth=1
+      --name=randrw-4k-qd32   --rw=randrw --rwmixread=70 --bs=4k --iodepth=32
+      --name=seqwrite-1m-qd8  --rw=write --bs=1M --iodepth=8</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Workload</th><th>Type</th><th>Round 1</th><th>Round 2</th><th>Round 3</th><th>p99 latency (3 rounds)</th></tr>
+</thead>
+<tbody>
+<tr><td>4 KiB random write, queue depth 1 (IOPS)</td><td>gp3</td><td class="num">1,161.2</td><td class="num">1,160.3</td><td class="num">1,161.1</td><td>0.971, 0.971, 0.954ms</td></tr>
+<tr><td>4 KiB random write, queue depth 1 (IOPS)</td><td>gp3a</td><td class="num">1,160.9</td><td class="num">1,160.7</td><td class="num">1,160.2</td><td>0.946, 0.938, 0.946ms</td></tr>
+<tr><td>4 KiB random read, queue depth 1 (IOPS)</td><td>gp3</td><td class="num">1,779.7</td><td class="num">1,779.2</td><td class="num">1,780.6</td><td>0.831, 0.815, 0.823ms</td></tr>
+<tr><td>4 KiB random read, queue depth 1 (IOPS)</td><td>gp3a</td><td class="num">1,783.1</td><td class="num">1,781.1</td><td class="num">1,779.2</td><td>0.815, 0.823, 0.823ms</td></tr>
+<tr><td>70% read and 30% write, queue depth 32 (read IOPS and write IOPS)</td><td>gp3</td><td>2,095.7 and 903.8</td><td>2,104.9 and 894.6</td><td>2,099.7 and 899.8</td><td>read 11.076, 10.945, 10.945ms</td></tr>
+<tr><td>70% read and 30% write, queue depth 32 (read IOPS and write IOPS)</td><td>gp3a</td><td>2,102.2 and 897.3</td><td>2,101.0 and 898.5</td><td>2,100.1 and 899.4</td><td>read 10.945, 10.945, 10.945ms</td></tr>
+<tr><td>1 MiB sequential write, queue depth 8 (MiB/s)</td><td>gp3</td><td class="num">125.07</td><td class="num">125.04</td><td class="num">125.07</td><td>64.225, 72.876, 64.225ms</td></tr>
+<tr><td>1 MiB sequential write, queue depth 8 (MiB/s)</td><td>gp3a</td><td class="num">125.07</td><td class="num">125.07</td><td class="num">125.07</td><td>64.225, 64.225, 64.225ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap">fio results per round (m8g.4xlarge, Amazon Linux 2023, fio 3.32, 2026-12-06)</p>
+</div></details>
+<details class="more"><summary><span>Time taken by snapshots, type conversions, a size increase and initialization</span></summary><div class="more-body prose">
+<p>The start and completion times are the ones the EC2 API returned. Each operation ran once. The completion time of the initialization comes from polling <code>describe-volume-status</code> every 10 seconds.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Operation</th><th>Volume and amount of data</th><th>Time taken</th></tr>
+</thead>
+<tbody>
+<tr><td>Snapshot (first snapshot)</td><td>gp3a 100 GiB, 10.07 GiB</td><td>9 min 41 s</td></tr>
+<tr><td>Snapshot (started together)</td><td>gp3 100 GiB, 10 GiB</td><td>10 min 3 s</td></tr>
+<tr><td>Snapshot (started together)</td><td>gp3a 100 GiB, 10 GiB</td><td>10 min 4 s</td></tr>
+<tr><td>gp3 to gp3a</td><td>100 GiB, 10.07 GiB</td><td>10 min 14 s</td></tr>
+<tr><td>gp3 to gp3a</td><td>100 GiB, 10 GiB</td><td>6 min 59 s</td></tr>
+<tr><td>gp3a to gp3</td><td>100 GiB, 0.07 GiB</td><td>1 min 35 s</td></tr>
+<tr><td>gp3a size increase (100 GiB to 500 GiB)</td><td>0.07 GiB</td><td>5 min 11 s. The new size showed 6 seconds after the request</td></tr>
+<tr><td>Initialization of a volume restored from a snapshot (default rate, not attached)</td><td>gp3a 200 GiB, 10.07 GiB snapshot</td><td>1 h 34 min</td></tr>
+<tr><td>Initialization of a volume restored from a snapshot (default rate, not attached)</td><td>gp3 200 GiB, 10.07 GiB snapshot</td><td>1 h 47 min</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Time per EBS operation (Seoul Region, 2026-12-06, one run each)</p>
+<p>The two conversions of volumes holding the same amount of data differed by more than three minutes. The AWS documentation also says the time a volume modification takes does not always scale with the volume size.</p>
+</div></details>
+<details class="more"><summary><span>Time taken by TRIM</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Situation</th><th>TRIM operations</th><th>Time taken</th></tr>
+</thead>
+<tbody>
+<tr><td><code>fstrim</code> after deleting a 10 GiB file on a 100 GiB XFS</td><td class="num">32</td><td>0.02 s</td></tr>
+<tr><td><code>fstrim</code> after cutting a file by 300 GiB on a 1 TiB XFS</td><td class="num">190</td><td>0.16 s</td></tr>
+<tr><td><code>fstrim</code> after deleting a 12 GiB file on a 100 GiB ext4</td><td class="num">796</td><td>0.70 s</td></tr>
+<tr><td>TRIM sent to the device in 256 KiB pieces, queue depth 8</td><td class="num">20,480</td><td>16.7 s</td></tr>
+<tr><td>TRIM sent to the device in 256 KiB pieces, queue depth 64</td><td class="num">20,480</td><td>17.7 s</td></tr>
+</tbody>
+</table></div>
+<p class="cap">TRIM operations and time taken (gp3a, 3,000 IOPS and 125 MiB/s; the 1 TiB volume has 4,000 IOPS and 600 MiB/s)</p>
+<p>The number of TRIM operations is the increase of <code>Trim Operations</code> in <code>nvme amzn stats</code>. Raising the queue depth did not raise the rate at which the small TRIM requests were processed.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><h2>5. Cost decided by the size of the empty space, and use cases</h2><p class="lede">gp3a charges for performance even at zero usage, so it cost less than gp3 only on volumes with more than 250 GB of empty space.</p></header><div class="prose">
+<p>The gp3 storage price includes 3,000 IOPS and 125 MiB/s, while gp3a charges for IOPS and throughput separately from the first unit. At Seoul Region rates that performance costs 22.80 USD a month, the same as 250 GB of gp3 storage. A gp3a volume with the same performance becomes cheaper than gp3 once its empty space is larger than that. It is the same threshold the AWS documentation gives.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-ebs-adaptive-volumes-assets/fig05-breakeven-en.png" alt="A chart of monthly cost by consumed storage. gp3 is a flat line per volume size: 45.60 dollars for 500 GB, 91.20 dollars for 1,000 GB and 182.40 dollars for 2,000 GB. gp3a starts at 22.80 dollars at zero usage, rises with usage and gets a lower slope from 500 GB. The gp3a line meets the gp3 500 GB line at 250 GB of usage and the 1,000 GB line at 833 GB, and it never meets the 2,000 GB line" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 5.</b> Monthly cost of gp3 and gp3a by consumed storage (calculated from Seoul Region rates)</figcaption></figure>
+<p>In the chart, gp3a is the cheaper type wherever its line runs below the flat gp3 line. Usage above 500 GB is billed at a rate 25% lower, so a volume of 1,500 GB or more is cheaper on gp3a even when it is full. For sizes in between, the answer depends on how full the volume is.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Volume size</th><th>Usage</th><th>gp3</th><th>gp3a</th><th>Verdict</th></tr>
+</thead>
+<tbody>
+<tr><td>30 GB</td><td>3 GB</td><td class="num">2.74</td><td class="num">23.07</td><td>gp3. A boot volume costs more than eight times as much after the change</td></tr>
+<tr><td>100 GB</td><td>10 GB</td><td class="num">9.12</td><td class="num">23.71</td><td>gp3</td></tr>
+<tr><td>500 GB</td><td>100 GB</td><td class="num">45.60</td><td class="num">31.92</td><td>gp3a</td></tr>
+<tr><td>1,000 GB</td><td>300 GB</td><td class="num">91.20</td><td class="num">50.16</td><td>gp3a</td></tr>
+<tr><td>1,000 GB</td><td>900 GB</td><td class="num">91.20</td><td class="num">95.76</td><td>gp3. The result flips once usage passes 833 GB</td></tr>
+<tr><td>2,000 GB</td><td>2,000 GB</td><td class="num">182.40</td><td class="num">171.00</td><td>gp3a</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 5.</b> Monthly cost by volume size and usage (USD, 3,000 IOPS and 125 MiB/s, Seoul Region rates read on 2026-12-06, calculated)</p>
+<p>io2a is simpler to work out. Its IOPS rate is the same as io2 and its storage rate is the same or lower, so it never costs more than io2. Unless a volume has to span Availability Zones, I found no reason in the pricing to stay on io2.</p>
+<p>These amounts are calculated from the rates and the usage. Billing data for the test is only compiled the next day, so I could not confirm that the usage metric and the billed amount agree.</p>
+<h3>Good use cases</h3>
+<p>These use cases come from the behavior confirmed in this test.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Use case</th><th>What the feature does there</th><th>Condition</th></tr>
+</thead>
+<tbody>
+<tr><td>A database volume sized large for data growth</td><td>The volume size stays at the peak usage and the storage charge follows the data written</td><td>More than 250 GB of empty space, or a volume of 1,500 GB or more</td></tr>
+<tr><td>A volume whose data grows and shrinks in cycles</td><td>Deleted space is returned with TRIM and usage drops from the next hour</td><td>Run <code>fstrim</code> on the schedule of the deletes, but not right after a delete</td></tr>
+<tr><td>Moving a large gp3 volume that is in service</td><td>The type changes to gp3a while the volume stays attached</td><td>Detach and attach the volume once after the conversion, then run <code>fstrim</code></td></tr>
+<tr><td>An io2 volume</td><td>The storage charge moves to usage at the same IOPS charge</td><td>The volume does not have to span Availability Zones</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 6.</b> Good use cases for Adaptive Volumes and their conditions</p>
+<p>Some uses do not fit. For boot volumes and volumes of 250 GB or less gp3 is cheaper, and a volume between 500 GB and 1,250 GB costs more on gp3a when it is nearly full. Scratch space that fills up and empties every hour is counted at the maximum of the hour, so the charge does not drop by the amount deleted. In a setup where TRIM does not reach the volume, deleted space stays in the usage.</p>
+<details class="more"><summary><span>Seoul Region rates and the formula</span></summary><div class="more-body prose">
+<p>These are the Seoul Region rates read from the AWS Price List API on 2026-12-06.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>gp3</th><th>gp3a</th><th>io2</th><th>io2a</th></tr>
+</thead>
+<tbody>
+<tr><td>Storage (per GB-month)</td><td>0.0912, provisioned size</td><td>0.0912, usage up to 500 GB</td><td>0.1278, provisioned size</td><td>0.1278, usage up to 500 GB</td></tr>
+<tr><td>Storage above 500 GB</td><td>Same</td><td>0.0684</td><td>Same</td><td>0.1026</td></tr>
+<tr><td>IOPS (per IOPS-month)</td><td>0.0057, above 3,000</td><td>0.0057, all of them</td><td>Tiered from 0.0666</td><td>Same as io2</td></tr>
+<tr><td>Throughput (per MiB/s-month)</td><td>0.0456, above 125</td><td>0.0456, all of it</td><td>Not applicable</td><td>Not applicable</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Amazon EBS rates in the Seoul Region (USD, read on 2026-12-06)</p>
+<p>This is the formula used in the calculation. Usage is the value EBS counts (<code>VolumeConsumedBytes</code>), not the usage of the file system.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">python</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>GP3_GB, IOPS, THR = 0.0912, 0.0057, 0.0456    # USD, Seoul Region
+T1, T2, TIER = 0.0912, 0.0684, 500            # gp3a usage rates and the tier
+
+def gp3(size_gb, iops=3000, thr=125):
+    return GP3_GB * size_gb + IOPS * max(0, iops - 3000) + THR * max(0, thr - 125)
+
+def gp3a(used_gb, iops=3000, thr=125):
+    return T1 * min(used_gb, TIER) + T2 * max(0, used_gb - TIER) + IOPS * iops + THR * thr
+
+gp3a(0)                    # 22.80, the charge at zero usage
+gp3a(0) / GP3_GB           # 250.0, the same amount as GB of gp3 storage
+gp3a(0, iops=1000)         # 11.40, with IOPS lowered to the minimum of 1,000</code></pre></div>
+<p>The minimum IOPS of gp3a is 1,000. On a volume that does not need 3,000 IOPS, lowering IOPS to 1,000 brings the performance charge to 11.40 USD and the empty space needed to break even to 125 GB. On a volume with IOPS and throughput set above what gp3 includes, the gap between the two types stays at 22.80 USD.</p>
+</div></details>
+<details class="more"><summary><span>Break-even usage by volume size</span></summary><div class="more-body prose">
+<p>For each volume size, this is the usage at which gp3a costs the same as gp3. Below it, gp3a is cheaper.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Volume size (GB)</th><th>gp3 monthly cost</th><th>Break-even usage (GB)</th><th>Share of the volume</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">Up to 250</td><td class="num">Up to 22.80</td><td>None</td><td>gp3 is always cheaper</td></tr>
+<tr><td class="num">300</td><td class="num">27.36</td><td class="num">50</td><td class="num">17%</td></tr>
+<tr><td class="num">500</td><td class="num">45.60</td><td class="num">250</td><td class="num">50%</td></tr>
+<tr><td class="num">750</td><td class="num">68.40</td><td class="num">500</td><td class="num">67%</td></tr>
+<tr><td class="num">1,000</td><td class="num">91.20</td><td class="num">833</td><td class="num">83%</td></tr>
+<tr><td class="num">1,250</td><td class="num">114.00</td><td class="num">1,167</td><td class="num">93%</td></tr>
+<tr><td class="num">1,500 and up</td><td class="num">136.80 and up</td><td>The volume size</td><td>gp3a is cheaper even when full</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Break-even usage by volume size (USD, 3,000 IOPS and 125 MiB/s, calculated)</p>
+</div></details>
+<details class="more"><summary><span>What I could not verify</span></summary><div class="more-body prose">
+<ul>
+<li>The amounts on the bill and the usage per usage type. Billing data is compiled a day later.</li>
+<li>gp3a recommendations from AWS Compute Optimizer. A recommendation needs several days of metrics.</li>
+<li>Conversion and snapshot times of volumes larger than 1 TiB. I measured them on 100 GiB volumes only.</li>
+<li>The performance of io2a. On io2a I checked only how usage is counted and TRIM.</li>
+<li>Whether TRIM is passed down on Windows, LVM and software RAID.</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://aws.amazon.com/about-aws/whats-new/2026/11/ebs-adaptive-volumes/" target="_blank" rel="noopener">Amazon EBS announces Adaptive Volumes that charge for the storage you use, not the volume size you provision</a></td><td class="nowrap"><span class="l-ko">What's New</span><span class="l-en">What's New</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://aws.amazon.com/ebs/adaptive-volumes/" target="_blank" rel="noopener">Amazon EBS Adaptive Volumes</a></td><td class="nowrap"><span class="l-ko">제품 페이지</span><span class="l-en">Product page</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://docs.aws.amazon.com/ebs/latest/userguide/ebs-volume-types.html" target="_blank" rel="noopener">Amazon EBS volume types</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://docs.aws.amazon.com/ebs/latest/userguide/general-purpose.html" target="_blank" rel="noopener">Amazon EBS General Purpose SSD volumes</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://docs.aws.amazon.com/ebs/latest/userguide/provisioned-iops.html" target="_blank" rel="noopener">Amazon EBS Provisioned IOPS SSD volumes</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://docs.aws.amazon.com/ebs/latest/userguide/ebs-trim.html" target="_blank" rel="noopener">Amazon EBS volumes TRIM support</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://docs.aws.amazon.com/ebs/latest/userguide/using_cloudwatch_ebs.html" target="_blank" rel="noopener">Amazon CloudWatch metrics for Amazon EBS</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://docs.aws.amazon.com/ebs/latest/userguide/nvme-detailed-performance-stats.html" target="_blank" rel="noopener">Amazon EBS detailed performance statistics</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://docs.aws.amazon.com/ebs/latest/userguide/ebs-modify-volume.html" target="_blank" rel="noopener">Modify an Amazon EBS volume using Elastic Volumes operations</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://aws.amazon.com/ebs/pricing/" target="_blank" rel="noopener">Amazon EBS pricing</a></td><td class="nowrap"><span class="l-ko">제품 페이지</span><span class="l-en">Product page</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://aws.amazon.com/ebs/features/" target="_blank" rel="noopener">Amazon EBS features</a></td><td class="nowrap"><span class="l-ko">제품 페이지</span><span class="l-en">Product page</span></td><td class="nowrap num">2026-12-06</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">이 글의 수치는 2026년 12월 6일 한 계정의 서울 리전(ap-northeast-2)에서 직접 테스트한 결과입니다. 인스턴스는 m8g.4xlarge 1대(Amazon Linux 2023.12, 커널 6.18.65)이고 볼륨은 루트 볼륨을 포함해 18개입니다. 상황마다 볼륨 하나에서 한 번 실행했습니다. fio 성능 비교는 3회, 삭제 직후의 fstrim 확인은 4회 반복했습니다.</span><span class="l-en">The numbers in this post come from my own test in one account in the Seoul Region (ap-northeast-2) on December 6, 2026. The instance is one m8g.4xlarge (Amazon Linux 2023.12, kernel 6.18.65) and there are 18 volumes including the root volume. Each situation ran once on its own volume. The fio performance comparison was repeated three times and the check of an fstrim right after a delete four times.</span></p>
+<p><span class="l-ko">사용량은 CloudWatch 지표 VolumeConsumedBytes의 1시간 값이고 본문의 시각은 UTC입니다. GiB는 2의 30제곱 바이트이며 요금을 계산할 때는 AWS 요금표의 단위 표기(GB)를 그대로 사용했습니다.</span><span class="l-en">Usage is the hourly value of the CloudWatch metric VolumeConsumedBytes, and the times in the post are UTC. A GiB is 2 to the power of 30 bytes, and the cost calculations keep the unit as the AWS price list writes it (GB).</span></p>
+<p><span class="l-ko">요금은 2026년 12월 6일에 AWS Price List API로 조회한 서울 리전 단가로 계산한 값입니다. 청구서와는 대조하지 않았고 스냅샷과 인스턴스의 요금은 넣지 않았습니다.</span><span class="l-en">The costs are calculated from the Seoul Region rates read from the AWS Price List API on December 6, 2026. They were not checked against a bill, and the charges for snapshots and the instance are not included.</span></p>
+<p><span class="l-ko">그림 3의 EBS 사용량 선과 쓰고 바로 TRIM한 데이터의 분석은 지표의 시간대 값과 명령을 실행한 시각으로 추정한 것입니다. AWS가 지표를 집계하는 내부 방식은 문서에 나와 있지 않습니다. XFS에서 삭제 직후의 fstrim이 방금 지운 파일을 놓친 원인도 커널에서 추적하지 않은 추정입니다.</span><span class="l-en">The line of EBS usage in Figure 3 and the analysis of data trimmed right after a write are estimates from the hourly metric values and the times the commands ran. The documentation does not describe how AWS collects the metric internally. The cause of an fstrim right after a delete missing the just-deleted file on XFS is also an estimate that I did not trace in the kernel.</span></p>
+<p><span class="l-ko">본문의 출력에서 볼륨 ID와 인스턴스 ID는 가렸습니다. AWS의 설명은 같은 날 확인한 What's New 게시물과 Amazon EBS 사용 설명서를 기준으로 합니다.</span><span class="l-en">Volume IDs and instance IDs are masked in the output shown in the post. The description of AWS behavior follows the What's New post and the Amazon EBS User Guide as read on the same day.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  /* 접는 상자: 인쇄할 때는 모두 펼친다 */
+  window.addEventListener('beforeprint',function(){var ds=document.querySelectorAll('details.more');for(var i=0;i<ds.length;i++){ds[i].setAttribute('open','')}});
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
