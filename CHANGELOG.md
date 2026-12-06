@@ -62,6 +62,7 @@ No version tags exist yet; all changes accumulate under Unreleased.
 - Add posts: MCP Tool Forge deep-dive, Claude Code advisor cost analysis, Gemma-4-31B vLLM serving benchmark, conntrack idle timeout Nitro v6 impact, project-init and harness-eval plugin deep-dives, model monitoring, seven project deep-dive posts, and the Claude Sonnet 5 Hangul output integrity investigation (1,200-run controlled experiment)
 
 ### Changed
+- Post "Route 53 AZ-affinity routing and AZ locality on Amazon EKS": the last chapter adds one sentence on the order of adoption (with AZ-affinity records in place before the DNS query path is fixed, requests pile up in the AZs where CoreDNS runs)
 - All 50 posts: the number of a chapter now stands in front of its title in the same font and size ("1. The first TCP connection, refused before the sidecar is ready") and no longer as a small number above the title; the menu of a post shows the number with the title. The numbering itself is unchanged
 - The 31 posts written for this blog carry a notice under the date row of the head: "이 글은 AWS의 공식 입장과 무관하며 개인이 테스트한 환경과 결과입니다." (English: "This post does not represent the official position of AWS. It reports the environment and the results of the author's own tests."). The 19 posts republished from the AWS tech blog carry none
 - About page: the introduction is shorter and plainer (two short paragraphs), "Areas of Focus" is now "Areas of Interest" with one short line per card, and the "Technical Leadership" card is "Knowledge Sharing"
@@ -189,6 +190,7 @@ No version tags exist yet; all changes accumulate under Unreleased.
 - 게시물 추가: MCP Tool Forge 심층 분석, Claude Code advisor 비용 분석, Gemma-4-31B vLLM 서빙 벤치마크, conntrack 유휴 타임아웃 Nitro v6 영향 분석, project-init 및 harness-eval 플러그인 심층 분석, 모델 모니터링, 프로젝트 심층 분석 7편, Claude Sonnet 5 한글 출력 무결성 조사(1,200런 통제 실험)
 
 ### Changed
+- 게시물 "Route 53 AZ-affinity routing과 Amazon EKS의 AZ 로컬리티": 마지막 챕터에 적용 순서를 밝히는 문장 추가(DNS 질의 경로를 고치기 전에 AZ-affinity 레코드를 넣으면 CoreDNS가 있는 AZ로 요청이 몰림)
 - 게시물 50편 전체: 챕터 번호를 제목 위의 작은 번호로 두지 않고 제목 앞에 같은 글꼴과 크기로 표시("1. 사이드카 준비 전에 거절되는 첫 TCP 연결"). 글의 이동 메뉴에도 번호가 함께 나옴. 번호 자체는 그대로임
 - 이 블로그에 쓴 게시물 31편의 머리, 게시일 줄 아래에 고지 문장 추가: "이 글은 AWS의 공식 입장과 무관하며 개인이 테스트한 환경과 결과입니다." (영어: "This post does not represent the official position of AWS. It reports the environment and the results of the author's own tests."). AWS 기술 블로그에서 옮겨 실은 19편에는 넣지 않음
 - About 페이지: 소개를 짧고 담백하게 줄임(짧은 문단 둘). "주력 분야"를 "관심 분야"로 바꾸고 카드마다 한 줄로 줄였으며 "기술 리더십" 카드는 "기술 공유"로 바꿈
