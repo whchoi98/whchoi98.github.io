@@ -1,0 +1,1486 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Karpenter 새 노드와 Istio 사이드카 시작 순서</title>
+<meta name="description" content="빌드 Pod가 Istio 사이드카보다 먼저 시작해 생기는 실패는 노드 taint로 막지 못했고 native sidecar와 hold 설정에서 없어졌습니다. Karpenter가 띄운 새 노드에서 직접 테스트했고 istio-cni 구성에 필요한 Istio용 startup taint도 함께 확인했습니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/container/karpenter-new-node-istio-sidecar-startup-order/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --good-bg:#e4f2ea; --warn-bg:#f7eedb; --bad-bg:#f8e5e3;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+.eyebrow{margin:0;font-family:var(--f-data);font-size:12px;letter-spacing:.04em;color:var(--muted)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:4px 0 0;font-size:17px;line-height:1.6;color:var(--ink)}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 언어 이름과 복사 버튼이 있는 상자 */
+.snippet{border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden;min-width:0}
+.snippet-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px 6px 14px;background:var(--soft);border-bottom:1px solid var(--line)}
+.snippet-bar .lang{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent}
+button.copy{font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);cursor:pointer}
+button.copy:hover{border-color:var(--accent);color:var(--accent)}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:var(--good);color:var(--good)}
+/* 접는 상자: 명령, 로그, 전체 결과처럼 따라 하거나 검증하려는 독자가 펼쳐 보는 내용 */
+details.more{border:1px solid var(--line);border-radius:10px;background:var(--surface);min-width:0}
+details.more>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;font-size:13.5px;font-weight:700;color:var(--ink);cursor:pointer;list-style:none;border-radius:10px}
+details.more>summary::-webkit-details-marker{display:none}
+details.more>summary::before{content:"";flex:none;width:6px;height:6px;margin-left:2px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s}
+details.more[open]>summary::before{transform:rotate(45deg)}
+details.more>summary::after{content:"펼치기";margin-left:auto;font-size:12px;font-weight:400;color:var(--muted);white-space:nowrap}
+details.more[open]>summary::after{content:"접기"}
+html[data-lang="en"] details.more>summary::after{content:"Show"}
+html[data-lang="en"] details.more[open]>summary::after{content:"Hide"}
+details.more>summary:hover{color:var(--accent)}
+details.more[open]>summary{background:var(--soft);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.more-body{padding:16px 16px 18px}
+.more-body>:first-child{margin-top:0}
+.prose>details.more{margin-top:20px}
+.prose>details.more+*{margin-top:20px}
+.prose>details.more+details.more{margin-top:8px}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;white-space:nowrap;line-height:1.6}
+.pill.good{background:var(--good-bg);color:var(--good)}
+.pill.warn{background:var(--warn-bg);color:var(--warn)}
+.pill.bad{background:var(--bad-bg);color:var(--bad)}
+.pill.info{background:var(--soft);color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy,details.more>summary::after{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  details.more{break-inside:auto}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-06</span><span class="l-en">Published 2026-12-06</span></span><span>Container</span><span><span class="l-ko">읽는 시간 9분</span><span class="l-en">9 min read</span></span><span class="wide basis" data-storyline="troubleshoot"><span class="l-ko">직접 테스트: 서울 리전의 Amazon EKS 1.37, Karpenter 1.15.3, Cilium 1.20.5, Istio 1.32.1, 새 노드 87대, 사이드카 주입 방식마다 4회 반복(istio-cni 구성은 2회)</span><span class="l-en">Tested first-hand: Amazon EKS 1.37, Karpenter 1.15.3, Cilium 1.20.5 and Istio 1.32.1 in the Seoul Region, 87 new nodes, 4 rounds per sidecar injection mode (2 rounds for the istio-cni setup)</span></span></div>
+<h1><span class="l-ko">Karpenter 새 노드와 Istio 사이드카 시작 순서</span><span class="l-en">Istio sidecar start order on new Karpenter nodes</span></h1>
+<p class="thesis"><span class="l-ko">애플리케이션 컨테이너가 Istio 사이드카(같은 Pod에서 트래픽을 대신 받는 프록시 컨테이너)보다 먼저 시작해 생기는 실패는 노드 taint로 막지 못합니다. 노드 taint는 허용하지 않는 Pod가 그 노드에 배치되지 않게 하는 표시여서 Pod가 노드에 배치되는 시점만 늦추기 때문입니다. 서울 리전의 Amazon EKS에 노드를 자동으로 띄우는 Karpenter, 네트워크 플러그인 Cilium, 서비스 메시 Istio를 설치하고 새 노드 87대에 빌드 역할의 Pod를 띄워 직접 테스트해 보았습니다. 사이드카를 일반 컨테이너로 주입한 Pod는 준비가 끝난 노드에서도 12개가 모두 첫 TCP 연결에 실패했고 사이드카가 준비되기까지는 중앙값으로 944ms가 걸렸습니다. 사이드카를 init 컨테이너(애플리케이션보다 먼저 실행되는 컨테이너)로 먼저 시작하는 native sidecar와 애플리케이션 시작을 미루는 hold 설정에서는 실패가 없었습니다. Istio의 트래픽 설정을 노드 에이전트에 맡기는 istio-cni 구성에서는 새 노드에 임시로 붙였다가 준비되면 제거하는 startup taint를 Istio용으로 하나 더 두어야 했습니다. m6g.large 노드와 Python 프로브로 얻은 결과이고 실제 빌드 도구로는 확인하지 않았습니다.</span><span class="l-en">A node taint cannot prevent the failure that happens when the application container starts before the Istio sidecar, the proxy container that takes the traffic of the same Pod. A node taint is a mark that keeps Pods that do not tolerate it off a node, so it only delays the moment a Pod is placed on the node. I tested this first-hand on Amazon EKS in the Seoul Region with Karpenter, which launches nodes automatically, the Cilium network plugin and the Istio service mesh, by starting Pods that play a build on 87 new nodes. Pods with the sidecar injected as a regular container failed their first TCP connection 12 out of 12 even on nodes that were fully ready, and the sidecar took a median of 944 ms to become ready. The native sidecar, which starts the sidecar first as an init container (a container that runs before the application), and the hold setting, which delays the application, gave no failures. In an istio-cni setup, where a node agent takes over the traffic setup of Istio, one more startup taint for Istio was needed, a temporary taint put on a new node and removed once the agent is ready. The results come from m6g.large nodes and a Python probe, and I did not confirm them with real build tools.</span></p>
+<div class="tags"><span>#Amazon EKS</span><span>#Karpenter</span><span>#Istio</span><span>#Cilium</span><span>#Native Sidecar</span><span>#Startup Taint</span><span>#Istio CNI</span></div>
+<ul class="facts"><li><span class="l-ko"><b>원인</b>: 사이드카를 일반 컨테이너로 주입한 Pod에서는 kubelet(노드에서 컨테이너를 실행하는 에이전트)이 빌드 컨테이너와 사이드카를 기다림 없이 이어서 시작합니다. 그래서 빌드의 첫 TCP 연결이 아직 열리지 않은 사이드카 포트로 가서 거절됩니다.</span><span class="l-en"><b>Cause</b>: in a Pod with the sidecar injected as a regular container, the kubelet, the agent that runs containers on the node, starts the build container and the sidecar one after another without waiting. The first TCP connection of the build therefore goes to a sidecar port that is not open yet and is refused.</span></li><li><span class="l-ko"><b>노드 taint의 범위</b>: Cilium용 startup taint를 둔 새 노드와 이미 준비된 노드에서 결과가 같았으므로 taint를 더 두어도 이 실패는 줄지 않습니다.</span><span class="l-en"><b>Reach of node taints</b>: the result was the same on a new node with the startup taint for Cilium and on a node that was already ready, so more taints do not reduce this failure.</span></li><li><span class="l-ko"><b>native sidecar</b>: 사이드카가 준비된 뒤에 빌드가 시작하고 빌드가 끝나면 Pod가 <code>Succeeded</code>로 끝나므로 한 번 실행하고 끝나는 빌드 Pod에 맞습니다.</span><span class="l-en"><b>Native sidecar</b>: the build starts after the sidecar is ready and the Pod ends as <code>Succeeded</code> when the build ends, which fits a build Pod that runs once and exits.</span></li><li><span class="l-ko"><b>hold</b>: <code>holdApplicationUntilProxyStarts</code>도 실패를 없앴지만 빌드가 끝난 뒤에도 사이드카가 남아 Pod가 <code>Running</code>에 머무르므로 빌드가 사이드카에 종료를 요청해야 합니다.</span><span class="l-en"><b>Hold</b>: <code>holdApplicationUntilProxyStarts</code> also removed the failures, but the sidecar stays after the build ends and the Pod remains <code>Running</code>, so the build has to ask the sidecar to exit.</span></li><li><span class="l-ko"><b>istio-cni</b>: Karpenter의 노드 정의인 NodePool의 <code>startupTaints</code>에 <code>cni.istio.io/not-ready</code>를 더해야 새 노드의 첫 Pod가 실패하지 않습니다. 이 taint는 Istio 컨트롤 플레인인 istiod의 untaint 컨트롤러를 활성화해야 제거됩니다.</span><span class="l-en"><b>istio-cni</b>: add <code>cni.istio.io/not-ready</code> to <code>startupTaints</code> of the NodePool, the node definition of Karpenter, or the first Pod on a new node fails. The taint is removed only when the untaint controller is turned on in istiod, the Istio control plane.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">노드 taint가 닿지 않는 Pod 안의 시작 순서</a><a href="#ko-s2">사이드카 준비 전에 거절되는 첫 TCP 연결</a><a href="#ko-s3">준비된 노드에서도 되풀이된 실패</a><a href="#ko-s4">Pod 구성이 정하는 시작 순서와 native sidecar</a><a href="#ko-s5">istio-cni 구성에 필요한 Istio용 startup taint</a><a href="#ko-s6">최종 해결 방법과 적용 기준</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">The start order inside the Pod, out of reach of node taints</a><a href="#en-s2">The first TCP connection, refused before the sidecar is ready</a><a href="#en-s3">The same failure on nodes that were ready</a><a href="#en-s4">The Pod spec that sets the start order, and the native sidecar</a><a href="#en-s5">The Istio startup taint that an istio-cni setup needs</a><a href="#en-s6">The final fix and when to apply it</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>노드 taint가 닿지 않는 Pod 안의 시작 순서</h2></header><div class="prose">
+<p>Karpenter는 배치할 곳이 없는 Pod가 생기면 새 노드를 띄우므로 CI 빌드처럼 한 번 실행하고 끝나는 Pod는 막 등록된 노드에서 시작하는 경우가 많습니다. Cilium과 Istio를 함께 사용하는 클러스터에서는 이때 네트워크 구성 요소가 준비되기 전에 빌드가 먼저 시작해 실패하는 일이 생기고 보통 노드 taint로 Pod 배치를 늦춰 대응합니다.</p>
+<p>이 문제를 재현해 보니 실패는 서로 다른 두 곳에서 생겼고 노드 taint는 그 가운데 한 곳에만 닿았습니다. taint는 Pod가 노드에 배치되는 시점을 늦출 뿐이고 배치된 Pod 안에서 컨테이너가 시작하는 순서는 Pod 구성이 정합니다. 빌드 컨테이너가 Istio 사이드카보다 먼저 시작하는 Pod는 준비가 끝난 노드에서도 같은 실패를 냈습니다.</p>
+<p>증상은 빌드의 첫 네트워크 호출에서 나타납니다. 아래는 이번 테스트에서 빌드 역할을 맡은 프로브 Pod의 기록입니다. DNS 조회는 첫 시도에 성공했지만 클러스터 안의 Service와 외부 HTTPS로 가는 첫 TCP 연결은 거절됐습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>dns_cluster  {"first_ok":true,"first_err":null,"attempts":1,"ok_at_ms":10}
+svc_open     {"first_ok":false,"first_err":"ConnectionRefusedError: [Errno 111] Connection refused","attempts":5,"ok_at_ms":1133}
+ext_https    {"first_ok":false,"first_err":"ConnectionRefusedError: [Errno 111] Connection refused","attempts":4,"ok_at_ms":991}</code></pre></div>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-new-node-istio-sidecar-startup-order-assets/fig01-setup.png" alt="테스트 구성도. 왼쪽 시스템 노드에는 Karpenter, istiod, 프로브가 호출하는 Service가 있고 가운데에는 Karpenter가 Pod마다 한 대씩 띄운 새 노드와 그 안의 Cilium 에이전트, istio-cni 에이전트, 프로브 Pod의 컨테이너가 있다. 오른쪽에는 startup taint가 다른 NodePool 세 가지와 사이드카 주입 방식 네 가지가 있고 아래에는 프로브가 기록하는 항목이 있다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 테스트 구성: Karpenter가 띄운 새 노드와 빌드 역할의 프로브 Pod</figcaption></figure>
+<p>서울 리전에 테스트 전용 Amazon EKS 클러스터를 만들고 Karpenter, Cilium, Istio를 설치했습니다. Cilium은 Amazon VPC CNI 뒤에 연결하는 chaining 방식이고 Istio는 사이드카 방식입니다. Karpenter의 NodePool은 startup taint만 다른 세 가지를 두었고 사이드카 주입 방식 네 가지로 프로브 Pod를 새 노드와 이미 준비된 노드에 띄웠습니다. 프로브는 컨테이너가 시작하자마자 DNS, 클러스터 안의 Service, Kubernetes API 서버, 외부 HTTPS를 재시도 없이 호출하고 첫 시도의 결과와 성공할 때까지 걸린 시간을 남깁니다.</p>
+<p>확인하려는 것은 노드 taint를 어떻게 두어도 남는 실패가 어디에서 생기는지와 그 실패를 없애는 설정이 빌드 Pod의 종료와 시작 시간에 주는 영향입니다.</p>
+<details class="more"><summary><span>테스트 환경과 설치한 버전</span></summary><div class="more-body prose">
+<p>테스트에 사용한 구성입니다. Karpenter가 띄우는 노드와 시스템 노드는 모두 프라이빗 서브넷에 있습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>값</th></tr>
+</thead>
+<tbody>
+<tr><td>리전</td><td>서울(ap-northeast-2)</td></tr>
+<tr><td>Kubernetes</td><td>Amazon EKS 1.37(v1.37.1), Amazon Linux 2023</td></tr>
+<tr><td>시스템 노드</td><td>m7g.large 2대. Karpenter, istiod, 프로브가 호출하는 대상 Pod를 둡니다</td></tr>
+<tr><td>빌드 노드</td><td>Karpenter 1.15.3이 프로브 Pod마다 한 대씩 띄운 m6g.large 온디맨드 인스턴스</td></tr>
+<tr><td>CNI</td><td>Amazon VPC CNI와 Cilium 1.20.5(chaining 방식, kube-proxy 유지)</td></tr>
+<tr><td>서비스 메시</td><td>Istio 1.32.1 사이드카 방식. 앞의 테스트는 <code>istio-init</code>, 마지막 테스트는 istio-cni</td></tr>
+<tr><td>프로브 Pod</td><td><code>restartPolicy: Never</code>, 컨테이너 시작 직후 재시도 없이 네트워크 호출</td></tr>
+</tbody>
+</table></div>
+<p class="cap">테스트 환경(2026년 12월 6일)</p>
+<p>설치한 Helm 차트와 버전입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ helm list -A -o json | jq -r '.[] | [.name, .namespace, .status, .chart, .app_version] | @tsv' | column -t
+cilium      kube-system   deployed  cilium-1.20.5     1.20.5
+istio-base  istio-system  deployed  base-1.32.1       1.32.1
+istio-cni   istio-system  deployed  cni-1.32.1        1.32.1
+istiod      istio-system  deployed  istiod-1.32.1     1.32.1
+karpenter   kube-system   deployed  karpenter-1.15.3  1.15.3</code></pre></div>
+<p>Cilium은 <a href="https://docs.cilium.io/en/stable/network/servicemesh/istio/" target="_blank" rel="noopener">Cilium 문서의 Istio 통합 안내</a>대로 kube-proxy를 유지하는 구성으로 설치했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ helm upgrade --install cilium cilium --repo https://helm.cilium.io --version 1.20.5 -n kube-system \
+    --set cni.chainingMode=aws-cni --set cni.exclusive=false \
+    --set enableIPv4Masquerade=false --set routingMode=native --wait --timeout 10m
+
+$ kubectl -n kube-system get cm cilium-config -o yaml \
+    | grep -E 'cni-chaining-mode|cni-exclusive|kube-proxy-replacement|enable-ipv4-masquerade|routing-mode'
+  cni-chaining-mode: aws-cni
+  cni-exclusive: "false"
+  enable-ipv4-masquerade: "false"
+  kube-proxy-replacement: "false"
+  routing-mode: native</code></pre></div>
+</div></details>
+<details class="more"><summary><span>용어와 구성 요소의 역할</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>용어</th><th>뜻</th></tr>
+</thead>
+<tbody>
+<tr><td>taint</td><td>노드에 붙이는 표시입니다. 이 표시를 허용(toleration)하지 않는 Pod는 그 노드에 배치되지 않습니다</td></tr>
+<tr><td>startup taint</td><td>Karpenter가 새 노드에 붙여서 내보내는 임시 taint입니다. 다른 구성 요소가 준비를 마치고 제거한다고 가정합니다</td></tr>
+<tr><td>사이드카</td><td>애플리케이션 컨테이너와 같은 Pod에서 실행되는 Istio의 프록시 컨테이너(<code>istio-proxy</code>)입니다. Pod의 TCP 트래픽이 이 프록시를 거칩니다</td></tr>
+<tr><td><code>istio-init</code></td><td>Pod의 트래픽을 사이드카로 돌리는 iptables 규칙을 적용하는 init 컨테이너입니다</td></tr>
+<tr><td>istio-cni</td><td>같은 규칙을 노드의 에이전트(DaemonSet)가 Pod를 만들 때 적용하는 구성입니다. Pod에는 <code>istio-init</code> 대신 규칙을 검사하는 <code>istio-validation</code>이 들어갑니다</td></tr>
+<tr><td>native sidecar</td><td>사이드카를 <code>restartPolicy: Always</code>인 init 컨테이너로 넣는 주입 방식입니다</td></tr>
+<tr><td>hold</td><td>사이드카가 준비될 때까지 다른 컨테이너의 시작을 미루는 <code>holdApplicationUntilProxyStarts</code> 설정입니다</td></tr>
+<tr><td>NodePool</td><td>Karpenter가 띄울 노드의 조건과 taint를 정의하는 리소스입니다</td></tr>
+<tr><td>untaint 컨트롤러</td><td>istio-cni 에이전트가 준비된 노드에서 <code>cni.istio.io/not-ready</code> taint를 제거하는 istiod의 기능입니다</td></tr>
+<tr><td>kubelet</td><td>노드에서 Pod의 컨테이너를 시작하고 관리하는 에이전트입니다</td></tr>
+</tbody>
+</table></div>
+<p class="cap">이 글에서 사용하는 용어</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>사이드카 준비 전에 거절되는 첫 TCP 연결</h2><p class="lede">사이드카를 일반 컨테이너로 주입한 Pod 12개는 모두 첫 TCP 연결이 거절됐고 사이드카가 준비되기까지는 중앙값 944ms가 걸렸습니다.</p></header><div class="prose">
+<p>Cilium용 startup taint를 둔 NodePool에서 사이드카를 일반 컨테이너로 주입한 프로브 Pod를 새 노드 12대에 하나씩 띄웠습니다. 표 1은 확인 항목마다 첫 시도에 실패한 Pod의 수입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>확인 항목</th><th>프로토콜</th><th>첫 시도에 실패한 Pod</th></tr>
+</thead>
+<tbody>
+<tr><td>클러스터 안의 이름 DNS 조회</td><td>UDP</td><td class="num">0 / 12</td></tr>
+<tr><td>외부 도메인 DNS 조회</td><td>UDP</td><td class="num">0 / 12</td></tr>
+<tr><td>Service(네트워크 정책 없음)</td><td>TCP</td><td class="num">12 / 12</td></tr>
+<tr><td>Service(CiliumNetworkPolicy로 프로브만 허용)</td><td>TCP</td><td class="num">12 / 12</td></tr>
+<tr><td>Pod IP로 직접 연결</td><td>TCP</td><td class="num">12 / 12</td></tr>
+<tr><td>Kubernetes API 서버</td><td>TCP, TLS</td><td class="num">12 / 12</td></tr>
+<tr><td>외부 HTTPS</td><td>TCP, TLS</td><td class="num">12 / 12</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> 사이드카를 일반 컨테이너로 주입한 Pod의 확인 항목별 첫 시도 결과(새 노드 12대)</p>
+<p>UDP는 통과하고 TCP만 막힌 이유는 Pod 구성에 있습니다. 사이드카 방식의 Istio에서는 init 컨테이너 <code>istio-init</code>이 Pod에서 나가는 TCP를 사이드카의 포트로 돌리는 iptables 규칙을 먼저 적용합니다. 그 다음에 노드의 kubelet은 <code>containers</code>에 적힌 컨테이너를 차례로 시작하면서 앞 컨테이너가 준비되기를 기다리지 않습니다. 주입된 Pod에는 빌드 컨테이너가 사이드카보다 앞에 있었으므로 빌드의 첫 연결은 아직 열리지 않은 사이드카 포트로 가서 거절됐습니다. DNS 질의는 UDP여서 이 규칙에 걸리지 않습니다.</p>
+<p>빌드 컨테이너가 시작한 뒤 사이드카가 준비되기까지는 중앙값 944ms, 최대 1,362ms가 걸렸습니다. 프로브는 0.25초 간격으로 다시 시도했고 가장 늦은 Pod에서는 1,452ms에 모든 항목이 통과했습니다. 이 Pod 12개에서 나온 첫 시도 실패 60건은 모두 <code>ConnectionRefusedError</code>였습니다. 첫 호출을 재시도하지 않는 빌드 단계라면 실패하고 2초 넘게 재시도하는 단계라면 통과하는 길이입니다.</p>
+<details class="more"><summary><span>프로브 Pod의 확인 항목과 매니페스트</span></summary><div class="more-body prose">
+<p>프로브는 컨테이너가 시작하면 확인 항목마다 스레드를 하나씩 띄워 동시에 호출합니다. 첫 시도의 결과가 재시도 없는 빌드가 보는 결과이고 그 뒤로는 0.25초 간격으로 성공할 때까지 다시 시도해 걸린 시간을 남깁니다. 사이드카의 준비 상태는 리다이렉트 대상이 아닌 <code>127.0.0.1:15021/healthz/ready</code>로 확인했습니다. 첫 호출은 스크립트가 시작하고 중앙값 8ms 뒤에 나갔습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>호출</th><th>빌드에서 해당하는 일</th></tr>
+</thead>
+<tbody>
+<tr><td><code>dns_cluster</code></td><td>클러스터 안의 이름으로 UDP DNS 질의 한 번</td><td>내부 서비스 이름 조회</td></tr>
+<tr><td><code>dns_external</code></td><td>외부 도메인으로 UDP DNS 질의 한 번</td><td>외부 저장소 이름 조회</td></tr>
+<tr><td><code>svc_open</code></td><td>네트워크 정책이 없는 Service의 ClusterIP로 HTTP GET</td><td>클러스터 안의 캐시나 아티팩트 서버 호출</td></tr>
+<tr><td><code>svc_policy</code></td><td>CiliumNetworkPolicy가 프로브만 허용하는 Service의 ClusterIP로 HTTP GET</td><td>정책이 적용된 내부 서비스 호출</td></tr>
+<tr><td><code>pod_direct</code></td><td>대상 Pod의 IP로 HTTP GET</td><td>Service 부하 분산을 거치지 않는 호출</td></tr>
+<tr><td><code>apiserver</code></td><td>Kubernetes API 서버의 <code>/version</code>으로 HTTPS GET(인증서 검증)</td><td>kubectl이나 클라이언트 라이브러리 호출</td></tr>
+<tr><td><code>ext_https</code></td><td>Amazon S3 리전 엔드포인트로 HTTPS GET(인증서 검증)</td><td>패키지나 소스 내려받기</td></tr>
+</tbody>
+</table></div>
+<p class="cap">프로브의 확인 항목</p>
+<p>프로브 Pod의 매니페스트입니다. 대상 Service와 Pod는 시스템 노드에 있고 메시에 넣지 않았습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: bp-r103511-classic-3
+  namespace: kc-probe
+  labels:
+    app: build-probe
+    run: r103511
+    mode: classic
+    sidecar.istio.io/inject: "true"
+  annotations:
+    sidecar.istio.io/nativeSidecar: "false"    # 주입 방식마다 label과 annotation만 다릅니다
+spec:
+  restartPolicy: Never                          # 빌드는 한 번 실행하고 시작에 실패하면 빌드 실패입니다
+  terminationGracePeriodSeconds: 5
+  nodeSelector:
+    karpenter.sh/nodepool: build-ciltaint
+  affinity:
+    podAntiAffinity:                            # 같은 회차의 Pod가 한 노드에 모이지 않게 해서 Pod마다 새 노드를 띄웁니다
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels: {run: r103511}
+          topologyKey: kubernetes.io/hostname
+  containers:
+    - name: build
+      image: public.ecr.aws/docker/library/python:3.12-alpine
+      command: ["python3", "-u", "/probe/probe.py"]
+      # env: 호출할 Service와 Pod의 주소, Pod 이름과 노드 이름 (생략)
+      resources:
+        requests: {cpu: 200m, memory: 128Mi}
+      volumeMounts:
+        - {name: probe, mountPath: /probe}
+  volumes:
+    - name: probe
+      configMap: {name: kc-probe-script}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>명령과 출력: 프로브 기록과 컨테이너 시작 시각</span></summary><div class="more-body prose">
+<p>한 회차에서 주입 방식별로 Pod 하나씩을 골라 읽은 기록입니다. 일반 컨테이너로 주입한 Pod에서는 빌드 컨테이너가 사이드카보다 먼저 시작했습니다. 컨테이너 시작 시각은 초 단위입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 프로브가 표준 출력에 남긴 JSON 한 줄을 kubectl logs로 모은 파일(probe.jsonl)에서 읽습니다
+$ jq -r 'select(.pod=="bp-r103511-classic-3") | .checks | {dns_cluster, svc_open, ext_https}
+    | to_entries[] | "\(.key)\t\(.value | {first_ok, first_err, attempts, ok_at_ms} | tojson)"' probe.jsonl | column -t -s$'\t'
+dns_cluster  {"first_ok":true,"first_err":null,"attempts":1,"ok_at_ms":10}
+svc_open     {"first_ok":false,"first_err":"ConnectionRefusedError: [Errno 111] Connection refused","attempts":5,"ok_at_ms":1133}
+ext_https    {"first_ok":false,"first_err":"ConnectionRefusedError: [Errno 111] Connection refused","attempts":4,"ok_at_ms":991}
+
+# 같은 회차에서 주입 방식별로 Pod 하나씩: 첫 시도에 실패한 항목과 사이드카가 준비된 시각(ms)
+$ jq -r 'select(.pod|test("classic-3|hold-6|native-10")) | "\(.pod)\tfailed_first=\(.failed_first|tojson)\tsidecar_ready=\(.info.sidecar_ready|{first_ok,ok_at_ms}|tojson)"' probe.jsonl | column -t -s$'\t'
+bp-r103511-classic-3  failed_first=["apiserver","ext_https","pod_direct","svc_open","svc_policy"]  sidecar_ready={"first_ok":false,"ok_at_ms":1135}
+bp-r103511-hold-6     failed_first=[]                                                              sidecar_ready={"first_ok":true,"ok_at_ms":54}
+bp-r103511-native-10  failed_first=[]                                                              sidecar_ready={"first_ok":true,"ok_at_ms":66}
+
+# 일반 컨테이너로 주입한 Pod의 컨테이너 시작 시각(kubectl get pods -o json을 저장한 pods.json)
+$ jq -r '.items[] | select(.metadata.name=="bp-r103511-classic-3") | .status.containerStatuses[]
+    | [.name, (.state|keys[0]), (.state[]|.startedAt)] | @tsv' pods.json | column -t -s$'\t'
+build        terminated  2026-12-06T10:37:27Z
+istio-proxy  running     2026-12-06T10:37:28Z</code></pre></div>
+</div></details>
+<details class="more"><summary><span>출력: <code>istio-init</code>의 실행 인자와 권한</span></summary><div class="more-body prose">
+<p><code>-p 15001</code>이 Pod에서 나가는 TCP를 받을 사이드카 포트이고 <code>-u 1337</code>은 리다이렉트에서 제외할 사이드카의 사용자 ID입니다. 이 컨테이너에는 NET_ADMIN과 NET_RAW 권한이 필요합니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ jq -r '.items[] | select(.metadata.name=="bp-r103511-classic-3") | .spec.initContainers[] | select(.name=="istio-init")
+    | (.args|join(" ")), ("caps=" + (.securityContext.capabilities.add|join(",")))' pods.json
+istio-iptables -p 15001 -z 15006 -u 1337 -m REDIRECT -i * -x  -b * -d 15090,15021,15020 --log_output_level=default:info
+caps=NET_ADMIN,NET_RAW</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>준비된 노드에서도 되풀이된 실패</h2><p class="lede">새 노드와 준비된 노드, startup taint가 있는 NodePool과 없는 NodePool에서 결과가 같았으므로 노드 taint로는 이 실패를 줄이지 못합니다.</p></header><div class="prose">
+<p>실패가 노드 준비와 관계있는지 보려고 노드 조건을 바꿔 같은 프로브를 띄웠습니다. 새 노드에서 프로브가 끝난 뒤 같은 노드에 Pod를 한 번 더 띄웠고 startup taint를 뺀 NodePool에서도 반복했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>노드 조건</th><th>사이드카 없음</th><th>일반 컨테이너로 주입한 사이드카</th></tr>
+</thead>
+<tbody>
+<tr><td>Cilium용 startup taint를 둔 새 노드</td><td class="num">0 / 12</td><td class="num">12 / 12</td></tr>
+<tr><td>같은 노드에 다시 띄운 Pod(에이전트 준비 완료, 이미지 캐시됨)</td><td class="num">0 / 12</td><td class="num">12 / 12</td></tr>
+<tr><td>startup taint가 없는 새 노드</td><td class="num">테스트하지 않음</td><td class="num">6 / 6</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> 노드 조건별 첫 시도에 실패한 Pod의 수</p>
+<p>사이드카가 없는 Pod는 새 노드에서도 실패가 없었습니다. CiliumNetworkPolicy가 적용된 Service까지 첫 시도에 통과했으므로 Cilium 쪽 준비는 지금의 taint로 충분했습니다. 사이드카를 일반 컨테이너로 주입한 Pod는 노드의 에이전트가 모두 준비되고 이미지가 캐시된 뒤에도 12개가 모두 실패했습니다. 준비된 노드에서는 사이드카가 준비되는 시간이 중앙값 558ms로 줄었지만 빌드의 첫 연결은 여전히 그보다 먼저 나갔습니다.</p>
+<p>startup taint를 뺀 NodePool에서도 결과는 같았습니다. Cilium operator가 이 NodePool의 노드에도 등록 직후에 같은 키의 taint를 붙여서 Pod가 Cilium보다 먼저 배치되지는 않았습니다. <a href="https://karpenter.sh/docs/concepts/nodepools/" target="_blank" rel="noopener">Karpenter 문서</a>와 <a href="https://docs.cilium.io/en/stable/installation/taints/" target="_blank" rel="noopener">Cilium 문서</a>는 이 taint를 NodePool의 <code>startupTaints</code>에 두도록 권장하고 그렇게 하면 노드가 등록되는 시점부터 taint가 붙어 있습니다.</p>
+<details class="more"><summary><span>설정: startup taint만 다른 NodePool</span></summary><div class="more-body prose">
+<p>Cilium용 startup taint를 둔 NodePool의 매니페스트와 세 NodePool의 startup taint입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 세 NodePool은 startupTaints만 다릅니다 (build-notaint에는 startupTaints가 없습니다)
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: build-ciltaint
+spec:
+  template:
+    metadata:
+      labels: {role: build}
+    spec:
+      nodeClassRef: {group: karpenter.k8s.aws, kind: EC2NodeClass, name: kc}
+      requirements:
+        - {key: kubernetes.io/arch, operator: In, values: [arm64]}
+        - {key: karpenter.sh/capacity-type, operator: In, values: [on-demand]}
+        - {key: node.kubernetes.io/instance-type, operator: In, values: [m7g.large, m6g.large]}
+      startupTaints:
+        - {key: node.cilium.io/agent-not-ready, value: "true", effect: NoExecute}
+      expireAfter: 2h
+  limits: {cpu: 40}
+  disruption: {consolidationPolicy: WhenEmpty, consolidateAfter: 10m}</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ kubectl get nodepool -o custom-columns='NAME:.metadata.name,STARTUP-TAINTS:.spec.template.spec.startupTaints[*].key'
+NAME               STARTUP-TAINTS
+build-ciltaint     node.cilium.io/agent-not-ready
+build-istiotaint   node.cilium.io/agent-not-ready,cni.istio.io/not-ready
+build-notaint      &lt;none&gt;</code></pre></div>
+</div></details>
+<details class="more"><summary><span>기록: startup taint가 없는 NodePool의 노드에 붙은 taint</span></summary><div class="more-body prose">
+<p>이 노드에서는 등록 4초 뒤의 기록부터 Cilium의 taint가 보였고 native sidecar로 주입한 Pod는 taint가 제거된 뒤에 배치돼 <code>Succeeded</code>로 끝났습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># startupTaints가 없는 NodePool의 노드 하나 (노드 생성 10:51:21 UTC, 0.5초 간격으로 읽은 상태, 일부 줄 생략)
+10:51:21 node &lt;node&gt; ready=False taints=node.cloudprovider.kubernetes.io/uninitialized,node.kubernetes.io/not-ready
+10:51:25 node &lt;node&gt; ready=False taints=node.cilium.io/agent-not-ready,node.kubernetes.io/not-ready
+10:51:42 node &lt;node&gt; ready=True taints=node.cilium.io/agent-not-ready
+10:51:59 node &lt;node&gt; ready=True taints=-
+10:52:02 pod bp-r105057-native-5 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-init:waiting/PodInitializing istio-proxy:waiting/PodInitializing
+10:52:03 agent &lt;node&gt;/cilium Running ready=True
+10:52:23 pod bp-r105057-native-5 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-init:terminated/Completed+ready istio-proxy:running+ready
+10:52:30 pod bp-r105057-native-5 Running node=&lt;node&gt; build:running+ready istio-init:terminated/Completed+ready istio-proxy:running+ready
+10:52:36 pod bp-r105057-native-5 Succeeded node=&lt;node&gt; build:terminated/Completed istio-init:terminated/Completed+ready istio-proxy:terminated/Completed
+
+# Cilium operator의 taint 설정 (차트 1.20.5의 기본값)
+$ kubectl -n kube-system get cm cilium-config -o yaml | grep -i taint
+  agent-not-ready-taint-key: node.cilium.io/agent-not-ready
+  remove-cilium-node-taints: "true"
+  set-cilium-node-taints: "true"</code></pre></div>
+</div></details>
+<details class="more"><summary><span>전체 결과: 구성과 주입 방식별 프로브 집계</span></summary><div class="more-body prose">
+<p>시간 칸은 중앙값과 최대값입니다. 준비된 노드는 새 노드에서 프로브가 끝난 뒤 같은 노드에 다시 띄운 Pod입니다. 아래 네 줄은 istio-cni를 설치한 뒤의 결과입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>NodePool의 startup taint</th><th>노드</th><th>주입 방식</th><th>Pod</th><th>빌드를 시작하지 못한 Pod</th><th>첫 시도에 실패한 Pod</th><th>사이드카 준비(ms)</th><th>모든 항목 통과(ms)</th><th>Pod 생성부터 빌드 시작(초)</th><th>빌드가 끝난 뒤 Pod 상태</th></tr>
+</thead>
+<tbody>
+<tr><td>Cilium용</td><td>새 노드</td><td>사이드카 없음</td><td class="num">12</td><td class="num">0</td><td class="num">0</td><td class="num">-</td><td class="num">116 / 217</td><td class="num">75 / 77</td><td>Succeeded 12</td></tr>
+<tr><td>Cilium용</td><td>새 노드</td><td>일반 컨테이너</td><td class="num">12</td><td class="num">0</td><td class="num">12</td><td class="num">944 / 1362</td><td class="num">1017 / 1452</td><td class="num">84 / 88</td><td>Running 12</td></tr>
+<tr><td>Cilium용</td><td>새 노드</td><td>일반 컨테이너와 hold</td><td class="num">12</td><td class="num">0</td><td class="num">0</td><td class="num">48 / 134</td><td class="num">130 / 204</td><td class="num">88 / 92</td><td>Running 12</td></tr>
+<tr><td>Cilium용</td><td>새 노드</td><td>hold와 종료 요청</td><td class="num">3</td><td class="num">0</td><td class="num">0</td><td class="num">60 / 84</td><td class="num">148 / 151</td><td class="num">88 / 88</td><td>Succeeded 3</td></tr>
+<tr><td>Cilium용</td><td>새 노드</td><td>native sidecar</td><td class="num">12</td><td class="num">0</td><td class="num">0</td><td class="num">43 / 80</td><td class="num">150 / 175</td><td class="num">88 / 94</td><td>Succeeded 12</td></tr>
+<tr><td>Cilium용</td><td>준비된 노드</td><td>사이드카 없음</td><td class="num">12</td><td class="num">0</td><td class="num">0</td><td class="num">-</td><td class="num">60 / 73</td><td class="num">5 / 5</td><td>Succeeded 12</td></tr>
+<tr><td>Cilium용</td><td>준비된 노드</td><td>일반 컨테이너</td><td class="num">12</td><td class="num">0</td><td class="num">12</td><td class="num">558 / 1049</td><td class="num">640 / 1135</td><td class="num">5 / 7</td><td>Running 12</td></tr>
+<tr><td>Cilium용</td><td>준비된 노드</td><td>일반 컨테이너와 hold</td><td class="num">12</td><td class="num">0</td><td class="num">0</td><td class="num">38 / 50</td><td class="num">106 / 128</td><td class="num">5 / 7</td><td>Running 12</td></tr>
+<tr><td>Cilium용</td><td>준비된 노드</td><td>native sidecar</td><td class="num">12</td><td class="num">0</td><td class="num">0</td><td class="num">29 / 56</td><td class="num">110 / 160</td><td class="num">8 / 8</td><td>Succeeded 12</td></tr>
+<tr><td>없음</td><td>새 노드</td><td>일반 컨테이너</td><td class="num">6</td><td class="num">0</td><td class="num">6</td><td class="num">1074 / 1333</td><td class="num">1154 / 1425</td><td class="num">85 / 89</td><td>Running 6</td></tr>
+<tr><td>없음</td><td>새 노드</td><td>native sidecar</td><td class="num">6</td><td class="num">0</td><td class="num">0</td><td class="num">42 / 54</td><td class="num">119 / 154</td><td class="num">86 / 88</td><td>Succeeded 6</td></tr>
+<tr><td>Cilium용, istio-cni</td><td>새 노드</td><td>일반 컨테이너</td><td class="num">6</td><td class="num">6</td><td class="num">0</td><td class="num">-</td><td class="num">-</td><td class="num">-</td><td>Failed 6</td></tr>
+<tr><td>Cilium용, istio-cni</td><td>새 노드</td><td>native sidecar</td><td class="num">6</td><td class="num">5</td><td class="num">0</td><td class="num">99 / 99</td><td class="num">181 / 181</td><td class="num">78 / 78</td><td>Failed 5, Succeeded 1</td></tr>
+<tr><td>Cilium용과 Istio용, istio-cni</td><td>새 노드</td><td>일반 컨테이너</td><td class="num">6</td><td class="num">0</td><td class="num">6</td><td class="num">810 / 1310</td><td class="num">900 / 1492</td><td class="num">92 / 98</td><td>Running 6</td></tr>
+<tr><td>Cilium용과 Istio용, istio-cni</td><td>새 노드</td><td>native sidecar</td><td class="num">6</td><td class="num">0</td><td class="num">0</td><td class="num">70 / 152</td><td class="num">170 / 216</td><td class="num">94 / 95</td><td>Succeeded 6</td></tr>
+</tbody>
+</table></div>
+<p class="cap">구성과 주입 방식별 프로브 결과(시간은 중앙값 / 최대값)</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>Pod 구성이 정하는 시작 순서와 native sidecar</h2><p class="lede">사이드카를 init 컨테이너로 먼저 시작하는 native sidecar와 빌드 시작을 미루는 hold에서는 실패가 없었고 빌드가 끝난 뒤 Pod의 상태가 서로 달랐습니다.</p></header><div class="prose">
+<p>시작 순서는 주입기가 만드는 Pod 구성에서 정해집니다. 표 3은 주입 방식마다 실제 Pod에서 읽은 컨테이너 구성입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>주입 방식</th><th><code>initContainers</code></th><th><code>containers</code></th><th>빌드가 시작하는 시점</th></tr>
+</thead>
+<tbody>
+<tr><td>일반 컨테이너</td><td><code>istio-init</code></td><td><code>build</code>, <code>istio-proxy</code></td><td><code>istio-init</code>이 끝난 직후</td></tr>
+<tr><td>일반 컨테이너와 hold</td><td><code>istio-init</code></td><td><code>istio-proxy</code>, <code>build</code></td><td><code>istio-proxy</code>의 postStart(<code>pilot-agent wait</code>)가 끝난 뒤</td></tr>
+<tr><td>native sidecar</td><td><code>istio-init</code>, <code>istio-proxy</code>(<code>restartPolicy: Always</code>)</td><td><code>build</code></td><td><code>istio-proxy</code>의 startupProbe가 성공한 뒤</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> 주입 방식별 컨테이너 구성과 빌드가 시작하는 시점</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-new-node-istio-sidecar-startup-order-assets/fig02-start-order.png" alt="주입 방식 세 가지의 Pod 안 시작 순서를 비교한 그림. 일반 컨테이너 방식은 istio-init 다음에 build와 istio-proxy가 이어서 시작해 build의 첫 TCP 연결이 사이드카가 준비되기 전에 나간다. hold는 istio-proxy가 먼저 시작해 준비된 뒤에 build가 시작하고 build가 끝나도 istio-proxy가 남는다. native sidecar는 istio-proxy가 init 컨테이너로 시작해 startupProbe가 성공한 뒤에 build가 시작하고 build가 끝나면 istio-proxy도 종료된다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 주입 방식별 Pod 안의 시작 순서와 빌드가 끝난 뒤의 상태</figcaption></figure>
+<p>native sidecar는 Kubernetes의 sidecar 컨테이너 기능을 사용합니다. <a href="https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/" target="_blank" rel="noopener">Kubernetes 문서</a>에 따르면 <code>restartPolicy: Always</code>를 붙인 init 컨테이너는 Pod가 끝날 때까지 실행됩니다. kubelet은 이 컨테이너의 startupProbe가 성공한 뒤에 다음 컨테이너를 시작합니다. 같은 문서는 Job에서 주 컨테이너가 끝나면 sidecar 컨테이너가 Job의 완료를 막지 않는다고 설명합니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>주입 방식</th><th>새 노드</th><th>준비된 노드</th><th>빌드가 끝난 뒤 Pod 상태</th></tr>
+</thead>
+<tbody>
+<tr><td>일반 컨테이너</td><td class="num">12 / 12</td><td class="num">12 / 12</td><td><code>Running</code></td></tr>
+<tr><td>일반 컨테이너와 hold</td><td class="num">0 / 12</td><td class="num">0 / 12</td><td><code>Running</code></td></tr>
+<tr><td>hold와 빌드 끝의 종료 요청</td><td class="num">0 / 3</td><td class="num">테스트하지 않음</td><td><code>Succeeded</code></td></tr>
+<tr><td>native sidecar</td><td class="num">0 / 12</td><td class="num">0 / 12</td><td><code>Succeeded</code></td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 4.</b> 주입 방식별 첫 시도에 실패한 Pod의 수와 빌드가 끝난 뒤 Pod 상태(Cilium용 startup taint를 둔 NodePool)</p>
+<p>hold는 <code>holdApplicationUntilProxyStarts</code> 설정입니다. <a href="https://istio.io/latest/docs/ops/common-problems/injection/" target="_blank" rel="noopener">Istio 문서</a>에 따르면 주입기가 사이드카를 컨테이너 목록의 맨 앞에 넣고 사이드카가 준비될 때까지 다른 컨테이너의 시작을 막습니다. 실패는 없어졌지만 사이드카가 일반 컨테이너로 남으므로 빌드가 끝나도 Pod는 <code>Running</code>에 머물렀습니다. 빌드의 마지막 단계에서 사이드카의 <code>/quitquitquit</code> 엔드포인트를 호출한 Pod만 <code>Succeeded</code>로 끝났습니다.</p>
+<p>이 클러스터(Kubernetes 1.37, Istio 1.32.1)에서는 annotation 없이 주입한 Pod도 native sidecar 구성으로 나왔습니다. Istio는 <a href="https://istio.io/latest/news/releases/1.27.x/announcing-1.27/change-notes/" target="_blank" rel="noopener">1.27의 Changelog</a>에서 <code>ENABLE_NATIVE_SIDECARS</code>를 기본으로 활성화했다고 밝혔고 Kubernetes의 sidecar 컨테이너는 1.33에서 정식 기능이 됐습니다. 이 증상이 나타나는 클러스터에서는 Istio와 Kubernetes의 버전과 native sidecar가 비활성화되어 있는지를 먼저 확인합니다.</p>
+<details class="more"><summary><span>명령과 출력: 주입 방식별 컨테이너 구성</span></summary><div class="more-body prose">
+<p>주입된 Pod에서 읽은 컨테이너 목록과 hold의 postStart, native sidecar의 startupProbe입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 주입 방식별 Pod 하나씩: initContainers와 containers (kubectl get pods -o json을 저장한 pods.json)
+$ jq -r '.items[] | select(.metadata.name|test("classic-3|hold-6|native-10")) | [.metadata.name,
+    ([.spec.initContainers[] | .name + (if .restartPolicy then "(restartPolicy=" + .restartPolicy + ")" else "" end)]|join(",")),
+    ([.spec.containers[].name]|join(","))] | @tsv' pods.json | column -t -s$'\t'
+bp-r103511-classic-3  istio-init                                    build,istio-proxy
+bp-r103511-hold-6     istio-init                                    istio-proxy,build
+bp-r103511-native-10  istio-init,istio-proxy(restartPolicy=Always)  build
+
+# hold: 사이드카 컨테이너의 postStart
+$ jq -c '.items[] | select(.metadata.name=="bp-r103511-hold-6") | .spec.containers[] | select(.name=="istio-proxy") | .lifecycle' pods.json
+{"postStart":{"exec":{"command":["pilot-agent","wait"]}}}
+
+# native sidecar: init 컨테이너 istio-proxy의 restartPolicy와 startupProbe
+$ jq -c '.items[] | select(.metadata.name=="bp-r103511-native-10") | .spec.initContainers[] | select(.name=="istio-proxy")
+    | {restartPolicy, startupProbe}' pods.json
+{"restartPolicy":"Always","startupProbe":{"failureThreshold":600,"httpGet":{"path":"/healthz/ready","port":15021,"scheme":"HTTP"},"periodSeconds":1,"successThreshold":1,"timeoutSeconds":3}}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>설정과 출력: 주입 방식을 고르는 label과 annotation</span></summary><div class="more-body prose">
+<p>테스트에서는 주입 방식을 Pod의 label과 annotation으로 골랐습니다. <a href="https://istio.io/latest/docs/reference/config/annotations/" target="_blank" rel="noopener">Istio의 annotation 문서</a>에서 <code>sidecar.istio.io/nativeSidecar</code>는 Alpha 단계이고 istiod의 <code>ENABLE_NATIVE_SIDECARS</code>보다 우선합니다. hold는 <a href="https://istio.io/latest/docs/reference/config/istio.mesh.v1alpha1/" target="_blank" rel="noopener">메시 설정</a>의 기본값이 <code>false</code>이고 메시 전체에 적용하는 방법도 있지만 이 테스트에서는 Pod annotation으로만 적용했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 사이드카 없음
+metadata:
+  labels:
+    sidecar.istio.io/inject: "false"
+---
+# 일반 컨테이너
+metadata:
+  labels:
+    sidecar.istio.io/inject: "true"
+  annotations:
+    sidecar.istio.io/nativeSidecar: "false"
+---
+# 일반 컨테이너와 hold
+metadata:
+  labels:
+    sidecar.istio.io/inject: "true"
+  annotations:
+    sidecar.istio.io/nativeSidecar: "false"
+    proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'
+---
+# native sidecar
+metadata:
+  labels:
+    sidecar.istio.io/inject: "true"
+  annotations:
+    sidecar.istio.io/nativeSidecar: "true"</code></pre></div>
+<p>annotation을 붙이지 않았을 때의 주입 결과는 테스트를 마친 뒤 istio-cni가 설치된 상태에서 확인했습니다. <a href="https://istio.io/latest/docs/reference/commands/pilot-discovery/" target="_blank" rel="noopener">pilot-discovery 문서</a>에서 <code>ENABLE_NATIVE_SIDECARS</code>의 기본값은 <code>auto</code>입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># nativeSidecar annotation 없이 주입한 결과를 서버 dry-run으로 확인합니다 (Pod는 만들어지지 않습니다)
+$ cat &lt;&lt;'EOF' | kubectl apply --dry-run=server -o json -f - | jq -r '
+    "initContainers: " + ([.spec.initContainers[] | .name + (if .restartPolicy then "(restartPolicy=" + .restartPolicy + ")" else "" end)] | join(", ")),
+    "containers: " + ([.spec.containers[].name] | join(", "))'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dryrun-default-inject
+  namespace: kc-probe
+  labels:
+    sidecar.istio.io/inject: "true"
+spec:
+  restartPolicy: Never
+  containers:
+    - name: build
+      image: public.ecr.aws/docker/library/python:3.12-alpine
+      command: ["true"]
+EOF
+initContainers: istio-validation, istio-proxy(restartPolicy=Always)
+containers: build
+
+# istiod에 ENABLE_NATIVE_SIDECARS를 따로 지정하지 않았습니다
+$ kubectl -n istio-system get deploy istiod -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{"\n"}{end}' | grep -i native || echo "(not set)"
+(not set)</code></pre></div>
+</div></details>
+<details class="more"><summary><span>코드: hold에서 빌드가 사이드카에 보내는 종료 요청</span></summary><div class="more-body prose">
+<p>프로브는 curl이 없는 이미지여서 Python 소켓으로 요청을 보냈습니다. curl이 있는 빌드 이미지에서는 <code>curl -fsS -X POST http://127.0.0.1:15020/quitquitquit</code>에 해당하고 이 curl 명령은 실행해 보지 않았습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">python</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 프로브가 확인을 마친 뒤 실행한 코드: 사이드카의 관리 포트로 종료를 요청합니다
+q = socket.create_connection(("127.0.0.1", 15020), timeout=2)
+q.sendall(b"POST /quitquitquit HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+q.recv(128)
+q.close()</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>istio-cni 구성에 필요한 Istio용 startup taint</h2><p class="lede">istio-cni 구성에서 Cilium용 startup taint만 두면 새 노드의 Pod 12개 가운데 11개가 빌드를 시작하지 못했고 Istio용 taint를 더하자 모두 시작했습니다.</p></header><div class="prose">
+<p>istio-cni는 <code>istio-init</code>이 하던 iptables 설정을 노드마다 실행되는 에이전트에 맡기는 구성입니다. <a href="https://istio.io/latest/docs/setup/additional-setup/cni/" target="_blank" rel="noopener">Istio 문서</a>에 따르면 Pod에 NET_ADMIN과 NET_RAW 권한을 주지 않아도 되는 대신 새 노드에서 에이전트가 준비되기 전에 Pod가 시작하는 경쟁 조건이 생깁니다. 이때 Pod의 init 컨테이너 <code>istio-validation</code>이 규칙이 없는 것을 확인하고 실패합니다. Cilium용 startup taint만 둔 NodePool에서 이 경쟁 조건이 그대로 나타났습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>NodePool의 startup taint</th><th>주입 방식</th><th>빌드를 시작하지 못한 Pod</th><th>시작한 Pod 가운데 첫 시도 실패</th></tr>
+</thead>
+<tbody>
+<tr><td>Cilium용</td><td>일반 컨테이너</td><td class="num">6 / 6</td><td class="num">해당 없음</td></tr>
+<tr><td>Cilium용</td><td>native sidecar</td><td class="num">5 / 6</td><td class="num">0 / 1</td></tr>
+<tr><td>Cilium용과 Istio용</td><td>일반 컨테이너</td><td class="num">0 / 6</td><td class="num">6 / 6</td></tr>
+<tr><td>Cilium용과 Istio용</td><td>native sidecar</td><td class="num">0 / 6</td><td class="num">0 / 6</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 5.</b> istio-cni 구성에서 startup taint별 결과(새 노드 24대)</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-new-node-istio-sidecar-startup-order-assets/fig03-node-timeline.png" alt="새 노드가 만들어진 뒤의 시간 순서를 두 구성으로 비교한 그림. Cilium용 startup taint만 둔 구성에서는 Pod가 약 37초에 배치되고 istio-cni 에이전트는 약 59초에 준비되어 그 사이에 만들어진 Pod가 istio-validation에서 실패한다. Istio용 taint를 더한 구성에서는 istio-cni 에이전트가 준비되는 약 57초에 Pod가 배치되고 70초에서 74초 사이에 빌드가 시작한다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 3.</b> 새 노드가 만들어진 뒤 에이전트가 준비된 시각과 Pod가 배치된 시각(중앙값)</figcaption></figure>
+<p>Cilium 에이전트는 노드가 만들어지고 38초 안팎에 준비됐고 istio-cni 에이전트는 그보다 약 20초 늦었습니다. Cilium용 taint가 제거되자마자 배치된 Pod는 그 사이에 만들어져 <code>istio-validation</code>이 종료 코드 126으로 끝났고 <code>restartPolicy: Never</code>인 Pod는 그대로 <code>Failed</code>가 됐습니다. <a href="https://istio.io/latest/docs/setup/additional-setup/cni/" target="_blank" rel="noopener">같은 문서</a>는 Job의 Pod처럼 다시 시작하지 않는 Pod가 repair 기능이 개입하기 전에 실패한다고 설명합니다.</p>
+<p>NodePool의 <code>startupTaints</code>에 <code>cni.istio.io/not-ready</code>를 더하고 istiod의 untaint 컨트롤러를 활성화하자 Pod는 istio-cni 에이전트가 준비된 뒤에 배치됐습니다. taint를 붙이는 쪽은 Karpenter이고 제거하는 쪽은 istiod입니다. 이 구성에서도 사이드카를 일반 컨테이너로 주입한 Pod는 6개가 모두 첫 연결에 실패했으므로 노드 준비와 Pod 안의 시작 순서는 각각 해결해야 합니다.</p>
+<details class="more"><summary><span>설정과 출력: NodePool의 <code>startupTaints</code>와 istiod의 Helm 값</span></summary><div class="more-body prose">
+<p>NodePool에 더한 startup taint입니다. 나머지 필드는 다른 NodePool과 같습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: build-istiotaint
+spec:
+  template:
+    spec:
+      startupTaints:
+        - {key: node.cilium.io/agent-not-ready, value: "true", effect: NoExecute}
+        - {key: cni.istio.io/not-ready, value: "true", effect: NoSchedule}</code></pre></div>
+<p>istio-cni와 untaint 컨트롤러를 설치한 명령과 적용된 값입니다. istiod 로그에는 컨트롤러가 시작한 기록만 있고 노드마다 taint를 제거한 기록은 기본 로그 수준에서 나오지 않았습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># istio-cni 차트를 설치하고 istiod에서 untaint 컨트롤러를 활성화합니다
+$ helm upgrade --install istio-cni cni --repo https://blob.istio.io/istio-release/charts --version 1.32.1 -n istio-system --wait
+$ helm upgrade --install istiod istiod --repo https://blob.istio.io/istio-release/charts --version 1.32.1 -n istio-system \
+    --set pilot.nodeSelector.role=system \
+    --set pilot.resources.requests.cpu=200m --set pilot.resources.requests.memory=512Mi \
+    --set pilot.cni.enabled=true --set pilot.taint.enabled=true \
+    --set pilot.env.PILOT_ENABLE_NODE_UNTAINT_CONTROLLERS=true --wait --timeout 10m
+
+# NodePool의 startup taint
+$ kubectl get nodepool build-istiotaint -o jsonpath='{range .spec.template.spec.startupTaints[*]}{.key}={.value}:{.effect}{"\n"}{end}'
+node.cilium.io/agent-not-ready=true:NoExecute
+cni.istio.io/not-ready=true:NoSchedule
+
+# istiod의 환경 변수
+$ kubectl -n istio-system get deploy istiod -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{"\n"}{end}' | grep UNTAINT
+PILOT_ENABLE_NODE_UNTAINT_CONTROLLERS=true
+PILOT_NODE_UNTAINT_CONTROLLERS_TAINT_NAME=cni.istio.io/not-ready
+
+# istiod 로그: untaint 컨트롤러 시작
+$ kubectl -n istio-system logs deploy/istiod | grep -i untaint | head -4
+2026-12-06T11:02:06.877113Z	info	klog	attempting to acquire leader lease istio-system/istio-node-untaint...
+2026-12-06T11:02:06.988513Z	info	klog	successfully acquired lease istio-system/istio-node-untaint
+2026-12-06T11:02:06.988661Z	info	leader election lock obtained: istio-node-untaint
+2026-12-06T11:02:06.988821Z	info	controllers	starting	controller=untaint nodes</code></pre></div>
+</div></details>
+<details class="more"><summary><span>기록: 빌드를 시작하지 못한 Pod의 상태와 이벤트</span></summary><div class="more-body prose">
+<p>Cilium용 taint가 제거되고 Pod가 배치된 뒤에 istio-cni 에이전트가 준비됐습니다. <code>istio-validation</code>은 에이전트가 준비된 뒤에 실행됐지만 Pod가 그 전에 만들어져 실패했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 빌드를 시작하지 못한 Pod의 상태 (kubectl get pods -o json을 저장한 pods.json)
+$ jq -r '.items[] | select(.metadata.name=="bp-r110223-classic-0") | "phase=" + .status.phase,
+    (.status.initContainerStatuses[] | "init " + .name + ": " + (.state|keys[0]) + " reason=" + (.state[].reason // "-") + " exitCode=" + ((.state[].exitCode // "-")|tostring)),
+    (.status.containerStatuses[] | "container " + .name + ": " + (.state|keys[0]) + " reason=" + (.state[].reason // "-"))' pods.json
+phase=Failed
+init istio-validation: terminated reason=Error exitCode=126
+container build: waiting reason=PodInitializing
+container istio-proxy: waiting reason=PodInitializing
+
+# 이 Pod의 이벤트 가운데 배치 이후 (kubectl get events -o json을 저장한 events.json)
+$ jq -r '.items[] | select(.involvedObject.name=="bp-r110223-classic-0")
+    | [(.firstTimestamp // .eventTime | .[11:19]), .reason, .message] | @tsv' events.json | sort | tail -5
+11:03:28	Scheduled	Successfully assigned kc-probe/bp-r110223-classic-0 to &lt;node&gt;
+11:03:41	Pulling	Pulling image "docker.io/istio/proxyv2:1.32.1"
+11:03:51	Created	Container created
+11:03:51	Pulled	Successfully pulled image "docker.io/istio/proxyv2:1.32.1" in 9.542s (9.542s including waiting). Image size: 96445240 bytes.
+11:03:51	Started	Container started
+
+# 같은 노드와 Pod를 0.5초 간격으로 읽은 기록 (UTC, 일부 줄 생략)
+11:02:53 node &lt;node&gt; ready=False taints=node.cilium.io/agent-not-ready,node.kubernetes.io/not-ready
+11:03:10 node &lt;node&gt; ready=True taints=node.cilium.io/agent-not-ready,node.kubernetes.io/not-ready
+11:03:13 node &lt;node&gt; ready=True taints=node.cilium.io/agent-not-ready
+11:03:30 pod bp-r110223-classic-0 Pending node=&lt;node&gt;
+11:03:30 node &lt;node&gt; ready=True taints=-
+11:03:31 agent &lt;node&gt;/cilium Running ready=True
+11:03:38 pod bp-r110223-classic-0 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-proxy:waiting/PodInitializing istio-validation:waiting/PodInitializing
+11:03:51 agent &lt;node&gt;/istio-cni-node Running ready=True
+11:03:52 pod bp-r110223-classic-0 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-proxy:waiting/PodInitializing istio-validation:running
+11:03:58 pod bp-r110223-classic-0 Failed node=&lt;node&gt; build:waiting/PodInitializing istio-proxy:waiting/PodInitializing istio-validation:terminated/Error</code></pre></div>
+</div></details>
+<details class="more"><summary><span>기록: taint를 둘 다 둔 노드의 준비 순서</span></summary><div class="more-body prose">
+<p>Cilium용 taint가 먼저 제거되고 istio-cni 에이전트가 준비되는 시점에 Istio용 taint가 제거된 뒤 Pod가 배치됐습니다. 상태를 0.5초 간격으로 읽었으므로 1초 안의 순서는 정확하지 않습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 두 taint를 둔 NodePool의 노드 하나와 그 노드의 Pod (노드 생성 11:06:04 UTC, 일부 줄 생략)
+11:06:05 node &lt;node&gt; ready=False taints=cni.istio.io/not-ready,node.cilium.io/agent-not-ready,node.kubernetes.io/not-ready
+11:06:26 node &lt;node&gt; ready=True taints=cni.istio.io/not-ready,node.cilium.io/agent-not-ready,node.kubernetes.io/not-ready
+11:06:31 node &lt;node&gt; ready=True taints=cni.istio.io/not-ready,node.cilium.io/agent-not-ready
+11:06:43 node &lt;node&gt; ready=True taints=cni.istio.io/not-ready
+11:06:44 agent &lt;node&gt;/cilium Running ready=True
+11:07:00 node &lt;node&gt; ready=True taints=-
+11:07:01 agent &lt;node&gt;/istio-cni-node Running ready=True
+11:07:02 pod bp-r110541-native-3 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-proxy:waiting/PodInitializing istio-validation:waiting/PodInitializing
+11:07:11 pod bp-r110541-native-3 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-proxy:running istio-validation:terminated/Completed+ready
+11:07:13 pod bp-r110541-native-3 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-proxy:running+ready istio-validation:terminated/Completed+ready
+11:07:19 pod bp-r110541-native-3 Running node=&lt;node&gt; build:running+ready istio-proxy:running+ready istio-validation:terminated/Completed+ready
+11:07:25 pod bp-r110541-native-3 Running node=&lt;node&gt; build:terminated/Completed istio-proxy:terminated/Completed istio-validation:terminated/Completed+ready</code></pre></div>
+<p>istio-cni 에이전트가 Cilium보다 늦은 이유는 에이전트 Pod의 이벤트에서 보았습니다. 한 노드에서는 Pod가 노드에 배치된 뒤(11:06:08) 이미지를 받기 시작할 때(11:06:52)까지 44초가 걸렸고 이미지를 받는 데 9.3초가 걸렸습니다. 이 DaemonSet은 호스트 네트워크를 사용하지 않으므로 노드의 CNI가 준비된 뒤에 시작하는 것으로 보입니다.</p>
+</div></details>
+<details class="more"><summary><span>전체 결과: 노드가 만들어진 뒤 단계별 시간</span></summary><div class="more-body prose">
+<p>값은 노드가 만들어진 뒤의 초이고 중앙값과 최대값입니다. Pod 배치 시각은 Pod의 <code>PodScheduled</code> 조건에서 읽은 초 단위 값이고 나머지는 0.5초 간격으로 읽은 기록이어서 서로 1초에서 2초 어긋납니다. taint가 제거된 시각보다 Pod 배치 시각이 이른 것은 이 차이 때문으로 보입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>NodePool의 startup taint</th><th>주입 방식</th><th>노드 Ready</th><th>Cilium 에이전트 준비</th><th>istio-cni 에이전트 준비</th><th>taint가 모두 제거됨</th><th>Pod 배치</th><th>빌드 시작</th></tr>
+</thead>
+<tbody>
+<tr><td>Cilium용</td><td>일반 컨테이너</td><td class="num">22 / 30</td><td class="num">38 / 41</td><td class="num">59 / 67</td><td class="num">38 / 41</td><td class="num">36 / 39</td><td class="num">-</td></tr>
+<tr><td>Cilium용</td><td>native sidecar</td><td class="num">23 / 30</td><td class="num">39 / 42</td><td class="num">60 / 68</td><td class="num">40 / 41</td><td class="num">37 / 39</td><td class="num">58 / 58(Pod 1개)</td></tr>
+<tr><td>Cilium용과 Istio용</td><td>일반 컨테이너</td><td class="num">21 / 29</td><td class="num">38 / 45</td><td class="num">58 / 68</td><td class="num">59 / 67</td><td class="num">56 / 66</td><td class="num">70 / 76</td></tr>
+<tr><td>Cilium용과 Istio용</td><td>native sidecar</td><td class="num">23 / 32</td><td class="num">38 / 40</td><td class="num">56 / 59</td><td class="num">57 / 58</td><td class="num">56 / 57</td><td class="num">74 / 74</td></tr>
+</tbody>
+</table></div>
+<p class="cap">istio-cni 구성에서 노드가 만들어진 뒤 단계별 시간(초, 중앙값 / 최대값, 구성마다 노드 6대)</p>
+<p><code>istio-init</code>을 사용한 앞의 테스트에서 native sidecar Pod의 빌드는 노드가 만들어지고 66초 뒤(중앙값)에 시작했습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>최종 해결 방법과 적용 기준</h2><p class="lede">빌드 Pod의 사이드카를 native sidecar로 주입하고 istio-cni 구성에는 Istio용 startup taint와 untaint 컨트롤러를 더하는 것이 최종 해결 방법입니다.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>상황</th><th>최종 해결 방법</th><th>적용하는 곳</th><th>맞지 않는 경우</th></tr>
+</thead>
+<tbody>
+<tr><td>빌드가 사이드카보다 먼저 시작해 첫 연결이 실패하는 Pod</td><td>native sidecar</td><td>Pod annotation <code>sidecar.istio.io/nativeSidecar: "true"</code>. 이 클러스터에서는 annotation이 없어도 같은 구성으로 주입됐습니다</td><td>sidecar 컨테이너를 지원하지 않는 버전의 클러스터</td></tr>
+<tr><td>같은 증상이 있고 native sidecar를 사용하지 못하는 클러스터</td><td>hold와 빌드 끝의 종료 요청</td><td>Pod annotation <code>proxy.istio.io/config</code>의 <code>holdApplicationUntilProxyStarts</code>, 빌드 마지막 단계의 <code>/quitquitquit</code> 호출</td><td>종료 요청을 넣기 어려운 빌드 Pod</td></tr>
+<tr><td>istio-cni 구성에서 에이전트가 준비되기 전에 배치되는 Pod</td><td>Istio용 startup taint와 untaint 컨트롤러</td><td>NodePool의 <code>startupTaints</code>에 <code>cni.istio.io/not-ready</code>, istiod의 untaint 컨트롤러 활성화</td><td>istio-cni를 사용하지 않는 클러스터. taint를 제거할 주체가 없습니다</td></tr>
+<tr><td>메시의 mTLS와 정책이 필요 없는 빌드</td><td>사이드카 주입 제외</td><td>Pod label <code>sidecar.istio.io/inject: "false"</code></td><td>메시 안의 서비스를 mTLS로 호출해야 하는 빌드</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 6.</b> 상황별 최종 해결 방법과 맞지 않는 경우</p>
+<p>한 번 실행하고 끝나는 빌드 Pod에는 native sidecar가 맞습니다. 실패가 없었고 빌드가 끝나면 Pod가 스스로 끝나며 빌드 스크립트를 바꾸지 않아도 됩니다. hold는 실패를 없애는 효과는 같지만 빌드에 종료 요청을 넣어야 하므로 native sidecar를 사용하지 못하는 버전에서 선택합니다. Cilium용 startup taint는 그대로 둡니다. Cilium 쪽 준비는 이 taint로 충분했고 사이드카의 시작 순서는 Pod 구성에서 해결합니다.</p>
+<p>Istio용 startup taint는 untaint 컨트롤러와 함께 적용합니다. <a href="https://karpenter.sh/docs/concepts/nodepools/" target="_blank" rel="noopener">Karpenter 문서</a>는 startup taint를 다른 시스템이 제거한다고 가정하므로 문서대로라면 taint만 더한 노드에는 Pod가 배치되지 않습니다.</p>
+<p>native sidecar를 적용한 Pod는 사이드카 없는 Pod보다 빌드를 13초 늦게 시작했고 istio-cni와 Istio용 taint를 더하면 19초 늦게 시작했습니다. 새 노드에서 늦어지는 시간은 대부분 사이드카 이미지를 받는 시간이고 Pod 이벤트에 기록된 값은 중앙값으로 약 10초였습니다. 이미지가 캐시된 준비된 노드에서는 차이가 3초 이하였습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구성</th><th>첫 시도에 실패한 Pod</th><th>Pod 생성부터 빌드 시작까지(중앙값)</th><th>사이드카 없는 Pod와의 차이</th><th>빌드 1만 회의 추가 노드 비용</th></tr>
+</thead>
+<tbody>
+<tr><td>사이드카 없음</td><td class="num">0 / 12</td><td class="num">75초</td><td class="num">기준</td><td class="num">기준</td></tr>
+<tr><td>일반 컨테이너</td><td class="num">12 / 12</td><td class="num">84초</td><td class="num">9초</td><td class="num">2.35 USD</td></tr>
+<tr><td>일반 컨테이너와 hold</td><td class="num">0 / 12</td><td class="num">88초</td><td class="num">13초</td><td class="num">3.39 USD</td></tr>
+<tr><td>native sidecar</td><td class="num">0 / 12</td><td class="num">88초</td><td class="num">13초</td><td class="num">3.39 USD</td></tr>
+<tr><td>native sidecar, istio-cni, startup taint 두 가지</td><td class="num">0 / 6</td><td class="num">94초</td><td class="num">19초</td><td class="num">4.96 USD</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 7.</b> 구성별 실패와 빌드 시작 시간, 추가 비용(빌드마다 새 노드 한 대, 서울 리전 m6g.large 온디맨드 시간당 0.094 USD로 계산)</p>
+<p>같은 증상을 만나면 Pod의 컨테이너 구성부터 봅니다. <code>istio-proxy</code>가 <code>containers</code>에 있고 첫 실패가 연결 거절이면 Pod 안의 시작 순서 문제입니다. init 컨테이너 <code>istio-validation</code>이 오류로 끝났으면 노드의 istio-cni 준비 문제이고 이때는 Pod가 배치된 시각의 노드 taint를 확인합니다.</p>
+<p>이번 결과는 m6g.large 노드와 Python 프로브로 얻은 것입니다. 실제 빌드 도구, 메시에 서비스가 많은 클러스터, Cilium이 kube-proxy를 대체하는 구성, ambient 모드는 테스트하지 않았습니다. 준비된 노드에서 native sidecar가 hold보다 빌드를 3초 늦게 시작한 이유도 확인하지 못했습니다.</p>
+<details class="more"><summary><span>설정: 최종 해결 방법의 Pod annotation, NodePool, istiod 값</span></summary><div class="more-body prose">
+<p>테스트에서 실패가 없었던 구성을 한곳에 모았습니다. istiod를 설치한 전체 명령과 적용된 값의 출력은 앞 챕터의 상자에 있습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 1. 빌드 Pod: 사이드카를 native sidecar로 주입합니다
+#    (이 클러스터에서는 annotation이 없어도 같은 구성으로 주입됐습니다)
+metadata:
+  labels:
+    sidecar.istio.io/inject: "true"
+  annotations:
+    sidecar.istio.io/nativeSidecar: "true"
+---
+# 2. native sidecar를 사용하지 못하는 클러스터의 빌드 Pod: hold
+#    빌드의 마지막 단계에서 사이드카의 /quitquitquit을 호출해야 Pod가 끝납니다
+#    (테스트에서는 nativeSidecar: "false"로 native sidecar를 비활성화했습니다)
+metadata:
+  labels:
+    sidecar.istio.io/inject: "true"
+  annotations:
+    sidecar.istio.io/nativeSidecar: "false"
+    proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'
+---
+# 3. istio-cni 구성의 NodePool: Cilium용 startup taint에 Istio용 startup taint를 더합니다
+apiVersion: karpenter.sh/v1
+kind: NodePool
+spec:
+  template:
+    spec:
+      startupTaints:
+        - {key: node.cilium.io/agent-not-ready, value: "true", effect: NoExecute}
+        - {key: cni.istio.io/not-ready, value: "true", effect: NoSchedule}</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 4. istio-cni 구성의 istiod: 설치 명령에 준 값 가운데 istio-cni와 untaint 컨트롤러에 해당하는 값
+--set pilot.cni.enabled=true
+--set pilot.taint.enabled=true
+--set pilot.env.PILOT_ENABLE_NODE_UNTAINT_CONTROLLERS=true</code></pre></div>
+</div></details>
+<details class="more"><summary><span>점검 명령: 컨테이너 구성과 노드 taint</span></summary><div class="more-body prose">
+<p>증상을 만났을 때 순서대로 확인하는 명령입니다. 3번과 4번의 실제 출력은 앞 챕터의 상자에 있습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 1. 사이드카가 initContainers와 containers 가운데 어디에 있는지 확인합니다
+kubectl get pod &lt;pod&gt; -o jsonpath='init: {.spec.initContainers[*].name}{"\n"}containers: {.spec.containers[*].name}{"\n"}'
+
+# 2. init 컨테이너의 종료 상태를 확인합니다 (istio-validation이 Error이면 노드의 istio-cni 준비 문제입니다)
+kubectl get pod &lt;pod&gt; -o jsonpath='{range .status.initContainerStatuses[*]}{.name}{" "}{.state.terminated.reason}{" exit="}{.state.terminated.exitCode}{"\n"}{end}'
+
+# 3. NodePool의 startup taint를 확인합니다
+kubectl get nodepool -o custom-columns='NAME:.metadata.name,STARTUP-TAINTS:.spec.template.spec.startupTaints[*].key'
+
+# 4. istiod의 untaint 컨트롤러 설정을 확인합니다
+kubectl -n istio-system get deploy istiod -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{"\n"}{end}' | grep UNTAINT
+
+# 5. 노드에 남아 있는 taint를 확인합니다
+kubectl get nodes -o custom-columns='NAME:.metadata.name,TAINTS:.spec.taints[*].key'</code></pre></div>
+</div></details>
+<details class="more"><summary><span>테스트하지 않은 구성과 확인하지 못한 것</span></summary><div class="more-body prose">
+<ul>
+<li>Cilium은 Amazon VPC CNI chaining 방식과 kube-proxy를 유지하는 구성만 테스트했습니다. Cilium이 kube-proxy를 대체하는 구성과 ENI 방식은 테스트하지 않았습니다.</li>
+<li>Kubernetes 1.37과 Istio 1.32.1의 조합 하나입니다. 이전 버전에서 native sidecar가 주입되는 조건은 확인하지 않았습니다.</li>
+<li>hold와 native sidecar는 Pod annotation으로 적용했습니다. 메시 전체 설정이나 istiod의 환경 변수로 바꾸는 방식은 실행하지 않았습니다.</li>
+<li>메시에 서비스가 거의 없는 작은 클러스터입니다. 사이드카가 받는 설정이 큰 클러스터에서는 사이드카가 준비되는 시간이 더 길 가능성이 있습니다.</li>
+<li>프로브의 첫 호출은 스크립트가 시작하고 수 ms 뒤에 나갑니다. 첫 네트워크 호출이 늦은 빌드는 사이드카를 일반 컨테이너로 주입해도 통과할 가능성이 있습니다.</li>
+<li>istio-cni 구성의 표본은 주입 방식마다 Pod 6개입니다.</li>
+<li>준비된 노드에서 native sidecar의 빌드 시작이 hold보다 3초 늦은 이유는 확인하지 못했습니다. 컨테이너 시작 시각은 초 단위입니다.</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>The start order inside the Pod, out of reach of node taints</h2></header><div class="prose">
+<p>When a Pod has nowhere to run, Karpenter launches a new node for it, so a Pod that runs once and exits, such as a CI build, often starts on a node that has just registered. On a cluster that runs Cilium and Istio together, the build can then start before the network components are ready and fail, and the usual answer is a node taint that delays Pod placement.</p>
+<p>When I reproduced the problem, the failure came from two separate places, and node taints reached only one of them. A taint only delays the moment a Pod is placed on a node. The order in which the containers of a placed Pod start is decided by the Pod spec. A Pod whose build container starts before the Istio sidecar failed the same way on a node that was fully ready.</p>
+<p>The symptom shows up in the first network call of the build. Below is the record of the probe Pod that played the build in this test. The DNS lookup succeeded on the first attempt, but the first TCP connections to a Service in the cluster and to an external HTTPS endpoint were refused.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>dns_cluster  {"first_ok":true,"first_err":null,"attempts":1,"ok_at_ms":10}
+svc_open     {"first_ok":false,"first_err":"ConnectionRefusedError: [Errno 111] Connection refused","attempts":5,"ok_at_ms":1133}
+ext_https    {"first_ok":false,"first_err":"ConnectionRefusedError: [Errno 111] Connection refused","attempts":4,"ok_at_ms":991}</code></pre></div>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-new-node-istio-sidecar-startup-order-assets/fig01-setup-en.png" alt="Test setup. The system nodes on the left hold Karpenter, istiod and the Services the probe calls. The middle shows a new node that Karpenter launches for each Pod, with the Cilium agent, the istio-cni agent and the containers of the probe Pod. The right side lists three NodePools that differ in startup taints and four sidecar injection modes, and the bottom lists what the probe records" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Test setup: a new node launched by Karpenter and the probe Pod that plays the build</figcaption></figure>
+<p>I created an Amazon EKS cluster in the Seoul Region for this test alone and installed Karpenter, Cilium and Istio. Cilium runs chained behind the Amazon VPC CNI, and Istio runs in sidecar mode. I defined three Karpenter NodePools that differ only in their startup taints and started the probe Pod with four sidecar injection modes, on new nodes and on nodes that were already ready. The moment its container starts, the probe calls DNS, Services in the cluster, the Kubernetes API server and an external HTTPS endpoint without retrying, and records the result of the first attempt and the time until each call succeeds.</p>
+<p>What I wanted to find out is where the failure that survives any node taint comes from, and what the settings that remove it do to the way a build Pod ends and to its start time.</p>
+<details class="more"><summary><span>Test environment and installed versions</span></summary><div class="more-body prose">
+<p>This is the setup of the test. The nodes that Karpenter launches and the system nodes are all in private subnets.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Value</th></tr>
+</thead>
+<tbody>
+<tr><td>Region</td><td>Seoul (ap-northeast-2)</td></tr>
+<tr><td>Kubernetes</td><td>Amazon EKS 1.37 (v1.37.1), Amazon Linux 2023</td></tr>
+<tr><td>System nodes</td><td>Two m7g.large nodes that run Karpenter, istiod and the target Pods the probe calls</td></tr>
+<tr><td>Build nodes</td><td>m6g.large On-Demand instances, one launched by Karpenter 1.15.3 for each probe Pod</td></tr>
+<tr><td>CNI</td><td>Amazon VPC CNI and Cilium 1.20.5 (chaining mode, kube-proxy kept)</td></tr>
+<tr><td>Service mesh</td><td>Istio 1.32.1 in sidecar mode, with <code>istio-init</code> in the first tests and istio-cni in the last one</td></tr>
+<tr><td>Probe Pod</td><td><code>restartPolicy: Never</code>, network calls without retries right after the container starts</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Test environment (December 6, 2026)</p>
+<p>These are the installed Helm charts and versions.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ helm list -A -o json | jq -r '.[] | [.name, .namespace, .status, .chart, .app_version] | @tsv' | column -t
+cilium      kube-system   deployed  cilium-1.20.5     1.20.5
+istio-base  istio-system  deployed  base-1.32.1       1.32.1
+istio-cni   istio-system  deployed  cni-1.32.1        1.32.1
+istiod      istio-system  deployed  istiod-1.32.1     1.32.1
+karpenter   kube-system   deployed  karpenter-1.15.3  1.15.3</code></pre></div>
+<p>I installed Cilium with kube-proxy kept, as the <a href="https://docs.cilium.io/en/stable/network/servicemesh/istio/" target="_blank" rel="noopener">Cilium guide on integration with Istio</a> describes.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ helm upgrade --install cilium cilium --repo https://helm.cilium.io --version 1.20.5 -n kube-system \
+    --set cni.chainingMode=aws-cni --set cni.exclusive=false \
+    --set enableIPv4Masquerade=false --set routingMode=native --wait --timeout 10m
+
+$ kubectl -n kube-system get cm cilium-config -o yaml \
+    | grep -E 'cni-chaining-mode|cni-exclusive|kube-proxy-replacement|enable-ipv4-masquerade|routing-mode'
+  cni-chaining-mode: aws-cni
+  cni-exclusive: "false"
+  enable-ipv4-masquerade: "false"
+  kube-proxy-replacement: "false"
+  routing-mode: native</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Terms and the role of each component</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Term</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>taint</td><td>A mark on a node. A Pod that does not tolerate it is not placed on that node</td></tr>
+<tr><td>startup taint</td><td>A temporary taint that Karpenter puts on a new node. Karpenter assumes another component removes it once that component is ready</td></tr>
+<tr><td>Sidecar</td><td>The Istio proxy container (<code>istio-proxy</code>) that runs in the same Pod as the application container. The TCP traffic of the Pod passes through it</td></tr>
+<tr><td><code>istio-init</code></td><td>The init container that applies the iptables rules that redirect the Pod's traffic to the sidecar</td></tr>
+<tr><td>istio-cni</td><td>A setup in which a node agent (a DaemonSet) applies the same rules when a Pod is created. The Pod gets <code>istio-validation</code>, which checks the rules, in place of <code>istio-init</code></td></tr>
+<tr><td>native sidecar</td><td>An injection mode that adds the sidecar as an init container with <code>restartPolicy: Always</code></td></tr>
+<tr><td>hold</td><td>The <code>holdApplicationUntilProxyStarts</code> setting, which delays the start of the other containers until the sidecar is ready</td></tr>
+<tr><td>NodePool</td><td>The resource that defines the constraints and taints of the nodes Karpenter launches</td></tr>
+<tr><td>Untaint controller</td><td>The istiod feature that removes the <code>cni.istio.io/not-ready</code> taint from a node once the istio-cni agent on it is ready</td></tr>
+<tr><td>kubelet</td><td>The agent on a node that starts and manages the containers of a Pod</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Terms used in this post</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>The first TCP connection, refused before the sidecar is ready</h2><p class="lede">All 12 Pods with the sidecar injected as a regular container had their first TCP connection refused, and the sidecar took a median of 944 ms to become ready.</p></header><div class="prose">
+<p>On a NodePool with the startup taint for Cilium, I started one probe Pod with the sidecar injected as a regular container on each of 12 new nodes. Table 1 shows how many Pods failed each check on the first attempt.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Check</th><th>Protocol</th><th>Pods that failed on the first attempt</th></tr>
+</thead>
+<tbody>
+<tr><td>DNS lookup of a name in the cluster</td><td>UDP</td><td class="num">0 / 12</td></tr>
+<tr><td>DNS lookup of an external domain</td><td>UDP</td><td class="num">0 / 12</td></tr>
+<tr><td>Service (no network policy)</td><td>TCP</td><td class="num">12 / 12</td></tr>
+<tr><td>Service (a CiliumNetworkPolicy allows only the probe)</td><td>TCP</td><td class="num">12 / 12</td></tr>
+<tr><td>Direct connection to a Pod IP</td><td>TCP</td><td class="num">12 / 12</td></tr>
+<tr><td>Kubernetes API server</td><td>TCP, TLS</td><td class="num">12 / 12</td></tr>
+<tr><td>External HTTPS</td><td>TCP, TLS</td><td class="num">12 / 12</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> First-attempt results per check for Pods with the sidecar injected as a regular container (12 new nodes)</p>
+<p>The Pod spec explains why UDP passed and only TCP was blocked. With Istio in sidecar mode, the init container <code>istio-init</code> first applies iptables rules that redirect the TCP traffic leaving the Pod to a port of the sidecar. The kubelet on the node then starts the containers listed under <code>containers</code> one after another and does not wait for the previous one to become ready. In the injected Pod the build container came before the sidecar, so the first connection of the build went to a sidecar port that was not open yet and was refused. A DNS query is UDP and is not caught by these rules.</p>
+<p>After the build container started, the sidecar took a median of 944 ms and at most 1,362 ms to become ready. The probe retried every 0.25 seconds, and on the slowest Pod every check had passed at 1,452 ms. All 60 first-attempt failures of these 12 Pods were <code>ConnectionRefusedError</code>. A build step that does not retry its first call fails in a gap of this length, and a step that retries for more than 2 seconds passes.</p>
+<details class="more"><summary><span>Checks and manifest of the probe Pod</span></summary><div class="more-body prose">
+<p>When its container starts, the probe runs every check in its own thread at the same time. The result of the first attempt is what a build without retries would see. After that the probe retries every 0.25 seconds until the call succeeds and records the time. It reads the readiness of the sidecar from <code>127.0.0.1:15021/healthz/ready</code>, which is not redirected. The first call left a median of 8 ms after the script started.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Check</th><th>Call</th><th>What it stands for in a build</th></tr>
+</thead>
+<tbody>
+<tr><td><code>dns_cluster</code></td><td>One UDP DNS query for a name in the cluster</td><td>Looking up an internal service</td></tr>
+<tr><td><code>dns_external</code></td><td>One UDP DNS query for an external domain</td><td>Looking up an external repository</td></tr>
+<tr><td><code>svc_open</code></td><td>HTTP GET to the ClusterIP of a Service without a network policy</td><td>A call to a cache or artifact server in the cluster</td></tr>
+<tr><td><code>svc_policy</code></td><td>HTTP GET to the ClusterIP of a Service whose CiliumNetworkPolicy allows only the probe</td><td>A call to an internal service behind a policy</td></tr>
+<tr><td><code>pod_direct</code></td><td>HTTP GET to the IP of a target Pod</td><td>A call that skips Service load balancing</td></tr>
+<tr><td><code>apiserver</code></td><td>HTTPS GET to <code>/version</code> of the Kubernetes API server (certificate verified)</td><td>A call from kubectl or a client library</td></tr>
+<tr><td><code>ext_https</code></td><td>HTTPS GET to the regional Amazon S3 endpoint (certificate verified)</td><td>Downloading packages or source</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Checks of the probe</p>
+<p>This is the manifest of the probe Pod. The target Services and Pods run on the system nodes and are not part of the mesh.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: bp-r103511-classic-3
+  namespace: kc-probe
+  labels:
+    app: build-probe
+    run: r103511
+    mode: classic
+    sidecar.istio.io/inject: "true"
+  annotations:
+    sidecar.istio.io/nativeSidecar: "false"    # only the label and the annotations differ between injection modes
+spec:
+  restartPolicy: Never                          # a build runs once: a failed start is a failed build
+  terminationGracePeriodSeconds: 5
+  nodeSelector:
+    karpenter.sh/nodepool: build-ciltaint
+  affinity:
+    podAntiAffinity:                            # Pods of one round never share a node, so each Pod gets a new node
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels: {run: r103511}
+          topologyKey: kubernetes.io/hostname
+  containers:
+    - name: build
+      image: public.ecr.aws/docker/library/python:3.12-alpine
+      command: ["python3", "-u", "/probe/probe.py"]
+      # env: addresses of the Services and Pod to call, Pod and node names (omitted)
+      resources:
+        requests: {cpu: 200m, memory: 128Mi}
+      volumeMounts:
+        - {name: probe, mountPath: /probe}
+  volumes:
+    - name: probe
+      configMap: {name: kc-probe-script}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Commands and output: probe records and container start times</span></summary><div class="more-body prose">
+<p>These records come from one Pod per injection mode in one round. In the Pod with the regular-container sidecar, the build container started before the sidecar. Container start times have a resolution of one second.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># read from probe.jsonl, the one JSON line each probe wrote to stdout, collected with kubectl logs
+$ jq -r 'select(.pod=="bp-r103511-classic-3") | .checks | {dns_cluster, svc_open, ext_https}
+    | to_entries[] | "\(.key)\t\(.value | {first_ok, first_err, attempts, ok_at_ms} | tojson)"' probe.jsonl | column -t -s$'\t'
+dns_cluster  {"first_ok":true,"first_err":null,"attempts":1,"ok_at_ms":10}
+svc_open     {"first_ok":false,"first_err":"ConnectionRefusedError: [Errno 111] Connection refused","attempts":5,"ok_at_ms":1133}
+ext_https    {"first_ok":false,"first_err":"ConnectionRefusedError: [Errno 111] Connection refused","attempts":4,"ok_at_ms":991}
+
+# one Pod per injection mode from the same round: checks that failed on the first attempt, and when the sidecar became ready (ms)
+$ jq -r 'select(.pod|test("classic-3|hold-6|native-10")) | "\(.pod)\tfailed_first=\(.failed_first|tojson)\tsidecar_ready=\(.info.sidecar_ready|{first_ok,ok_at_ms}|tojson)"' probe.jsonl | column -t -s$'\t'
+bp-r103511-classic-3  failed_first=["apiserver","ext_https","pod_direct","svc_open","svc_policy"]  sidecar_ready={"first_ok":false,"ok_at_ms":1135}
+bp-r103511-hold-6     failed_first=[]                                                              sidecar_ready={"first_ok":true,"ok_at_ms":54}
+bp-r103511-native-10  failed_first=[]                                                              sidecar_ready={"first_ok":true,"ok_at_ms":66}
+
+# container start times of the Pod with the regular-container sidecar (pods.json is the saved kubectl get pods -o json)
+$ jq -r '.items[] | select(.metadata.name=="bp-r103511-classic-3") | .status.containerStatuses[]
+    | [.name, (.state|keys[0]), (.state[]|.startedAt)] | @tsv' pods.json | column -t -s$'\t'
+build        terminated  2026-12-06T10:37:27Z
+istio-proxy  running     2026-12-06T10:37:28Z</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Output: arguments and capabilities of <code>istio-init</code></span></summary><div class="more-body prose">
+<p><code>-p 15001</code> is the sidecar port that receives the TCP traffic leaving the Pod, and <code>-u 1337</code> is the user ID of the sidecar, which is left out of the redirection. This container needs the NET_ADMIN and NET_RAW capabilities.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ jq -r '.items[] | select(.metadata.name=="bp-r103511-classic-3") | .spec.initContainers[] | select(.name=="istio-init")
+    | (.args|join(" ")), ("caps=" + (.securityContext.capabilities.add|join(",")))' pods.json
+istio-iptables -p 15001 -z 15006 -u 1337 -m REDIRECT -i * -x  -b * -d 15090,15021,15020 --log_output_level=default:info
+caps=NET_ADMIN,NET_RAW</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>The same failure on nodes that were ready</h2><p class="lede">The result was the same on new and ready nodes and on NodePools with and without a startup taint, so node taints cannot reduce this failure.</p></header><div class="prose">
+<p>To see whether the failure has anything to do with node readiness, I ran the same probe under different node conditions. After the probe finished on a new node I started one more Pod on the same node, and I repeated the test on a NodePool without the startup taint.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Node condition</th><th>No sidecar</th><th>Sidecar injected as a regular container</th></tr>
+</thead>
+<tbody>
+<tr><td>New node with the startup taint for Cilium</td><td class="num">0 / 12</td><td class="num">12 / 12</td></tr>
+<tr><td>Pod started again on the same node (agents ready, images cached)</td><td class="num">0 / 12</td><td class="num">12 / 12</td></tr>
+<tr><td>New node without a startup taint</td><td class="num">Not tested</td><td class="num">6 / 6</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Pods that failed on the first attempt, per node condition</p>
+<p>Pods without a sidecar did not fail on new nodes either. Even the Service behind a CiliumNetworkPolicy answered on the first attempt, so the current taint was enough for the Cilium side. Pods with the sidecar injected as a regular container failed 12 out of 12 even after every agent on the node was ready and the images were cached. On a ready node the sidecar became ready faster, at a median of 558 ms, but the first connection of the build still left before that.</p>
+<p>The result was the same on the NodePool without the startup taint. The Cilium operator put a taint with the same key on the nodes of this NodePool right after they registered, so no Pod was placed ahead of Cilium. The <a href="https://karpenter.sh/docs/concepts/nodepools/" target="_blank" rel="noopener">Karpenter documentation</a> and the <a href="https://docs.cilium.io/en/stable/installation/taints/" target="_blank" rel="noopener">Cilium documentation</a> recommend putting this taint in <code>startupTaints</code> of the NodePool, which makes the taint present from the moment the node registers.</p>
+<details class="more"><summary><span>Configuration: NodePools that differ only in startup taints</span></summary><div class="more-body prose">
+<p>This is the manifest of the NodePool with the startup taint for Cilium, followed by the startup taints of the three NodePools.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># the three NodePools differ only in startupTaints (build-notaint has none)
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: build-ciltaint
+spec:
+  template:
+    metadata:
+      labels: {role: build}
+    spec:
+      nodeClassRef: {group: karpenter.k8s.aws, kind: EC2NodeClass, name: kc}
+      requirements:
+        - {key: kubernetes.io/arch, operator: In, values: [arm64]}
+        - {key: karpenter.sh/capacity-type, operator: In, values: [on-demand]}
+        - {key: node.kubernetes.io/instance-type, operator: In, values: [m7g.large, m6g.large]}
+      startupTaints:
+        - {key: node.cilium.io/agent-not-ready, value: "true", effect: NoExecute}
+      expireAfter: 2h
+  limits: {cpu: 40}
+  disruption: {consolidationPolicy: WhenEmpty, consolidateAfter: 10m}</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ kubectl get nodepool -o custom-columns='NAME:.metadata.name,STARTUP-TAINTS:.spec.template.spec.startupTaints[*].key'
+NAME               STARTUP-TAINTS
+build-ciltaint     node.cilium.io/agent-not-ready
+build-istiotaint   node.cilium.io/agent-not-ready,cni.istio.io/not-ready
+build-notaint      &lt;none&gt;</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Record: taints on a node of the NodePool without a startup taint</span></summary><div class="more-body prose">
+<p>On this node the Cilium taint shows from the record taken 4 seconds after registration. The Pod with the native sidecar was placed after the taint was removed and ended as <code>Succeeded</code>.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># one node of the NodePool without startupTaints (node created at 10:51:21 UTC, state read every 0.5 seconds, some lines omitted)
+10:51:21 node &lt;node&gt; ready=False taints=node.cloudprovider.kubernetes.io/uninitialized,node.kubernetes.io/not-ready
+10:51:25 node &lt;node&gt; ready=False taints=node.cilium.io/agent-not-ready,node.kubernetes.io/not-ready
+10:51:42 node &lt;node&gt; ready=True taints=node.cilium.io/agent-not-ready
+10:51:59 node &lt;node&gt; ready=True taints=-
+10:52:02 pod bp-r105057-native-5 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-init:waiting/PodInitializing istio-proxy:waiting/PodInitializing
+10:52:03 agent &lt;node&gt;/cilium Running ready=True
+10:52:23 pod bp-r105057-native-5 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-init:terminated/Completed+ready istio-proxy:running+ready
+10:52:30 pod bp-r105057-native-5 Running node=&lt;node&gt; build:running+ready istio-init:terminated/Completed+ready istio-proxy:running+ready
+10:52:36 pod bp-r105057-native-5 Succeeded node=&lt;node&gt; build:terminated/Completed istio-init:terminated/Completed+ready istio-proxy:terminated/Completed
+
+# taint settings of the Cilium operator (defaults of chart 1.20.5)
+$ kubectl -n kube-system get cm cilium-config -o yaml | grep -i taint
+  agent-not-ready-taint-key: node.cilium.io/agent-not-ready
+  remove-cilium-node-taints: "true"
+  set-cilium-node-taints: "true"</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Full results: probe summary per configuration and injection mode</span></summary><div class="more-body prose">
+<p>Time cells show the median and the maximum. A ready node means a Pod started again on the same node after the probe finished on the new node. The last four rows are the results after istio-cni was installed.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Startup taints of the NodePool</th><th>Node</th><th>Injection mode</th><th>Pod</th><th>Pods whose build never started</th><th>Pods that failed on the first attempt</th><th>Sidecar ready (ms)</th><th>All checks passed (ms)</th><th>Pod creation to build start (s)</th><th>Pod phase after the build exits</th></tr>
+</thead>
+<tbody>
+<tr><td>Cilium</td><td>New</td><td>No sidecar</td><td class="num">12</td><td class="num">0</td><td class="num">0</td><td class="num">-</td><td class="num">116 / 217</td><td class="num">75 / 77</td><td>Succeeded 12</td></tr>
+<tr><td>Cilium</td><td>New</td><td>Regular container</td><td class="num">12</td><td class="num">0</td><td class="num">12</td><td class="num">944 / 1362</td><td class="num">1017 / 1452</td><td class="num">84 / 88</td><td>Running 12</td></tr>
+<tr><td>Cilium</td><td>New</td><td>Regular container with hold</td><td class="num">12</td><td class="num">0</td><td class="num">0</td><td class="num">48 / 134</td><td class="num">130 / 204</td><td class="num">88 / 92</td><td>Running 12</td></tr>
+<tr><td>Cilium</td><td>New</td><td>Hold with the quit request</td><td class="num">3</td><td class="num">0</td><td class="num">0</td><td class="num">60 / 84</td><td class="num">148 / 151</td><td class="num">88 / 88</td><td>Succeeded 3</td></tr>
+<tr><td>Cilium</td><td>New</td><td>native sidecar</td><td class="num">12</td><td class="num">0</td><td class="num">0</td><td class="num">43 / 80</td><td class="num">150 / 175</td><td class="num">88 / 94</td><td>Succeeded 12</td></tr>
+<tr><td>Cilium</td><td>Ready</td><td>No sidecar</td><td class="num">12</td><td class="num">0</td><td class="num">0</td><td class="num">-</td><td class="num">60 / 73</td><td class="num">5 / 5</td><td>Succeeded 12</td></tr>
+<tr><td>Cilium</td><td>Ready</td><td>Regular container</td><td class="num">12</td><td class="num">0</td><td class="num">12</td><td class="num">558 / 1049</td><td class="num">640 / 1135</td><td class="num">5 / 7</td><td>Running 12</td></tr>
+<tr><td>Cilium</td><td>Ready</td><td>Regular container with hold</td><td class="num">12</td><td class="num">0</td><td class="num">0</td><td class="num">38 / 50</td><td class="num">106 / 128</td><td class="num">5 / 7</td><td>Running 12</td></tr>
+<tr><td>Cilium</td><td>Ready</td><td>native sidecar</td><td class="num">12</td><td class="num">0</td><td class="num">0</td><td class="num">29 / 56</td><td class="num">110 / 160</td><td class="num">8 / 8</td><td>Succeeded 12</td></tr>
+<tr><td>None</td><td>New</td><td>Regular container</td><td class="num">6</td><td class="num">0</td><td class="num">6</td><td class="num">1074 / 1333</td><td class="num">1154 / 1425</td><td class="num">85 / 89</td><td>Running 6</td></tr>
+<tr><td>None</td><td>New</td><td>native sidecar</td><td class="num">6</td><td class="num">0</td><td class="num">0</td><td class="num">42 / 54</td><td class="num">119 / 154</td><td class="num">86 / 88</td><td>Succeeded 6</td></tr>
+<tr><td>Cilium, istio-cni</td><td>New</td><td>Regular container</td><td class="num">6</td><td class="num">6</td><td class="num">0</td><td class="num">-</td><td class="num">-</td><td class="num">-</td><td>Failed 6</td></tr>
+<tr><td>Cilium, istio-cni</td><td>New</td><td>native sidecar</td><td class="num">6</td><td class="num">5</td><td class="num">0</td><td class="num">99 / 99</td><td class="num">181 / 181</td><td class="num">78 / 78</td><td>Failed 5, Succeeded 1</td></tr>
+<tr><td>Cilium and Istio, istio-cni</td><td>New</td><td>Regular container</td><td class="num">6</td><td class="num">0</td><td class="num">6</td><td class="num">810 / 1310</td><td class="num">900 / 1492</td><td class="num">92 / 98</td><td>Running 6</td></tr>
+<tr><td>Cilium and Istio, istio-cni</td><td>New</td><td>native sidecar</td><td class="num">6</td><td class="num">0</td><td class="num">0</td><td class="num">70 / 152</td><td class="num">170 / 216</td><td class="num">94 / 95</td><td>Succeeded 6</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Probe results per configuration and injection mode (times are median / maximum)</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>The Pod spec that sets the start order, and the native sidecar</h2><p class="lede">The native sidecar, which starts the sidecar first as an init container, and hold, which delays the build, both gave no failures, and they differ in the Pod phase after the build ends.</p></header><div class="prose">
+<p>The start order is set by the Pod spec that the injector produces. Table 3 shows the container layout read from a real Pod of each injection mode.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Injection mode</th><th><code>initContainers</code></th><th><code>containers</code></th><th>When the build starts</th></tr>
+</thead>
+<tbody>
+<tr><td>Regular container</td><td><code>istio-init</code></td><td><code>build</code>, <code>istio-proxy</code></td><td>Right after <code>istio-init</code> exits</td></tr>
+<tr><td>Regular container with hold</td><td><code>istio-init</code></td><td><code>istio-proxy</code>, <code>build</code></td><td>After the postStart hook of <code>istio-proxy</code> (<code>pilot-agent wait</code>) returns</td></tr>
+<tr><td>native sidecar</td><td><code>istio-init</code>, <code>istio-proxy</code> (<code>restartPolicy: Always</code>)</td><td><code>build</code></td><td>After the startupProbe of <code>istio-proxy</code> succeeds</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> Container layout per injection mode and the moment the build starts</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-new-node-istio-sidecar-startup-order-assets/fig02-start-order-en.png" alt="Start order inside the Pod for three injection modes. With the regular container, build and istio-proxy start one after another after istio-init, so the first TCP connection of build leaves before the sidecar is ready. With hold, istio-proxy starts first, build starts once it is ready, and istio-proxy stays after build exits. With the native sidecar, istio-proxy starts as an init container, build starts after its startupProbe succeeds, and istio-proxy is stopped when build exits" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Start order inside the Pod per injection mode, and the state after the build ends</figcaption></figure>
+<p>The native sidecar uses the sidecar container feature of Kubernetes. According to the <a href="https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/" target="_blank" rel="noopener">Kubernetes documentation</a>, an init container with <code>restartPolicy: Always</code> keeps running until the Pod ends, and the kubelet starts the next container after the startupProbe of this container succeeds. The same page says that in a Job the sidecar container does not prevent the Job from completing after the main container has finished.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Injection mode</th><th>New node</th><th>Ready node</th><th>Pod phase after the build exits</th></tr>
+</thead>
+<tbody>
+<tr><td>Regular container</td><td class="num">12 / 12</td><td class="num">12 / 12</td><td><code>Running</code></td></tr>
+<tr><td>Regular container with hold</td><td class="num">0 / 12</td><td class="num">0 / 12</td><td><code>Running</code></td></tr>
+<tr><td>Hold with a quit request at the end of the build</td><td class="num">0 / 3</td><td class="num">Not tested</td><td><code>Succeeded</code></td></tr>
+<tr><td>native sidecar</td><td class="num">0 / 12</td><td class="num">0 / 12</td><td><code>Succeeded</code></td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 4.</b> Pods that failed on the first attempt and the Pod phase after the build exits, per injection mode (NodePool with the startup taint for Cilium)</p>
+<p>Hold is the <code>holdApplicationUntilProxyStarts</code> setting. According to the <a href="https://istio.io/latest/docs/ops/common-problems/injection/" target="_blank" rel="noopener">Istio documentation</a>, the injector puts the sidecar at the start of the container list and blocks the start of all other containers until the sidecar is ready. The failures went away, but the sidecar is still a regular container, so the Pod stayed <code>Running</code> after the build ended. Only the Pods whose build called the <code>/quitquitquit</code> endpoint of the sidecar as its last step ended as <code>Succeeded</code>.</p>
+<p>On this cluster (Kubernetes 1.37, Istio 1.32.1) a Pod injected without any annotation also came out with the native sidecar layout. Istio states in the <a href="https://istio.io/latest/news/releases/1.27.x/announcing-1.27/change-notes/" target="_blank" rel="noopener">1.27 Changelog</a> that <code>ENABLE_NATIVE_SIDECARS</code> is on by default, and sidecar containers became stable in Kubernetes 1.33. On a cluster that shows this symptom, check the Istio and Kubernetes versions first, and whether the native sidecar has been turned off.</p>
+<details class="more"><summary><span>Commands and output: container layout per injection mode</span></summary><div class="more-body prose">
+<p>These are the container lists read from the injected Pods, the postStart hook of hold and the startupProbe of the native sidecar.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># one Pod per injection mode: initContainers and containers (pods.json is the saved kubectl get pods -o json)
+$ jq -r '.items[] | select(.metadata.name|test("classic-3|hold-6|native-10")) | [.metadata.name,
+    ([.spec.initContainers[] | .name + (if .restartPolicy then "(restartPolicy=" + .restartPolicy + ")" else "" end)]|join(",")),
+    ([.spec.containers[].name]|join(","))] | @tsv' pods.json | column -t -s$'\t'
+bp-r103511-classic-3  istio-init                                    build,istio-proxy
+bp-r103511-hold-6     istio-init                                    istio-proxy,build
+bp-r103511-native-10  istio-init,istio-proxy(restartPolicy=Always)  build
+
+# hold: postStart of the sidecar container
+$ jq -c '.items[] | select(.metadata.name=="bp-r103511-hold-6") | .spec.containers[] | select(.name=="istio-proxy") | .lifecycle' pods.json
+{"postStart":{"exec":{"command":["pilot-agent","wait"]}}}
+
+# native sidecar: restartPolicy and startupProbe of the init container istio-proxy
+$ jq -c '.items[] | select(.metadata.name=="bp-r103511-native-10") | .spec.initContainers[] | select(.name=="istio-proxy")
+    | {restartPolicy, startupProbe}' pods.json
+{"restartPolicy":"Always","startupProbe":{"failureThreshold":600,"httpGet":{"path":"/healthz/ready","port":15021,"scheme":"HTTP"},"periodSeconds":1,"successThreshold":1,"timeoutSeconds":3}}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Configuration and output: the label and annotations that select the injection mode</span></summary><div class="more-body prose">
+<p>In the test I selected the injection mode with a Pod label and annotations. In the <a href="https://istio.io/latest/docs/reference/config/annotations/" target="_blank" rel="noopener">Istio annotation reference</a>, <code>sidecar.istio.io/nativeSidecar</code> is Alpha and takes precedence over <code>ENABLE_NATIVE_SIDECARS</code> of istiod. Hold is <code>false</code> by default in the <a href="https://istio.io/latest/docs/reference/config/istio.mesh.v1alpha1/" target="_blank" rel="noopener">mesh configuration</a> and can also be set for the whole mesh, but in this test I applied it only with the Pod annotation.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># no sidecar
+metadata:
+  labels:
+    sidecar.istio.io/inject: "false"
+---
+# regular container
+metadata:
+  labels:
+    sidecar.istio.io/inject: "true"
+  annotations:
+    sidecar.istio.io/nativeSidecar: "false"
+---
+# regular container with hold
+metadata:
+  labels:
+    sidecar.istio.io/inject: "true"
+  annotations:
+    sidecar.istio.io/nativeSidecar: "false"
+    proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'
+---
+# native sidecar
+metadata:
+  labels:
+    sidecar.istio.io/inject: "true"
+  annotations:
+    sidecar.istio.io/nativeSidecar: "true"</code></pre></div>
+<p>I checked the injection result without the annotation after the test, with istio-cni installed. In the <a href="https://istio.io/latest/docs/reference/commands/pilot-discovery/" target="_blank" rel="noopener">pilot-discovery reference</a> the default of <code>ENABLE_NATIVE_SIDECARS</code> is <code>auto</code>.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># the injection result without the nativeSidecar annotation, read with a server-side dry run (no Pod is created)
+$ cat &lt;&lt;'EOF' | kubectl apply --dry-run=server -o json -f - | jq -r '
+    "initContainers: " + ([.spec.initContainers[] | .name + (if .restartPolicy then "(restartPolicy=" + .restartPolicy + ")" else "" end)] | join(", ")),
+    "containers: " + ([.spec.containers[].name] | join(", "))'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dryrun-default-inject
+  namespace: kc-probe
+  labels:
+    sidecar.istio.io/inject: "true"
+spec:
+  restartPolicy: Never
+  containers:
+    - name: build
+      image: public.ecr.aws/docker/library/python:3.12-alpine
+      command: ["true"]
+EOF
+initContainers: istio-validation, istio-proxy(restartPolicy=Always)
+containers: build
+
+# ENABLE_NATIVE_SIDECARS is not set on istiod
+$ kubectl -n istio-system get deploy istiod -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{"\n"}{end}' | grep -i native || echo "(not set)"
+(not set)</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Code: the quit request the build sends to the sidecar with hold</span></summary><div class="more-body prose">
+<p>The probe image has no curl, so the probe sent the request with a Python socket. On a build image with curl this corresponds to <code>curl -fsS -X POST http://127.0.0.1:15020/quitquitquit</code>, a command I did not run.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">python</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># the code the probe ran after its checks: it asks the sidecar to exit through its admin port
+q = socket.create_connection(("127.0.0.1", 15020), timeout=2)
+q.sendall(b"POST /quitquitquit HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+q.recv(128)
+q.close()</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>The Istio startup taint that an istio-cni setup needs</h2><p class="lede">With istio-cni and only the startup taint for Cilium, 11 of 12 Pods on new nodes never started their build, and with the taint for Istio added all of them started.</p></header><div class="prose">
+<p>istio-cni hands the iptables setup that <code>istio-init</code> did to an agent that runs on every node. According to the <a href="https://istio.io/latest/docs/setup/additional-setup/cni/" target="_blank" rel="noopener">Istio documentation</a>, Pods no longer need the NET_ADMIN and NET_RAW capabilities, but a race appears on a new node when a Pod starts before the agent is ready. The init container <code>istio-validation</code> of that Pod then finds no rules and fails. On the NodePool with only the startup taint for Cilium, this race showed up as described.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Startup taints of the NodePool</th><th>Injection mode</th><th>Pods whose build never started</th><th>First-attempt failures among the Pods that started</th></tr>
+</thead>
+<tbody>
+<tr><td>Cilium</td><td>Regular container</td><td class="num">6 / 6</td><td class="num">n/a</td></tr>
+<tr><td>Cilium</td><td>native sidecar</td><td class="num">5 / 6</td><td class="num">0 / 1</td></tr>
+<tr><td>Cilium and Istio</td><td>Regular container</td><td class="num">0 / 6</td><td class="num">6 / 6</td></tr>
+<tr><td>Cilium and Istio</td><td>native sidecar</td><td class="num">0 / 6</td><td class="num">0 / 6</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 5.</b> Results per startup taint in the istio-cni setup (24 new nodes)</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-new-node-istio-sidecar-startup-order-assets/fig03-node-timeline-en.png" alt="Timeline after a new node is created, for two configurations. With only the startup taint for Cilium, the Pod is placed at about 37 seconds and the istio-cni agent becomes ready at about 59 seconds, so the Pod created in between fails at istio-validation. With the taint for Istio added, the Pod is placed at about 57 seconds, when the istio-cni agent becomes ready, and the build starts between 70 and 74 seconds" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 3.</b> When the agents became ready and when the Pod was placed after a new node was created (medians)</figcaption></figure>
+<p>The Cilium agent became ready about 38 seconds after the node was created, and the istio-cni agent about 20 seconds later than that. A Pod placed the moment the Cilium taint was removed was created in between, its <code>istio-validation</code> exited with code 126, and with <code>restartPolicy: Never</code> the Pod ended as <code>Failed</code>. The <a href="https://istio.io/latest/docs/setup/additional-setup/cni/" target="_blank" rel="noopener">same page</a> says that Pods that do not restart, such as Job Pods, may fail before the repair mechanism can intervene.</p>
+<p>Once I added <code>cni.istio.io/not-ready</code> to <code>startupTaints</code> of the NodePool and turned on the untaint controller of istiod, Pods were placed after the istio-cni agent was ready. Karpenter puts the taint on the node and istiod removes it. In this setup the Pods with the sidecar injected as a regular container still failed their first connection, 6 out of 6, so node readiness and the start order inside the Pod each need their own fix.</p>
+<details class="more"><summary><span>Configuration and output: <code>startupTaints</code> of the NodePool and the Helm values of istiod</span></summary><div class="more-body prose">
+<p>These are the startup taints added to the NodePool. The other fields are the same as in the other NodePools.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: build-istiotaint
+spec:
+  template:
+    spec:
+      startupTaints:
+        - {key: node.cilium.io/agent-not-ready, value: "true", effect: NoExecute}
+        - {key: cni.istio.io/not-ready, value: "true", effect: NoSchedule}</code></pre></div>
+<p>These are the commands that installed istio-cni and the untaint controller, and the values in effect. The istiod log shows only the start of the controller. Removing the taint from each node is not logged at the default log level.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># install the istio-cni chart and turn on the untaint controller in istiod
+$ helm upgrade --install istio-cni cni --repo https://blob.istio.io/istio-release/charts --version 1.32.1 -n istio-system --wait
+$ helm upgrade --install istiod istiod --repo https://blob.istio.io/istio-release/charts --version 1.32.1 -n istio-system \
+    --set pilot.nodeSelector.role=system \
+    --set pilot.resources.requests.cpu=200m --set pilot.resources.requests.memory=512Mi \
+    --set pilot.cni.enabled=true --set pilot.taint.enabled=true \
+    --set pilot.env.PILOT_ENABLE_NODE_UNTAINT_CONTROLLERS=true --wait --timeout 10m
+
+# startup taints of the NodePool
+$ kubectl get nodepool build-istiotaint -o jsonpath='{range .spec.template.spec.startupTaints[*]}{.key}={.value}:{.effect}{"\n"}{end}'
+node.cilium.io/agent-not-ready=true:NoExecute
+cni.istio.io/not-ready=true:NoSchedule
+
+# environment variables of istiod
+$ kubectl -n istio-system get deploy istiod -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{"\n"}{end}' | grep UNTAINT
+PILOT_ENABLE_NODE_UNTAINT_CONTROLLERS=true
+PILOT_NODE_UNTAINT_CONTROLLERS_TAINT_NAME=cni.istio.io/not-ready
+
+# istiod log: the untaint controller starts
+$ kubectl -n istio-system logs deploy/istiod | grep -i untaint | head -4
+2026-12-06T11:02:06.877113Z	info	klog	attempting to acquire leader lease istio-system/istio-node-untaint...
+2026-12-06T11:02:06.988513Z	info	klog	successfully acquired lease istio-system/istio-node-untaint
+2026-12-06T11:02:06.988661Z	info	leader election lock obtained: istio-node-untaint
+2026-12-06T11:02:06.988821Z	info	controllers	starting	controller=untaint nodes</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Record: status and events of a Pod whose build never started</span></summary><div class="more-body prose">
+<p>The istio-cni agent became ready after the Cilium taint was removed and the Pod was placed. <code>istio-validation</code> ran after the agent was ready, but it failed because the Pod had been created before that.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># status of a Pod whose build never started (pods.json is the saved kubectl get pods -o json)
+$ jq -r '.items[] | select(.metadata.name=="bp-r110223-classic-0") | "phase=" + .status.phase,
+    (.status.initContainerStatuses[] | "init " + .name + ": " + (.state|keys[0]) + " reason=" + (.state[].reason // "-") + " exitCode=" + ((.state[].exitCode // "-")|tostring)),
+    (.status.containerStatuses[] | "container " + .name + ": " + (.state|keys[0]) + " reason=" + (.state[].reason // "-"))' pods.json
+phase=Failed
+init istio-validation: terminated reason=Error exitCode=126
+container build: waiting reason=PodInitializing
+container istio-proxy: waiting reason=PodInitializing
+
+# events of this Pod from its placement on (events.json is the saved kubectl get events -o json)
+$ jq -r '.items[] | select(.involvedObject.name=="bp-r110223-classic-0")
+    | [(.firstTimestamp // .eventTime | .[11:19]), .reason, .message] | @tsv' events.json | sort | tail -5
+11:03:28	Scheduled	Successfully assigned kc-probe/bp-r110223-classic-0 to &lt;node&gt;
+11:03:41	Pulling	Pulling image "docker.io/istio/proxyv2:1.32.1"
+11:03:51	Created	Container created
+11:03:51	Pulled	Successfully pulled image "docker.io/istio/proxyv2:1.32.1" in 9.542s (9.542s including waiting). Image size: 96445240 bytes.
+11:03:51	Started	Container started
+
+# the same node and Pod, state read every 0.5 seconds (UTC, some lines omitted)
+11:02:53 node &lt;node&gt; ready=False taints=node.cilium.io/agent-not-ready,node.kubernetes.io/not-ready
+11:03:10 node &lt;node&gt; ready=True taints=node.cilium.io/agent-not-ready,node.kubernetes.io/not-ready
+11:03:13 node &lt;node&gt; ready=True taints=node.cilium.io/agent-not-ready
+11:03:30 pod bp-r110223-classic-0 Pending node=&lt;node&gt;
+11:03:30 node &lt;node&gt; ready=True taints=-
+11:03:31 agent &lt;node&gt;/cilium Running ready=True
+11:03:38 pod bp-r110223-classic-0 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-proxy:waiting/PodInitializing istio-validation:waiting/PodInitializing
+11:03:51 agent &lt;node&gt;/istio-cni-node Running ready=True
+11:03:52 pod bp-r110223-classic-0 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-proxy:waiting/PodInitializing istio-validation:running
+11:03:58 pod bp-r110223-classic-0 Failed node=&lt;node&gt; build:waiting/PodInitializing istio-proxy:waiting/PodInitializing istio-validation:terminated/Error</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Record: readiness order on a node with both taints</span></summary><div class="more-body prose">
+<p>The Cilium taint was removed first, the Istio taint was removed when the istio-cni agent became ready, and then the Pod was placed. The state was read every 0.5 seconds, so the order of events within one second is not exact.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># one node of the NodePool with both taints and its Pod (node created at 11:06:04 UTC, some lines omitted)
+11:06:05 node &lt;node&gt; ready=False taints=cni.istio.io/not-ready,node.cilium.io/agent-not-ready,node.kubernetes.io/not-ready
+11:06:26 node &lt;node&gt; ready=True taints=cni.istio.io/not-ready,node.cilium.io/agent-not-ready,node.kubernetes.io/not-ready
+11:06:31 node &lt;node&gt; ready=True taints=cni.istio.io/not-ready,node.cilium.io/agent-not-ready
+11:06:43 node &lt;node&gt; ready=True taints=cni.istio.io/not-ready
+11:06:44 agent &lt;node&gt;/cilium Running ready=True
+11:07:00 node &lt;node&gt; ready=True taints=-
+11:07:01 agent &lt;node&gt;/istio-cni-node Running ready=True
+11:07:02 pod bp-r110541-native-3 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-proxy:waiting/PodInitializing istio-validation:waiting/PodInitializing
+11:07:11 pod bp-r110541-native-3 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-proxy:running istio-validation:terminated/Completed+ready
+11:07:13 pod bp-r110541-native-3 Pending node=&lt;node&gt; build:waiting/PodInitializing istio-proxy:running+ready istio-validation:terminated/Completed+ready
+11:07:19 pod bp-r110541-native-3 Running node=&lt;node&gt; build:running+ready istio-proxy:running+ready istio-validation:terminated/Completed+ready
+11:07:25 pod bp-r110541-native-3 Running node=&lt;node&gt; build:terminated/Completed istio-proxy:terminated/Completed istio-validation:terminated/Completed+ready</code></pre></div>
+<p>The events of the agent Pod show why the istio-cni agent is later than Cilium. On one node the Pod waited 44 seconds from its placement on the node (11:06:08) until the image pull began (11:06:52), and the pull took 9.3 seconds. This DaemonSet does not use the host network, so it appears to start only after the CNI of the node is ready.</p>
+</div></details>
+<details class="more"><summary><span>Full results: time to each step after node creation</span></summary><div class="more-body prose">
+<p>Values are seconds after the node was created, as median and maximum. The placement time comes from the <code>PodScheduled</code> condition of the Pod, with a resolution of one second, and the rest from state read every 0.5 seconds, so the two differ by 1 to 2 seconds. This difference appears to be why placement looks earlier than the removal of the taints.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Startup taints of the NodePool</th><th>Injection mode</th><th>Node Ready</th><th>Cilium agent ready</th><th>istio-cni agent ready</th><th>No taints left</th><th>Pod placed</th><th>Build started</th></tr>
+</thead>
+<tbody>
+<tr><td>Cilium</td><td>Regular container</td><td class="num">22 / 30</td><td class="num">38 / 41</td><td class="num">59 / 67</td><td class="num">38 / 41</td><td class="num">36 / 39</td><td class="num">-</td></tr>
+<tr><td>Cilium</td><td>native sidecar</td><td class="num">23 / 30</td><td class="num">39 / 42</td><td class="num">60 / 68</td><td class="num">40 / 41</td><td class="num">37 / 39</td><td class="num">58 / 58 (1 Pod)</td></tr>
+<tr><td>Cilium and Istio</td><td>Regular container</td><td class="num">21 / 29</td><td class="num">38 / 45</td><td class="num">58 / 68</td><td class="num">59 / 67</td><td class="num">56 / 66</td><td class="num">70 / 76</td></tr>
+<tr><td>Cilium and Istio</td><td>native sidecar</td><td class="num">23 / 32</td><td class="num">38 / 40</td><td class="num">56 / 59</td><td class="num">57 / 58</td><td class="num">56 / 57</td><td class="num">74 / 74</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Time to each step after node creation in the istio-cni setup (seconds, median / maximum, 6 nodes per row)</p>
+<p>In the earlier test with <code>istio-init</code>, the build of the native sidecar Pods started 66 seconds (median) after the node was created.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>The final fix and when to apply it</h2><p class="lede">The final fix is to inject the sidecar of the build Pod as a native sidecar and, in an istio-cni setup, to add the Istio startup taint with the untaint controller.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Situation</th><th>Final fix</th><th>Where to apply it</th><th>Does not fit</th></tr>
+</thead>
+<tbody>
+<tr><td>A Pod whose build starts before the sidecar and fails its first connection</td><td>native sidecar</td><td>Pod annotation <code>sidecar.istio.io/nativeSidecar: "true"</code>. On this cluster the injector produced the same layout without it</td><td>Clusters on versions without sidecar container support</td></tr>
+<tr><td>The same symptom on a cluster that cannot use the native sidecar</td><td>Hold with a quit request at the end of the build</td><td>Pod annotation <code>proxy.istio.io/config</code> with <code>holdApplicationUntilProxyStarts</code>, and a call to <code>/quitquitquit</code> as the last step of the build</td><td>Build Pods where adding the quit request is hard</td></tr>
+<tr><td>A Pod placed before the agent is ready in an istio-cni setup</td><td>Istio startup taint with the untaint controller</td><td><code>cni.istio.io/not-ready</code> in <code>startupTaints</code> of the NodePool, and the untaint controller turned on in istiod</td><td>Clusters without istio-cni, where nothing removes the taint</td></tr>
+<tr><td>Builds that do not need the mTLS and policies of the mesh</td><td>No sidecar injection</td><td>Pod label <code>sidecar.istio.io/inject: "false"</code></td><td>Builds that must call services in the mesh over mTLS</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 6.</b> The final fix per situation, and where it does not fit</p>
+<p>For a build Pod that runs once and exits, the native sidecar fits. There were no failures, the Pod ends by itself when the build ends, and the build script does not change. Hold removes the failures just as well, but the build has to send the quit request, so it is the choice on versions that cannot use the native sidecar. Keep the startup taint for Cilium as it is. It was enough for the Cilium side, and the start order of the sidecar is fixed in the Pod spec.</p>
+<p>Apply the Istio startup taint together with the untaint controller. The <a href="https://karpenter.sh/docs/concepts/nodepools/" target="_blank" rel="noopener">Karpenter documentation</a> assumes that some other system removes a startup taint, so by the documentation a node that only gets the taint never receives Pods.</p>
+<p>With the native sidecar the build started 13 seconds later than without a sidecar, and 19 seconds later with istio-cni and the Istio startup taint added. On a new node most of the delay is the time to pull the sidecar image, a median of about 10 seconds in the Pod events. On ready nodes with the image cached the difference was 3 seconds or less.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Configuration</th><th>Pods that failed on the first attempt</th><th>Pod creation to build start (median)</th><th>Difference from a Pod without a sidecar</th><th>Extra node cost per 10,000 builds</th></tr>
+</thead>
+<tbody>
+<tr><td>No sidecar</td><td class="num">0 / 12</td><td class="num">75 s</td><td class="num">Baseline</td><td class="num">Baseline</td></tr>
+<tr><td>Regular container</td><td class="num">12 / 12</td><td class="num">84 s</td><td class="num">9 s</td><td class="num">2.35 USD</td></tr>
+<tr><td>Regular container with hold</td><td class="num">0 / 12</td><td class="num">88 s</td><td class="num">13 s</td><td class="num">3.39 USD</td></tr>
+<tr><td>native sidecar</td><td class="num">0 / 12</td><td class="num">88 s</td><td class="num">13 s</td><td class="num">3.39 USD</td></tr>
+<tr><td>Native sidecar, istio-cni, both startup taints</td><td class="num">0 / 6</td><td class="num">94 s</td><td class="num">19 s</td><td class="num">4.96 USD</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 7.</b> Failures, build start time and extra cost per configuration (one new node per build, calculated at 0.094 USD per hour for m6g.large On-Demand in the Seoul Region)</p>
+<p>When you meet the same symptom, look at the container layout of the Pod first. If <code>istio-proxy</code> is under <code>containers</code> and the first failure is a refused connection, it is the start order inside the Pod. If the init container <code>istio-validation</code> ended with an error, it is istio-cni readiness on the node, and the next thing to check is the node taints at the time the Pod was placed.</p>
+<p>These results come from m6g.large nodes and a Python probe. I did not test real build tools, a cluster with many services in the mesh, Cilium replacing kube-proxy, or ambient mode. I also could not find out why, on ready nodes, the native sidecar started the build 3 seconds later than hold.</p>
+<details class="more"><summary><span>Configuration: Pod annotations, NodePool and istiod values of the final fix</span></summary><div class="more-body prose">
+<p>This box collects the configuration that gave no failures in the test. The full command that installed istiod and the output of the values in effect are in the boxes of the previous chapter.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># 1. build Pod: inject the sidecar as a native sidecar
+#    (on this cluster the injector produced the same layout without the annotation)
+metadata:
+  labels:
+    sidecar.istio.io/inject: "true"
+  annotations:
+    sidecar.istio.io/nativeSidecar: "true"
+---
+# 2. build Pod on a cluster that cannot use the native sidecar: hold
+#    the Pod ends only when the last step of the build calls /quitquitquit of the sidecar
+#    (in the test, nativeSidecar: "false" turned the native sidecar off)
+metadata:
+  labels:
+    sidecar.istio.io/inject: "true"
+  annotations:
+    sidecar.istio.io/nativeSidecar: "false"
+    proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'
+---
+# 3. NodePool in an istio-cni setup: add the startup taint for Istio to the one for Cilium
+apiVersion: karpenter.sh/v1
+kind: NodePool
+spec:
+  template:
+    spec:
+      startupTaints:
+        - {key: node.cilium.io/agent-not-ready, value: "true", effect: NoExecute}
+        - {key: cni.istio.io/not-ready, value: "true", effect: NoSchedule}</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># 4. istiod in an istio-cni setup: the values of the install command that belong to istio-cni and the untaint controller
+--set pilot.cni.enabled=true
+--set pilot.taint.enabled=true
+--set pilot.env.PILOT_ENABLE_NODE_UNTAINT_CONTROLLERS=true</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Check commands: container layout and node taints</span></summary><div class="more-body prose">
+<p>These are the commands to run in order when the symptom appears. The real output of commands 3 and 4 is in the boxes of the earlier chapters.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># 1. is the sidecar under initContainers or under containers
+kubectl get pod &lt;pod&gt; -o jsonpath='init: {.spec.initContainers[*].name}{"\n"}containers: {.spec.containers[*].name}{"\n"}'
+
+# 2. how the init containers ended (istio-validation with Error points to istio-cni readiness on the node)
+kubectl get pod &lt;pod&gt; -o jsonpath='{range .status.initContainerStatuses[*]}{.name}{" "}{.state.terminated.reason}{" exit="}{.state.terminated.exitCode}{"\n"}{end}'
+
+# 3. startup taints of the NodePools
+kubectl get nodepool -o custom-columns='NAME:.metadata.name,STARTUP-TAINTS:.spec.template.spec.startupTaints[*].key'
+
+# 4. untaint controller settings of istiod
+kubectl -n istio-system get deploy istiod -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{"\n"}{end}' | grep UNTAINT
+
+# 5. taints still on the nodes
+kubectl get nodes -o custom-columns='NAME:.metadata.name,TAINTS:.spec.taints[*].key'</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Configurations not tested and things not confirmed</span></summary><div class="more-body prose">
+<ul>
+<li>For Cilium I tested only the chaining mode behind the Amazon VPC CNI with kube-proxy kept. Cilium replacing kube-proxy and the ENI mode were not tested.</li>
+<li>The test covers one combination, Kubernetes 1.37 and Istio 1.32.1. I did not check under which conditions earlier versions inject the native sidecar.</li>
+<li>I applied hold and the native sidecar with Pod annotations. Changing them through the mesh configuration or an environment variable of istiod was not run.</li>
+<li>This is a small cluster with almost no services in the mesh. On a cluster where the sidecar receives a large configuration, the sidecar may take longer to become ready.</li>
+<li>The first call of the probe leaves a few ms after the script starts. A build whose first network call comes late may pass even with the sidecar injected as a regular container.</li>
+<li>The sample of the istio-cni setup is 6 Pods per injection mode.</li>
+<li>I could not confirm why the build with the native sidecar started 3 seconds later than with hold on ready nodes. Container start times have a resolution of one second.</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://istio.io/latest/docs/ops/common-problems/injection/" target="_blank" rel="noopener">Sidecar Injection Problems: Pod or containers start with network issues if istio-proxy is not ready (Istio)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Official docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://istio.io/latest/docs/setup/additional-setup/cni/" target="_blank" rel="noopener">Install the Istio CNI node agent (Istio)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Official docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://istio.io/latest/docs/reference/commands/pilot-discovery/" target="_blank" rel="noopener">pilot-discovery reference (Istio)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Official docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://istio.io/latest/docs/reference/config/annotations/" target="_blank" rel="noopener">Resource Annotations (Istio)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Official docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://istio.io/latest/docs/reference/config/istio.mesh.v1alpha1/" target="_blank" rel="noopener">Global Mesh Options (Istio)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Official docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://istio.io/latest/news/releases/1.27.x/announcing-1.27/change-notes/" target="_blank" rel="noopener">Istio 1.27.0 Change Notes</a></td><td class="nowrap"><span class="l-ko">Changelog</span><span class="l-en">Changelog</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/" target="_blank" rel="noopener">Sidecar Containers (Kubernetes)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Official docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://karpenter.sh/docs/concepts/nodepools/" target="_blank" rel="noopener">NodePools (Karpenter)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Official docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://docs.cilium.io/en/stable/installation/taints/" target="_blank" rel="noopener">Considerations on Node Pool Taints and Unmanaged Pods (Cilium)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Official docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://docs.cilium.io/en/stable/network/servicemesh/istio/" target="_blank" rel="noopener">Integration with Istio (Cilium)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Official docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">이 글의 수치는 2026년 12월 6일(한국 시간) 한 계정의 서울 리전(ap-northeast-2)에 만든 테스트 전용 클러스터에서 직접 테스트한 결과입니다. Amazon EKS 1.37, Karpenter 1.15.3, Cilium 1.20.5(Amazon VPC CNI chaining 방식, kube-proxy 유지), Istio 1.32.1(사이드카 방식)을 사용했습니다. 빌드 노드는 모두 m6g.large 온디맨드 인스턴스였습니다.</span><span class="l-en">The figures in this post come from my own test on December 6, 2026 (Korea time), on a cluster created for this test alone in the Seoul Region (ap-northeast-2) of one account. I used Amazon EKS 1.37, Karpenter 1.15.3, Cilium 1.20.5 (chaining behind the Amazon VPC CNI, kube-proxy kept) and Istio 1.32.1 (sidecar mode). Every build node was an m6g.large On-Demand instance.</span></p>
+<p><span class="l-ko">빌드는 컨테이너가 시작하자마자 네트워크를 호출하는 Python 프로브로 대신했고 실제 빌드 도구로는 확인하지 않았습니다. 표에 적은 Pod 수가 표본의 전부이고 istio-cni 구성은 주입 방식마다 6개입니다. 노드와 에이전트의 시각은 0.5초 간격으로 상태를 읽은 기록이어서 1초에서 2초의 오차가 있습니다.</span><span class="l-en">A Python probe that calls the network the moment its container starts stands in for the build, and I did not confirm the results with real build tools. The Pod counts in the tables are the whole sample, and the istio-cni setup has 6 Pods per injection mode. Node and agent times come from state read every 0.5 seconds and carry an error of 1 to 2 seconds.</span></p>
+<p><span class="l-ko">Kubernetes, Istio, Karpenter, Cilium의 동작 가운데 문서에서 가져온 내용은 본문에 문서를 밝혔고 문서는 2026년 12월 6일에 확인했습니다. native sidecar가 기본으로 주입되는 Kubernetes 버전 조건은 문서에서 확인하지 못해 이 클러스터에서 본 결과만 적었습니다.</span><span class="l-en">Where the behavior of Kubernetes, Istio, Karpenter and Cilium is taken from documentation, the text names the document, and I read the documents on December 6, 2026. I could not confirm in the documentation from which Kubernetes version the native sidecar is injected by default, so I wrote only what I saw on this cluster.</span></p>
+<p><span class="l-ko">비용은 2026년 12월 6일에 AWS Price List API에서 조회한 서울 리전 m6g.large Linux 온디맨드 단가로 계산했고 EBS, 데이터 전송, NAT 게이트웨이 요금은 넣지 않았습니다. 출력에 있던 노드 이름과 주소는 가렸습니다.</span><span class="l-en">Costs are calculated with the On-Demand price of m6g.large Linux in the Seoul Region from the AWS Price List API on December 6, 2026, and leave out EBS, data transfer and NAT gateway charges. Node names and addresses in the output are masked.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  /* 접는 상자: 인쇄할 때는 모두 펼친다 */
+  window.addEventListener('beforeprint',function(){var ds=document.querySelectorAll('details.more');for(var i=0;i<ds.length;i++){ds[i].setAttribute('open','')}});
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
