@@ -1,0 +1,1544 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Route 53 AZ-affinity routing과 Amazon EKS의 AZ 로컬리티</title>
+<meta name="description" content="Amazon EKS에서 요청이 한 가용 영역 안에서 끝나는지 직접 테스트했습니다. Route 53 AZ-affinity routing, NLB cross-zone 비활성화, Istio 로컬리티, Valkey GLIDE의 AZ affinity를 차례로 적용했습니다. 구간마다 같은 AZ를 고르게 하는 설정과 그 설정이 어긋나는 조건, AZ의 구성 요소가 빠졌을 때 다른 AZ로 넘어가는 시간을 정리했습니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/networking/route-53-az-affinity-routing-eks-az-locality/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --good-bg:#e4f2ea; --warn-bg:#f7eedb; --bad-bg:#f8e5e3;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+.eyebrow{margin:0;font-family:var(--f-data);font-size:12px;letter-spacing:.04em;color:var(--muted)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:4px 0 0;font-size:17px;line-height:1.6;color:var(--ink)}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 언어 이름과 복사 버튼이 있는 상자 */
+.snippet{border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden;min-width:0}
+.snippet-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px 6px 14px;background:var(--soft);border-bottom:1px solid var(--line)}
+.snippet-bar .lang{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent}
+button.copy{font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);cursor:pointer}
+button.copy:hover{border-color:var(--accent);color:var(--accent)}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:var(--good);color:var(--good)}
+/* 접는 상자: 명령, 로그, 전체 결과처럼 따라 하거나 검증하려는 독자가 펼쳐 보는 내용 */
+details.more{border:1px solid var(--line);border-radius:10px;background:var(--surface);min-width:0}
+details.more>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;font-size:13.5px;font-weight:700;color:var(--ink);cursor:pointer;list-style:none;border-radius:10px}
+details.more>summary::-webkit-details-marker{display:none}
+details.more>summary::before{content:"";flex:none;width:6px;height:6px;margin-left:2px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s}
+details.more[open]>summary::before{transform:rotate(45deg)}
+details.more>summary::after{content:"펼치기";margin-left:auto;font-size:12px;font-weight:400;color:var(--muted);white-space:nowrap}
+details.more[open]>summary::after{content:"접기"}
+html[data-lang="en"] details.more>summary::after{content:"Show"}
+html[data-lang="en"] details.more[open]>summary::after{content:"Hide"}
+details.more>summary:hover{color:var(--accent)}
+details.more[open]>summary{background:var(--soft);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.more-body{padding:16px 16px 18px}
+.more-body>:first-child{margin-top:0}
+.prose>details.more{margin-top:20px}
+.prose>details.more+*{margin-top:20px}
+.prose>details.more+details.more{margin-top:8px}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;white-space:nowrap;line-height:1.6}
+.pill.good{background:var(--good-bg);color:var(--good)}
+.pill.warn{background:var(--warn-bg);color:var(--warn)}
+.pill.bad{background:var(--bad-bg);color:var(--bad)}
+.pill.info{background:var(--soft);color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy,details.more>summary::after{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  details.more{break-inside:auto}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-06</span><span class="l-en">Published 2026-12-06</span></span><span>Networking</span><span><span class="l-ko">읽는 시간 10분</span><span class="l-en">10 min read</span></span><span class="wide basis" data-storyline="anatomy" data-kind="feature"><span class="l-ko">직접 테스트: 서울 리전의 Amazon EKS 1.37, Istio 1.30.9, ElastiCache for Valkey 9.1, 구성마다 1회 측정, failover 테스트 8회</span><span class="l-en">Tested first-hand: Amazon EKS 1.37, Istio 1.30.9 and ElastiCache for Valkey 9.1 in the Seoul Region, 1 run per configuration, 8 failover tests</span></span></div>
+<h1><span class="l-ko">Route 53 AZ-affinity routing과 Amazon EKS의 AZ 로컬리티</span><span class="l-en">Route 53 AZ-affinity routing and AZ locality on Amazon EKS</span></h1>
+<p class="thesis"><span class="l-ko">Amazon Route 53 AZ-affinity routing은 DNS 질의가 온 가용 영역(AZ)에 맞는 레코드로 응답하고 그 레코드가 정상이 아니면 더 넓은 범위의 레코드로 넘어가는 라우팅 정책입니다. 이 정책으로 클라이언트는 이름 하나로 자기 AZ의 로드 밸런서에 닿게 되지만 요청이 한 AZ 안에서 끝나려면 그 뒤의 로드 밸런서, 서비스 메시, 캐시 클라이언트도 구간마다 같은 AZ를 고르게 맞춰야 합니다. 서울 리전의 Amazon EKS 클러스터에서 네 가지 설정을 차례로 적용하며 직접 테스트해 보았습니다. 적용한 설정은 Route 53 AZ-affinity 레코드, Network Load Balancer(NLB)의 cross-zone 비활성화, Istio 로컬리티, Valkey 클라이언트 GLIDE의 AZ affinity 읽기 전략입니다. 네 가지를 모두 적용하자 요청당 AZ를 넘는 전송량이 14.25KiB에서 0.09KiB로 줄었습니다. 하지만 한 AZ의 구성 요소가 빠졌을 때 다른 AZ로 넘어가는 시간은 구간마다 달랐고 Valkey의 쓰기 노드(primary)가 교체된 뒤에는 클라이언트를 새로 만들어야 쓰기가 복구됐습니다. 노드를 AZ마다 한 대만 두고 구성마다 한 번씩 측정한 결과입니다.</span><span class="l-en">Amazon Route 53 AZ-affinity routing is a routing policy that answers a DNS query with the record for the Availability Zone (AZ) the query comes from, and falls back to a record for a wider location when that record is unhealthy. With it a client reaches the load balancer of its own AZ through one name, but a request stays inside one AZ only when the load balancer, the service mesh and the cache client behind that name also choose the same AZ on every segment. I tested this on an Amazon EKS cluster in the Seoul Region by applying four settings one after another. The settings are Route 53 AZ-affinity records, cross-zone load balancing turned off on the Network Load Balancer (NLB), locality load balancing in Istio and the AZ affinity read strategy of the Valkey client GLIDE. With all four applied, the data that crossed AZs per request fell from 14.25 KiB to 0.09 KiB. But the time a request took to move to another AZ when a component of its AZ was gone differed by segment, and after the write node (primary) of Valkey was replaced, writes recovered only after the client was built again. The results come from one node per AZ and one run per configuration.</span></p>
+<div class="tags"><span>#Amazon Route 53</span><span>#Amazon EKS</span><span>#Network Load Balancer</span><span>#Istio</span><span>#Valkey GLIDE</span><span>#Amazon ElastiCache</span><span>#AZ Affinity</span><span>#Failover</span></div>
+<ul class="facts"><li><span class="l-ko"><b>DNS 질의 경로</b>: AZ-affinity 레코드는 질의가 VPC의 기본 DNS 서버인 VPC Resolver에 닿은 AZ로 응답합니다. Pod의 질의가 다른 AZ의 CoreDNS(클러스터의 DNS 서버)를 거치지 않게 노드마다 DNS 캐시를 두거나 CoreDNS를 AZ마다 둡니다.</span><span class="l-en"><b>DNS query path</b>: an AZ-affinity record answers by the AZ where the query reaches VPC Resolver, the default DNS server of the VPC. Put a DNS cache on every node or a CoreDNS (the cluster DNS server) in every AZ to keep a Pod's query from passing through a CoreDNS in another AZ.</span></li><li><span class="l-ko"><b>NLB</b>: 대상이 NLB 하나이면 NLB의 <code>availability_zone_affinity</code> 설정만으로 정상 상태의 결과가 같았고 Route 53 레코드는 AZ마다 대상이 다르거나 넘어갈 순서를 직접 정할 때 선택합니다.</span><span class="l-en"><b>NLB</b>: with one NLB as the target, the NLB's own <code>availability_zone_affinity</code> setting gave the same result in the normal state, and Route 53 records are the choice when each AZ has a different target or the fallback order has to be set by hand.</span></li><li><span class="l-ko"><b>서비스 구간</b>: Istio는 오류가 이어지는 Pod를 대상에서 빼는 outlier detection을 DestinationRule에 넣는 것만으로 같은 AZ의 Pod를 먼저 골랐고 AZ를 넘는 전송량의 대부분이 이 구간에서 줄었습니다.</span><span class="l-en"><b>Service segment</b>: Istio chose Pods in the same AZ first once a DestinationRule held outlier detection, which takes a Pod that keeps returning errors out of the targets, and most of the cross-AZ data went away on this segment.</span></li><li><span class="l-ko"><b>캐시 구간</b>: GLIDE의 <code>AzAffinity</code>는 같은 AZ의 복제 노드(replica)만 읽으므로 primary가 있는 AZ의 읽기까지 같은 AZ에 두려면 <code>AzAffinityReplicaAndPrimary</code>를 선택합니다.</span><span class="l-en"><b>Cache segment</b>: <code>AzAffinity</code> in GLIDE reads only from a replica in the same AZ, so choose <code>AzAffinityReplicaAndPrimary</code> to keep the reads of the primary's AZ in that AZ as well.</span></li><li><span class="l-ko"><b>failover</b>: 서비스 구간은 2초 안에 다른 AZ로 넘어갔고 진입 구간은 NLB를 가리키는 alias 레코드에서 50초쯤 걸렸으며 CloudWatch alarm 상태 확인을 붙인 A 레코드에서는 그보다 몇 배 길었습니다.</span><span class="l-en"><b>Failover</b>: the service segment moved to another AZ within 2 seconds, the entry segment took about 50 seconds with alias records that point at the NLB, and several times longer with A records that carry a CloudWatch alarm health check.</span></li><li><span class="l-ko"><b>Valkey primary 교체</b>: GLIDE Go 독립형 클라이언트는 primary가 바뀐 뒤에도 이전 노드로 쓰기를 보냈으므로 쓰기 실패가 이어지면 클라이언트를 새로 만드는 처리를 넣습니다.</span><span class="l-en"><b>Valkey primary replacement</b>: the standalone GLIDE Go client kept sending writes to the former node after the primary changed, so add handling that builds a new client when writes keep failing.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">한 AZ 안에서 끝나는 요청 경로의 조건</a><a href="#ko-s2">진입 구간: DNS 질의 경로에 따라 갈리는 AZ</a><a href="#ko-s3">서비스 구간: outlier detection으로 동작하는 Istio 로컬리티</a><a href="#ko-s4">캐시 구간: 읽기 전략에 따라 갈리는 Valkey 읽기</a><a href="#ko-s5">구간을 모두 묶은 뒤의 지연 시간과 cross-AZ 전송량</a><a href="#ko-s6">구간마다 다른 failover 시간</a><a href="#ko-s7">적용 순서와 사용하기 좋은 사례</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">Conditions for a request path that ends inside one AZ</a><a href="#en-s2">Entry segment: the AZ that depends on the DNS query path</a><a href="#en-s3">Service segment: Istio locality that works with outlier detection</a><a href="#en-s4">Cache segment: Valkey reads that depend on the read strategy</a><a href="#en-s5">Latency and cross-AZ data with every segment aligned</a><a href="#en-s6">Failover time that differs by segment</a><a href="#en-s7">Order of adoption and fitting use cases</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>한 AZ 안에서 끝나는 요청 경로의 조건</h2></header><div class="prose">
+<p>여러 가용 영역(AZ)에 걸친 Amazon EKS 클러스터에서 서비스 사이의 호출은 기본 설정에서 AZ를 가리지 않고 분산되고 AZ를 넘은 트래픽에는 데이터 전송 요금이 부과됩니다. AWS는 2026년 11월 20일에 DNS 질의가 온 AZ에 맞는 레코드로 응답하는 <a href="https://aws.amazon.com/about-aws/whats-new/2026/11/route-53-affinity-routing/" target="_blank" rel="noopener">Amazon Route 53 AZ-affinity routing</a>을 발표했습니다.</p>
+<p>AZ-affinity routing은 같은 이름의 레코드를 위치별로 여러 개 만들어 두는 Route 53 라우팅 정책입니다. VPC 안의 리소스가 VPC의 기본 DNS 서버인 VPC Resolver로 이름을 조회하면 VPC Resolver가 질의가 온 AZ를 Route 53에 알려 주고 Route 53은 그 AZ의 레코드로 응답합니다. <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/routing-policy-azaffinity.html" target="_blank" rel="noopener">공식 문서</a>에 따르면 그 AZ의 레코드가 없거나 정상이 아닐 때는 Zone Group, Region, Partition, Global 순서로 더 넓은 위치의 레코드로 넘어갑니다. 클라이언트가 AZ별 주소를 직접 고르지 않아도 이름 하나로 자기 AZ의 진입점에 닿고 그 진입점에 문제가 생기면 다른 AZ로 넘어가게 됐다는 점에 이 기능의 의미가 있습니다.</p>
+<p>하지만 DNS가 정하는 것은 요청 경로의 첫 구간입니다. 요청은 그 뒤로 Network Load Balancer(NLB), Istio ingress gateway, 서비스 Pod, 캐시를 차례로 지나고 구간마다 다음 목적지의 AZ를 고르는 주체가 다릅니다. 한 구간이라도 기본 설정으로 남으면 요청은 그 구간에서 다른 AZ로 넘어갑니다. 이 글의 테스트에서도 DNS와 NLB만 AZ에 맞췄을 때는 AZ를 넘는 전송량의 절반 이상이 그대로 남았습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="route-53-az-affinity-routing-eks-az-locality-assets/fig01-setup.png" alt="네 AZ에 클라이언트를 두고 Route 53 프라이빗 호스팅 영역의 AZ별 레코드, 내부 NLB 노드, Istio ingress gateway, svc-a, svc-b, ElastiCache for Valkey 노드를 세 AZ에 하나씩 배치한 테스트 구성도. 왼쪽에는 진입 구간, 서비스 구간, 캐시 구간의 구분, 오른쪽에는 구간마다 적용한 설정 네 가지, 아래에는 측정한 항목" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 테스트 구성과 구간마다 적용한 설정</figcaption></figure>
+<p>서울 리전에 이미 있던 EKS 클러스터에서 프라이빗 서브넷의 노드를 AZ마다 한 대씩 두고 세 AZ에 Istio ingress gateway, svc-a, svc-b, Valkey 노드를 하나씩 배치했습니다. 클라이언트는 네 AZ에서 <code>api.azlab.internal</code>이라는 이름으로 요청을 보내고 요청은 내부 NLB, gateway, svc-a, svc-b를 거쳐 Valkey에서 값을 읽습니다. 네 번째 AZ에는 클라이언트만 두어 자기 AZ의 레코드가 없는 경우를 함께 보았습니다.</p>
+<p>이 글에서는 요청이 출발한 AZ 안에서 끝까지 처리되는 성질을 AZ 로컬리티라고 부릅니다. 확인하려는 것은 구간마다 어떤 설정이 요청을 같은 AZ에 묶는지와 그렇게 묶은 경로에서 한 AZ의 구성 요소가 빠졌을 때 요청이 다른 AZ로 넘어가기까지 걸리는 시간입니다.</p>
+<details class="more"><summary><span>테스트 환경과 측정 방법</span></summary><div class="more-body prose">
+<p>테스트에 사용한 구성입니다. 노드와 Pod는 모두 프라이빗 서브넷에 있습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>값</th></tr>
+</thead>
+<tbody>
+<tr><td>클러스터</td><td>Amazon EKS 1.37, 서울 리전. 테스트용 노드는 m8g.large 네 대이고 AZ마다 한 대</td></tr>
+<tr><td>AZ</td><td>apne2-az1(2a), apne2-az2(2b), apne2-az3(2c)에 서비스와 클라이언트, apne2-az4(2d)에 클라이언트만</td></tr>
+<tr><td>진입</td><td>AWS Load Balancer Controller가 만든 내부 NLB(IP 대상), AZ마다 Istio ingress gateway Pod 1개</td></tr>
+<tr><td>서비스</td><td>Istio 1.30.9 sidecar 방식. svc-a와 svc-b를 AZ마다 Pod 2개씩 배치</td></tr>
+<tr><td>캐시</td><td>ElastiCache for Valkey 9.1, cache.t4g.small 노드 3개(primary 1개, replica 2개)를 AZ마다 하나씩. 클라이언트는 Valkey GLIDE Go v2.6.1</td></tr>
+<tr><td>부하</td><td>클라이언트 AZ마다 초당 50건을 3분이나 5분 동안. 연결 하나로 요청 10건을 보낸 뒤 새 연결을 만들며 그때 DNS를 다시 조회</td></tr>
+<tr><td>요청</td><td>응답 4KiB. svc-b는 요청마다 1KiB 값을 한 번 읽고 요청 10건마다 한 번 씀</td></tr>
+</tbody>
+</table></div>
+<p class="cap">테스트 환경(2026-12-06)</p>
+<p>gateway, svc-a, svc-b는 응답에 자기 AZ ID를 넣어 돌려주고 클라이언트는 요청마다 지나온 AZ를 한 줄로 기록합니다. NLB 노드의 AZ는 gateway가 본 출발 주소로 구했습니다. NLB 대상 그룹에서 클라이언트 IP 보존을 비활성화하면 gateway가 보는 출발 주소가 NLB 노드의 주소가 되기 때문입니다. 클라이언트가 남긴 기록 한 줄입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>{"ts":"2026-12-06T01:46:47.237523951Z","run":"s4b-valkey-az-affinity-primary",
+ "client_az":"apne2-az2","dst_ip":"10.101.39.x","dst_az":"apne2-az2",
+ "lb_az":"apne2-az2","gw_az":"apne2-az2","a_az":"apne2-az2","b_az":"apne2-az2",
+ "status":200,"ms":10.998,"dns_ms":0.449,"dns_n":1,"new_conn":true,"vk_read_ms":0.372}</code></pre></div>
+<p>AZ를 넘는 전송량은 VPC Flow Logs에서 구했습니다. 테스트에 참여한 주소끼리 주고받은 레코드 가운데 보내는 쪽(<code>flow-direction</code>이 egress)의 바이트만 더하고 출발 주소와 도착 주소의 AZ가 다르면 cross-AZ로 셌습니다. 같은 노드에 있는 Pod 사이의 트래픽은 flow logs에 기록되지 않았습니다. 그래서 전체 바이트에서 차지하는 비율 대신 요청 한 건당 AZ를 넘은 바이트를 사용했습니다.</p>
+</div></details>
+<details class="more"><summary><span>용어와 구성 요소의 역할</span></summary><div class="more-body prose">
+<p>본문에 나오는 용어와 그 구성 요소가 이 테스트에서 한 일입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>용어</th><th>뜻</th><th>이 테스트에서 한 일</th></tr>
+</thead>
+<tbody>
+<tr><td>AZ ID</td><td>모든 계정에서 같은 AZ를 가리키는 식별자(<code>apne2-az1</code>). AZ 이름(<code>ap-northeast-2a</code>)은 계정마다 다른 AZ에 대응할 수 있음</td><td>Route 53 레코드의 위치 값과 클라이언트 기록의 AZ 표기</td></tr>
+<tr><td>VPC Resolver</td><td>VPC의 기본 DNS 서버. 질의가 온 AZ를 Route 53에 알려 줌</td><td>AZ-affinity 레코드가 응답할 AZ를 정하는 기준</td></tr>
+<tr><td>alias 레코드</td><td>AWS 리소스의 DNS 이름을 대상으로 지정하는 Route 53 레코드. 대상의 상태를 레코드의 상태로 사용할 수 있음</td><td>NLB의 AZ별 DNS 이름을 가리키는 AZ별 레코드</td></tr>
+<tr><td>cross-zone 부하 분산</td><td>로드 밸런서 노드가 다른 AZ의 대상으로도 요청을 나눠 보내는 설정</td><td>비활성화해서 NLB 노드가 자기 AZ의 gateway로만 보내게 함</td></tr>
+<tr><td>Istio ingress gateway</td><td>메시 밖에서 온 요청을 받아 서비스로 넘기는 Envoy 프록시</td><td>AZ마다 하나씩 두고 NLB의 대상으로 등록</td></tr>
+<tr><td>sidecar</td><td>서비스 Pod 안에서 요청을 대신 주고받는 Envoy 프록시</td><td>다음 서비스의 Pod 가운데 어느 AZ의 Pod로 보낼지 선택</td></tr>
+<tr><td>DestinationRule</td><td>한 서비스로 가는 요청의 부하 분산 방식을 정하는 Istio 리소스</td><td>outlier detection을 넣어 로컬리티 부하 분산을 동작하게 함</td></tr>
+<tr><td>outlier detection</td><td>오류 응답이 이어지는 Pod를 일정 시간 부하 분산 대상에서 빼는 기능</td><td>같은 AZ의 Pod가 정상인지 판단하고 다른 AZ로 넘기는 근거</td></tr>
+<tr><td>Valkey GLIDE</td><td>Valkey의 공식 클라이언트 라이브러리. 읽기를 보낼 노드를 읽기 전략으로 정함</td><td>svc-b가 같은 AZ의 노드에서 읽게 함</td></tr>
+<tr><td>primary, replica</td><td>쓰기를 받는 노드와 그 데이터를 복제받아 읽기를 받는 노드</td><td>세 AZ에 하나씩 배치</td></tr>
+<tr><td>독립형(standalone) 클라이언트</td><td>cluster mode를 비활성화한 Valkey에 연결하는 GLIDE 클라이언트 유형</td><td>svc-b가 노드 주소 세 개로 만듦</td></tr>
+<tr><td>primary endpoint</td><td>ElastiCache가 현재 primary 노드를 가리키게 유지하는 DNS 이름</td><td>primary 교체 대응 방법의 비교에 사용</td></tr>
+<tr><td>CoreDNS</td><td>클러스터 안의 이름을 조회하는 DNS 서버. Pod의 질의를 받아 클러스터 밖의 이름은 VPC Resolver에 다시 질의</td><td>Pod의 질의가 VPC Resolver에 닿는 AZ를 바꾸는 요인</td></tr>
+</tbody>
+</table></div>
+<p class="cap">용어와 이 테스트에서 맡은 역할</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>진입 구간: DNS 질의 경로에 따라 갈리는 AZ</h2><p class="lede">Route 53은 질의가 VPC Resolver에 닿은 AZ의 레코드로 응답하므로 Pod의 질의가 다른 AZ의 CoreDNS를 거치면 그 CoreDNS가 있는 AZ의 주소를 받습니다.</p></header><div class="prose">
+<p>진입 구간에서는 두 가지를 설정했습니다. NLB에서는 NLB 노드가 다른 AZ의 대상으로도 요청을 나눠 보내는 cross-zone 부하 분산을 비활성화했습니다. Route 53에서는 <code>api.azlab.internal</code>에 AZ별 레코드 세 개와 Region, Global 레코드를 만들었습니다. AZ별 레코드는 NLB의 AZ별 DNS 이름을 가리키는 alias 레코드이고 대상 상태 평가(Evaluate target health)를 활성화했습니다.</p>
+<p>NLB의 <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/network-load-balancers.html" target="_blank" rel="noopener">문서</a>는 cross-zone 부하 분산의 기본값이 비활성화라고 안내합니다. 비교 기준 구성에서는 이 값을 활성화해 두었고 NLB 노드에서 같은 AZ의 gateway로 간 요청은 33.3%였습니다. 비활성화한 뒤에는 모든 요청이 같은 AZ의 gateway로 갔습니다.</p>
+<p>AZ-affinity 레코드의 결과는 Pod가 DNS를 조회하는 경로에 따라 갈렸습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>DNS 질의 경로</th><th>자기 AZ의 NLB 노드로 간 요청 (az1, az2, az3 클라이언트)</th><th>DNS 조회 시간 p50</th></tr>
+</thead>
+<tbody>
+<tr><td>클러스터 CoreDNS (EKS 기본)</td><td class="num">71.0%, 14.8%, 16.1%</td><td class="num">1.07~1.61ms</td></tr>
+<tr><td>노드의 resolver</td><td class="num">세 AZ 모두 100%</td><td class="num">0.32~0.43ms</td></tr>
+<tr><td>노드마다 둔 DNS 캐시</td><td class="num">세 AZ 모두 100%</td><td class="num">0.36~0.51ms</td></tr>
+<tr><td>AZ마다 둔 CoreDNS</td><td class="num">세 AZ 모두 100%</td><td class="num">0.34~0.49ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> DNS 질의 경로별 결과. 클라이언트 AZ마다 초당 50건, 경로마다 1회 측정</p>
+<p>이 클러스터의 CoreDNS Pod는 az1과 az4에만 있었습니다. az1의 CoreDNS를 거친 질의는 어느 AZ의 Pod가 보냈든 az1의 레코드를 받았고 az4의 CoreDNS를 거친 질의는 Region 레코드의 주소 세 개를 받았습니다. 그 결과 전체 요청의 69%가 az1의 NLB 노드로 몰렸습니다. 자기 AZ로 간 요청은 늘지 않고 부하만 한 AZ로 치우쳤습니다.</p>
+<p>나머지 세 경로에서는 질의가 Pod와 같은 AZ에서 VPC Resolver에 닿습니다. 노드의 resolver를 물려받은 Pod는 클러스터 안의 Service 이름을 조회하지 못합니다. 운영 환경에서는 노드마다 DNS 캐시(NodeLocal DNSCache)를 두거나 AZ마다 둔 CoreDNS를 같은 AZ에서 먼저 고르게 하는 방법을 선택합니다.</p>
+<p>NLB에도 같은 목적의 설정이 있습니다. NLB 속성 <code>dns_record.client_routing_policy</code>를 <code>availability_zone_affinity</code>로 바꿔도 요청은 모두 자기 AZ의 NLB 노드로 갔습니다. 대상이 NLB 하나이면 이 설정으로 충분합니다. AZ-affinity 레코드는 AZ마다 대상이 다르거나 넘어갈 단계를 직접 정해야 할 때 선택합니다.</p>
+
+<details class="more"><summary><span>설정과 출력: NLB Service의 annotation과 NLB 속성</span></summary><div class="more-body prose">
+<p>AWS Load Balancer Controller가 NLB를 만들 때 읽는 Service입니다. cross-zone 부하 분산과 NLB 자체의 DNS 정책은 같은 annotation에 함께 적습니다. 이름, 서브넷, 태그를 정하는 annotation은 생략했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: v1
+kind: Service
+metadata:
+  name: azlab-gw-nlb
+  namespace: istio-ingress
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+    service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+    service.beta.kubernetes.io/aws-load-balancer-attributes: load_balancing.cross_zone.enabled=false,dns_record.client_routing_policy=any_availability_zone
+    # gateway가 NLB 노드의 주소를 출발 주소로 보게 해서 요청을 넘긴 NLB 노드의 AZ를 기록
+    service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: preserve_client_ip.enabled=false,deregistration_delay.timeout_seconds=15
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-protocol: http
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-port: "15021"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-path: /healthz/ready
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-interval: "5"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-timeout: "2"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-healthy-threshold: "2"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-unhealthy-threshold: "2"
+spec:
+  type: LoadBalancer
+  loadBalancerClass: service.k8s.aws/nlb
+  selector:
+    azlab-gw: "true"
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP</code></pre></div>
+<p>적용한 뒤 NLB 속성을 조회한 결과입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ aws elbv2 describe-load-balancer-attributes --load-balancer-arn "$NLB_ARN" \
+    --query 'Attributes[?Key==`load_balancing.cross_zone.enabled`||Key==`dns_record.client_routing_policy`].[Key,Value]' \
+    --output text
+load_balancing.cross_zone.enabled       false
+dns_record.client_routing_policy        any_availability_zone</code></pre></div>
+<p>NLB 속성을 <code>availability_zone_affinity</code>로 바꾼 뒤 AZ마다 둔 Pod에서 VPC Resolver에 여섯 번씩 조회한 기록입니다. 응답을 AZ로 바꿔 센 값입니다. NLB를 가리키는 일반 alias 레코드만 둔 이름으로 조회해도, NLB의 DNS 이름으로 조회해도 응답은 자기 AZ의 주소였고 서비스가 없는 az4는 세 AZ의 주소를 받았습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>custom name (simple alias to the NLB)
+  az1: {'az1': 6}   az2: {'az2': 6}   az3: {'az3': 6}   az4: {'az1 az2 az3': 6}
+the NLB's own DNS name
+  az1: {'az1': 6}   az2: {'az2': 6}   az3: {'az3': 6}   az4: {'az1 az2 az3': 6}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>명령과 출력: AZ-affinity 레코드 생성과 AZ별 dig 응답</span></summary><div class="more-body prose">
+<p>레코드는 Route 53의 <code>ChangeResourceRecordSets</code> 요청으로 만듭니다. 아래는 변경 목록 가운데 az1의 레코드와 Region 레코드입니다. az2와 az3의 레코드는 <code>SetIdentifier</code>, <code>LocationId</code>, <code>DNSName</code>의 AZ만 다릅니다. Global 레코드는 <code>LocationType</code>이 <code>Global</code>이고 <code>LocationId</code>가 <code>global</code>입니다. 호스팅 영역 ID와 NLB 이름은 예시 값으로 바꿨습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>{
+  "Action": "CREATE",
+  "ResourceRecordSet": {
+    "Name": "api.azlab.internal",
+    "Type": "A",
+    "SetIdentifier": "apne2-az1",
+    "AZAffinity": {
+      "LocationType": "AvailabilityZone",
+      "LocationId": "apne2-az1"
+    },
+    "AliasTarget": {
+      "HostedZoneId": "ZEXAMPLE1234567",
+      "DNSName": "ap-northeast-2a.my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com",
+      "EvaluateTargetHealth": true
+    }
+  }
+},
+{
+  "Action": "CREATE",
+  "ResourceRecordSet": {
+    "Name": "api.azlab.internal",
+    "Type": "A",
+    "SetIdentifier": "ap-northeast-2",
+    "AZAffinity": {
+      "LocationType": "Region",
+      "LocationId": "ap-northeast-2"
+    },
+    "AliasTarget": {
+      "HostedZoneId": "ZEXAMPLE1234567",
+      "DNSName": "my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com",
+      "EvaluateTargetHealth": true
+    }
+  }
+}</code></pre></div>
+<p>랩의 스크립트로 변경을 적용한 출력입니다. 변경 여섯 건은 기존의 일반 alias 레코드 삭제 한 건과 레코드 생성 다섯 건입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ scripts/r53.sh az-alias   # 2026-12-06T00:54:52Z
+az-alias: 6 changes applied and in sync at 00:55:27Z
+Region             ap-northeast-2   alias      my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com.
+AvailabilityZone   apne2-az1        alias      ap-northeast-2a.my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com.
+AvailabilityZone   apne2-az2        alias      ap-northeast-2b.my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com.
+AvailabilityZone   apne2-az3        alias      ap-northeast-2c.my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com.
+Global             global           alias      my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com.</code></pre></div>
+<p>Route 53 <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/routing-policy-azaffinity.html" target="_blank" rel="noopener">문서</a>는 이 정책의 응답을 <code>TestDNSAnswer</code>로 확인하지 못한다고 안내합니다. 그래서 AZ마다 둔 Pod에서 VPC Resolver에 직접 조회했습니다. 주소의 마지막 자리는 가렸고 세 주소는 차례로 az1, az2, az3의 NLB 노드입니다. az4에는 레코드가 없으므로 Region 레코드의 주소 세 개가 나옵니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ kubectl -n azlab-client exec deploy/toolbox-az1 -- dig +short api.azlab.internal @169.254.169.253
+10.101.23.x
+$ kubectl -n azlab-client exec deploy/toolbox-az2 -- dig +short api.azlab.internal @169.254.169.253
+10.101.39.x
+$ kubectl -n azlab-client exec deploy/toolbox-az3 -- dig +short api.azlab.internal @169.254.169.253
+10.101.51.x
+$ kubectl -n azlab-client exec deploy/toolbox-az4 -- dig +short api.azlab.internal @169.254.169.253
+10.101.23.x
+10.101.39.x
+10.101.51.x</code></pre></div>
+</div></details>
+<details class="more"><summary><span>설정: DNS 질의 경로 네 가지의 Pod 설정</span></summary><div class="more-body prose">
+<p>클라이언트 Pod의 DNS 설정만 바꿔 네 경로를 만들었습니다. 클러스터 CoreDNS 경로는 아무것도 적지 않은 기본값입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 노드의 resolver: 노드의 /etc/resolv.conf를 물려받아 VPC Resolver에 직접 질의
+spec:
+  dnsPolicy: Default
+
+# 노드마다 둔 DNS 캐시: 같은 노드의 캐시(DaemonSet)가 받아 VPC Resolver에 질의
+spec:
+  dnsPolicy: "None"
+  dnsConfig:
+    nameservers: ["169.254.20.10"]
+
+# AZ마다 둔 CoreDNS: 테스트용 CoreDNS Service의 주소를 nameserver로 지정
+spec:
+  dnsPolicy: "None"
+  dnsConfig:
+    nameservers: ["172.20.x.x"]</code></pre></div>
+<p>AZ마다 둔 CoreDNS는 노드마다 Pod가 하나씩 뜨는 DaemonSet이고 클러스터 밖의 이름을 노드의 resolver로 넘깁니다. Service에는 <code>trafficDistribution</code>을 넣었습니다. Kubernetes <a href="https://kubernetes.io/docs/reference/networking/virtual-ips/#traffic-distribution" target="_blank" rel="noopener">문서</a>는 <code>PreferClose</code>가 <code>PreferSameZone</code>의 이전 이름이라고 안내합니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: v1
+kind: Service
+metadata:
+  name: azlab-dns
+  namespace: azlab-dns
+spec:
+  selector:
+    app: azlab-dns
+  trafficDistribution: PreferClose
+  ports:
+    - {name: dns, port: 53, targetPort: 53, protocol: UDP}
+    - {name: dns-tcp, port: 53, targetPort: 53, protocol: TCP}</code></pre></div>
+<p>공유 클러스터여서 <code>kube-system</code>의 CoreDNS는 바꾸지 않았습니다. 기존 CoreDNS를 AZ마다 두고 <code>kube-dns</code> Service에 같은 값을 넣는 구성은 테스트하지 않았습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>서비스 구간: outlier detection으로 동작하는 Istio 로컬리티</h2><p class="lede">Istio의 로컬리티 부하 분산은 기본으로 활성화되어 있지만 DestinationRule에 outlier detection을 넣은 서비스에서만 같은 AZ의 Pod를 먼저 골랐습니다.</p></header><div class="prose">
+<p>진입 구간을 AZ에 맞춘 뒤에도 gateway에서 svc-a로, svc-a에서 svc-b로 가는 요청은 세 AZ의 Pod에 고르게 나뉘었습니다. 요청을 보내는 쪽의 Envoy가 다음 서비스의 Pod 전체를 대상으로 부하를 나눴기 때문입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구간</th><th>DestinationRule 없음</th><th>outlier detection 추가</th></tr>
+</thead>
+<tbody>
+<tr><td>gateway에서 svc-a</td><td class="num">32.7%</td><td class="num">100%</td></tr>
+<tr><td>svc-a에서 svc-b</td><td class="num">33.3%</td><td class="num">100%</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> 같은 AZ의 Pod로 간 요청의 비율. az1에서 az3까지의 클라이언트 기준, 구성마다 1회 측정</p>
+<p>Istio의 <a href="https://istio.io/latest/docs/tasks/traffic-management/locality-load-balancing/" target="_blank" rel="noopener">문서</a>에 따르면 로컬리티 부하 분산은 메시의 기본 설정에서 활성화되어 있고 DestinationRule에 outlier detection을 설정하면 로컬리티를 고려한 failover가 동작합니다. outlier detection은 오류 응답이 이어지는 Pod를 일정 시간 부하 분산 대상에서 빼는 기능이고 Envoy는 이 정보로 같은 AZ의 Pod가 정상인지 판단합니다. 그래서 <code>localityLbSetting</code>은 적지 않고 outlier detection만 넣은 DestinationRule을 svc-a와 svc-b에 하나씩 적용했습니다.</p>
+<p>같은 AZ에 정상인 Pod가 있으면 요청이 모두 그쪽으로 가므로 AZ마다 그 AZ가 받는 부하에 맞는 수의 Pod가 있어야 합니다. Pod가 한 AZ에 몰려 있으면 로컬리티를 적용한 뒤 Pod가 적은 AZ가 먼저 과부하에 걸릴 수 있습니다.</p>
+<details class="more"><summary><span>설정과 출력: DestinationRule과 적용 결과</span></summary><div class="more-body prose">
+<p>Envoy는 Pod가 있는 노드의 <code>topology.kubernetes.io/zone</code> 레이블로 AZ를 구분합니다.</p>
+<p>svc-a에 적용한 DestinationRule입니다. svc-b에도 host만 바꾼 같은 규칙을 적용했습니다. 5xx 응답이 세 번 이어진 Pod를 30초 동안 대상에서 빼고 한 AZ의 Pod가 모두 빠지는 것도 허용합니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: svc-a-locality
+  namespace: azlab
+spec:
+  host: svc-a.azlab.svc.cluster.local
+  trafficPolicy:
+    outlierDetection:
+      consecutive5xxErrors: 3
+      interval: 5s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 100</code></pre></div>
+<p>적용한 명령과 적용된 규칙을 조회한 결과입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ kubectl apply -f k8s/istio/locality.yaml
+
+$ kubectl -n azlab get destinationrule \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.trafficPolicy}{"\n"}{end}'
+svc-a-locality {"outlierDetection":{"baseEjectionTime":"30s","consecutive5xxErrors":3,"interval":"5s","maxEjectionPercent":100}}
+svc-b-locality {"outlierDetection":{"baseEjectionTime":"30s","consecutive5xxErrors":3,"interval":"5s","maxEjectionPercent":100}}</code></pre></div>
+<p>gateway도 Envoy이므로 gateway에서 svc-a로 가는 구간에는 svc-a의 규칙이 적용됩니다. 메시를 사용하지 않는 서비스에서는 Kubernetes Service의 <code>trafficDistribution</code>으로 같은 AZ를 먼저 고르게 할 수 있고 이 테스트에서는 DNS Service에만 사용했습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>캐시 구간: 읽기 전략에 따라 갈리는 Valkey 읽기</h2><p class="lede">GLIDE의 AzAffinity는 같은 AZ의 replica만 읽어서 primary가 있는 AZ의 읽기는 다른 AZ로 나갔고 primary까지 포함하는 전략에서 모든 읽기가 같은 AZ에 남았습니다.</p></header><div class="prose">
+<p>ElastiCache for Valkey는 쓰기를 받는 primary 노드 하나와 그 데이터를 복제받는 replica 노드 둘을 세 AZ에 하나씩 두었습니다. svc-b는 Valkey의 공식 클라이언트 라이브러리인 Valkey GLIDE로 요청마다 값을 한 번 읽고 요청 열 건마다 쓰기를 한 번 보냅니다. GLIDE는 읽기를 어느 노드로 보낼지를 읽기 전략이라는 설정으로 받습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>읽기 전략</th><th>같은 AZ의 노드로 간 명령</th><th>요청당 cross-AZ 전송량</th><th>읽기 시간 p50 (az1, az2, az3의 svc-b)</th></tr>
+</thead>
+<tbody>
+<tr><td><code>PreferReplica</code></td><td class="num">33.0%</td><td class="num">0.85KiB</td><td class="num">1.45ms, 1.20ms, 1.12ms</td></tr>
+<tr><td><code>AzAffinity</code></td><td class="num">63.9%</td><td class="num">0.44KiB</td><td class="num">1.45ms, 0.31ms, 0.49ms</td></tr>
+<tr><td><code>AzAffinityReplicaAndPrimary</code></td><td class="num">93.9%</td><td class="num">0.08KiB</td><td class="num">0.37ms, 0.33ms, 0.47ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> GLIDE 읽기 전략별 결과. primary는 az1, 전략마다 1회 측정</p>
+<p><a href="https://valkey.io/blog/az-affinity-strategy/" target="_blank" rel="noopener">Valkey의 안내</a>에 따르면 <code>AzAffinity</code>는 클라이언트와 같은 AZ의 replica를 먼저 읽고 없으면 다른 replica와 primary로 넘어갑니다. primary가 az1에 있었으므로 az1의 svc-b는 같은 AZ에 replica가 없어 다른 AZ의 replica를 읽었습니다. <code>AzAffinityReplicaAndPrimary</code>는 같은 AZ의 replica 다음에 같은 AZ의 primary를 읽으므로 az1의 읽기도 az1에 남았습니다.</p>
+<p>이 전략에서 같은 AZ로 가지 않은 6%가량은 az2와 az3에서 primary로 보낸 쓰기입니다. 쓰기는 읽기 전략과 관계없이 primary로 갑니다.</p>
+<p>GLIDE에 넘기는 클라이언트 AZ 값은 Valkey 노드가 보고하는 AZ 이름(<code>ap-northeast-2a</code>)이어야 하고 Route 53 AZ-affinity 레코드는 AZ ID(<code>apne2-az1</code>)를 받습니다. 그래서 Pod에는 두 값을 환경 변수로 각각 넣었습니다.</p>
+<details class="more"><summary><span>코드: GLIDE Go 클라이언트의 읽기 전략 설정</span></summary><div class="more-body prose">
+<p>svc-b가 Valkey 클라이언트를 만드는 코드를 줄인 것입니다. 노드 주소 세 개를 모두 넘기고 읽기 전략과 클라이언트 AZ를 지정합니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">go</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>import (
+    glide "github.com/valkey-io/valkey-glide/go/v2"
+    "github.com/valkey-io/valkey-glide/go/v2/config"
+)
+
+cfg := config.NewClientConfiguration().
+    WithUseTLS(true).
+    WithRequestTimeout(500 * time.Millisecond)
+for _, a := range addrs { // Valkey 노드 주소 세 개
+    cfg = cfg.WithAddress(&amp;config.NodeAddress{Host: a.Host, Port: a.Port})
+}
+
+// clientAZ는 노드가 INFO에서 보고하는 값과 같은 AZ 이름 (예: ap-northeast-2a)
+switch readFrom {
+case "prefer_replica":
+    cfg = cfg.WithReadFrom(config.PreferReplica)
+case "az_affinity":
+    cfg = cfg.WithReadFrom(config.AzAffinity).WithClientAZ(clientAZ)
+case "az_affinity_replicas_and_primary":
+    cfg = cfg.WithReadFrom(config.AzAffinityReplicaAndPrimary).WithClientAZ(clientAZ)
+}
+client, err := glide.NewClient(cfg)</code></pre></div>
+<p>Valkey의 안내에 따르면 노드의 AZ를 나타내는 <code>availability-zone</code> 설정은 Valkey 8에서 추가됐습니다. 전략별 측정에서 노드마다 받은 읽기와 쓰기의 수는 측정 전후의 <code>INFO commandstats</code> 차이로 구했습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>구간을 모두 묶은 뒤의 지연 시간과 cross-AZ 전송량</h2><p class="lede">네 구간을 모두 맞추자 요청당 AZ를 넘는 전송량은 14.25KiB에서 0.09KiB로 줄었고 줄어든 양의 대부분은 서비스 구간에서 나왔습니다.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>구성 (위에서부터 누적)</th><th>모든 구간이 같은 AZ인 요청</th><th>지연 시간 p50</th><th>요청당 cross-AZ 전송량</th><th>100만 요청당 전송 비용 (추정)</th></tr>
+</thead>
+<tbody>
+<tr><td>기준: NLB cross-zone 활성화, 나머지는 기본값</td><td class="num">1.3%</td><td class="num">6.37ms</td><td class="num">14.25KiB</td><td class="num">0.2139 USD</td></tr>
+<tr><td>NLB cross-zone 비활성화</td><td class="num">3.9%</td><td class="num">6.02ms</td><td class="num">10.62KiB</td><td class="num">0.1763 USD</td></tr>
+<tr><td>Route 53 AZ-affinity 레코드</td><td class="num">11.0%</td><td class="num">5.60ms</td><td class="num">9.01KiB</td><td class="num">0.1638 USD</td></tr>
+<tr><td>Istio outlier detection</td><td class="num">100%</td><td class="num">4.16ms</td><td class="num">0.89KiB</td><td class="num">0.0088 USD</td></tr>
+<tr><td>GLIDE <code>AzAffinity</code></td><td class="num">100%</td><td class="num">3.52ms</td><td class="num">0.44KiB</td><td class="num">0.0042 USD</td></tr>
+<tr><td>GLIDE <code>AzAffinityReplicaAndPrimary</code></td><td class="num">100%</td><td class="num">3.23ms</td><td class="num">0.09KiB</td><td class="num">0.0009 USD</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 4.</b> 설정을 하나씩 더하며 측정한 결과. az1에서 az3까지의 클라이언트 기준, 비용은 서울 리전 공시 가격으로 환산한 추정값. 구성마다 1회 측정</p>
+<p>전송량이 가장 많이 줄어든 곳은 서비스 구간입니다. 기준 구성의 14.25KiB 가운데 8.14KiB가 gateway, svc-a, svc-b 사이에서 AZ를 넘었습니다. 4KiB의 응답이 구간마다 한 번씩 지나가기 때문입니다.</p>
+<p>비용의 차이는 전송량의 차이보다 큽니다. AWS의 <a href="https://docs.aws.amazon.com/cur/latest/userguide/cur-data-transfers-charges.html" target="_blank" rel="noopener">문서</a>에 따르면 리전 안의 데이터 전송 요금은 주고받는 양쪽 리소스에 각각 부과되므로 EC2 인스턴스끼리 주고받는 서비스 구간은 GB당 0.02 USD로 계산했습니다. AZ 간 전송 요금의 규칙은 <a href="https://whchoi98.github.io/docs/techblog/networking/aws-networking-dto-dp-02/" target="_blank" rel="noopener">앞선 글</a>에 정리해 두었습니다.</p>
+<p>지연 시간의 중앙값은 6.37ms에서 3.23ms로 줄었습니다. 다만 노드를 AZ마다 한 대만 두어 같은 AZ의 Pod가 같은 노드에 있었으므로 이 값에는 같은 노드 안에서 통신한 효과가 들어 있습니다. 한 AZ에 노드가 여러 대인 클러스터에서는 줄어드는 폭이 이보다 작을 것으로 추정합니다.</p>
+<details class="more"><summary><span>전체 결과: 구성별 구간 비율과 구간별 cross-AZ 전송량</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>구성 (위에서부터 누적)</th><th>지연 시간 p99</th></tr>
+</thead>
+<tbody>
+<tr><td>기준: NLB cross-zone 활성화, 나머지는 기본값</td><td class="num">12.41ms</td></tr>
+<tr><td>NLB cross-zone 비활성화</td><td class="num">11.59ms</td></tr>
+<tr><td>Route 53 AZ-affinity 레코드</td><td class="num">10.14ms</td></tr>
+<tr><td>Istio outlier detection</td><td class="num">8.09ms</td></tr>
+<tr><td>GLIDE <code>AzAffinity</code></td><td class="num">8.04ms</td></tr>
+<tr><td>GLIDE <code>AzAffinityReplicaAndPrimary</code></td><td class="num">6.99ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap">구성별 지연 시간 p99. 표 4의 전송량과 비용은 서비스가 없는 az4의 트래픽을 뺀 값이고 모든 구간은 클라이언트에서 svc-b까지(2026-12-06)</p>
+<p>구성마다 각 구간에서 같은 AZ로 간 요청의 비율입니다. az1에서 az3까지의 클라이언트가 보낸 요청을 기준으로 했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구성</th><th>요청 수</th><th>클라이언트에서 NLB</th><th>NLB에서 gateway</th><th>gateway에서 svc-a</th><th>svc-a에서 svc-b</th><th>Valkey 명령</th></tr>
+</thead>
+<tbody>
+<tr><td>기준</td><td class="num">59,998</td><td class="num">32.55%</td><td class="num">33.34%</td><td class="num">33.95%</td><td class="num">33.24%</td><td class="num">33.37%</td></tr>
+<tr><td>NLB cross-zone 비활성화</td><td class="num">59,997</td><td class="num">32.95%</td><td class="num">100%</td><td class="num">33.58%</td><td class="num">33.72%</td><td class="num">33.37%</td></tr>
+<tr><td>AZ-affinity 레코드, 클러스터 CoreDNS</td><td class="num">35,998</td><td class="num">33.98%</td><td class="num">100%</td><td class="num">33.57%</td><td class="num">33.12%</td><td class="num">33.44%</td></tr>
+<tr><td>AZ-affinity 레코드, 노드의 resolver</td><td class="num">35,997</td><td class="num">100%</td><td class="num">100%</td><td class="num">32.93%</td><td class="num">32.94%</td><td class="num">33.41%</td></tr>
+<tr><td>AZ-affinity 레코드, AZ마다 둔 CoreDNS</td><td class="num">35,998</td><td class="num">100%</td><td class="num">100%</td><td class="num">32.85%</td><td class="num">33.65%</td><td class="num">33.39%</td></tr>
+<tr><td>AZ-affinity 레코드, 노드마다 둔 DNS 캐시</td><td class="num">59,998</td><td class="num">100%</td><td class="num">100%</td><td class="num">32.70%</td><td class="num">33.32%</td><td class="num">33.32%</td></tr>
+<tr><td>NLB 자체 설정 (<code>availability_zone_affinity</code>)</td><td class="num">35,998</td><td class="num">100%</td><td class="num">100%</td><td class="num">33.60%</td><td class="num">33.27%</td><td class="num">33.14%</td></tr>
+<tr><td>Istio outlier detection</td><td class="num">59,997</td><td class="num">100%</td><td class="num">100%</td><td class="num">100%</td><td class="num">100%</td><td class="num">32.97%</td></tr>
+<tr><td>GLIDE <code>AzAffinity</code></td><td class="num">59,998</td><td class="num">100%</td><td class="num">100%</td><td class="num">100%</td><td class="num">100%</td><td class="num">63.91%</td></tr>
+<tr><td>GLIDE <code>AzAffinityReplicaAndPrimary</code></td><td class="num">59,997</td><td class="num">100%</td><td class="num">100%</td><td class="num">100%</td><td class="num">100%</td><td class="num">93.86%</td></tr>
+</tbody>
+</table></div>
+<p class="cap">구성별로 각 구간에서 같은 AZ로 간 요청의 비율. 요청 수는 네 AZ의 클라이언트가 보낸 전체이고 오류는 모든 구성에서 0건(2026-12-06)</p>
+<p>요청 한 건당 AZ를 넘은 전송량을 구간으로 나눈 값입니다. 서비스가 없는 az4의 트래픽은 뺐습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구성</th><th>클라이언트와 NLB</th><th>NLB와 gateway</th><th>gateway와 svc-a</th><th>svc-a와 svc-b</th><th>svc-b와 Valkey</th></tr>
+</thead>
+<tbody>
+<tr><td>기준</td><td class="num">2.10</td><td class="num">3.12</td><td class="num">4.12</td><td class="num">4.02</td><td class="num">0.84</td></tr>
+<tr><td>NLB cross-zone 비활성화</td><td class="num">1.94</td><td class="num">0</td><td class="num">3.99</td><td class="num">3.87</td><td class="num">0.82</td></tr>
+<tr><td>Route 53 AZ-affinity 레코드</td><td class="num">0</td><td class="num">0</td><td class="num">4.16</td><td class="num">4.00</td><td class="num">0.84</td></tr>
+<tr><td>Istio outlier detection</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0.85</td></tr>
+<tr><td>GLIDE <code>AzAffinity</code></td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0.44</td></tr>
+<tr><td>GLIDE <code>AzAffinityReplicaAndPrimary</code></td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0.08</td></tr>
+</tbody>
+</table></div>
+<p class="cap">구간별 요청당 cross-AZ 전송량, 단위 KiB. 표 4의 합계에는 Istio 컨트롤 플레인과 sidecar 사이의 트래픽이 조금 더 들어 있음(2026-12-06)</p>
+</div></details>
+<details class="more"><summary><span>명령과 가정: 단계 실행, flow logs 집계, 비용 환산</span></summary><div class="more-body prose">
+<p>구성 하나를 측정한 순서입니다. 설정을 바꾸고 네 AZ의 클라이언트를 동시에 실행한 뒤 클라이언트 기록과 flow logs를 집계했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># Istio 로컬리티를 적용한 단계: 설정 적용, 부하 실행, 집계
+kubectl apply -f k8s/istio/locality.yaml
+bash scripts/run-stage.sh s3-istio-locality --dns C --rps 50 --duration 300
+
+# flow logs가 S3에 도착한 뒤 측정 구간의 레코드를 내려받아 같은 AZ와 다른 AZ로 합산
+python3 scripts/flowlogs.py evidence/s3-istio-locality
+
+# 구성별 비교 표
+python3 scripts/report-table.py evidence s0-baseline s1-crosszone-off s2-r53-dns-c \
+  s3-istio-locality s4a-valkey-az-affinity s4b-valkey-az-affinity-primary</code></pre></div>
+<p>flow logs는 테스트용 서브넷에 사용자 정의 형식으로 설정했습니다. Pod의 주소를 보려면 <code>pkt-srcaddr</code>와 <code>pkt-dstaddr</code>가 필요하고 한 흐름이 양쪽 인터페이스에 모두 기록되므로 <code>flow-direction</code>으로 보내는 쪽만 골랐습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>${version} ${account-id} ${interface-id} ${srcaddr} ${dstaddr} ${srcport} ${dstport} ${protocol} ${packets} ${bytes} ${start} ${end} ${action} ${log-status} ${az-id} ${pkt-srcaddr} ${pkt-dstaddr} ${flow-direction} ${traffic-path}</code></pre></div>
+<p>비용은 다음 가정으로 환산했습니다. 서울 리전의 리전 내 데이터 전송 단가는 GB당 0.01 USD입니다(2026-12-06 조회).</p>
+<ul>
+<li>EC2 인스턴스 사이의 트래픽은 양쪽 인스턴스에 각각 부과되므로 GB당 0.02 USD</li>
+<li>EC2 인스턴스와 ElastiCache 노드 사이의 트래픽은 인스턴스 쪽에만 부과되므로 GB당 0.01 USD</li>
+<li>EC2 인스턴스와 NLB 노드 사이의 트래픽은 인스턴스 쪽만 계산한 GB당 0.01 USD. NLB 쪽에도 부과되는지는 확인하지 못했으므로 낮은 쪽의 값</li>
+</ul>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>구간마다 다른 failover 시간</h2><p class="lede">서비스 구간은 2초 안에, 진입 구간은 50초 안팎에 다른 AZ로 넘어갔고 Valkey primary가 교체된 뒤에는 GLIDE 독립형 클라이언트의 쓰기가 스스로 복구되지 않았습니다.</p></header><div class="prose">
+<p>네 구간을 모두 맞춘 구성에서 구간마다 구성 요소 하나를 없애고 요청이 다른 AZ로 넘어가는 시간과 실패한 요청을 확인했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>없앤 것</th><th>다른 AZ로 넘어가기까지</th><th>실패한 요청</th><th>복구한 뒤 돌아오기까지</th></tr>
+</thead>
+<tbody>
+<tr><td>az1의 gateway Pod, alias 레코드(2회)</td><td>49초, 55초</td><td>339건, 387건</td><td>52초, 66초</td></tr>
+<tr><td>az1의 gateway Pod, A 레코드와 CloudWatch alarm 상태 확인</td><td>272초</td><td>2,083건</td><td>337초</td></tr>
+<tr><td>az1의 svc-b Pod 전체</td><td>2초</td><td>3건</td><td>1초</td></tr>
+<tr><td>az2의 Valkey replica 재부팅</td><td>약 8초 동안 다른 AZ의 노드에서 읽음</td><td>0건, 읽기 오류 1건</td><td>노드가 돌아온 직후</td></tr>
+<tr><td>Valkey primary 교체</td><td>교체 완료까지 19.6초</td><td>0건, 쓰기 오류는 끝까지 계속</td><td>쓰기는 복구되지 않음</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 5.</b> 구간별 failover 테스트 결과. 실패한 요청은 HTTP 오류 건수. 클라이언트 AZ마다 초당 20건, alias 레코드는 2회, 나머지는 1회 측정</p>
+<p>서비스 구간이 가장 빨랐습니다. az1의 svc-b Pod가 모두 없어지자 svc-a의 sidecar는 다른 AZ의 svc-b로 요청을 보냈고 실패는 처음 1초 동안의 3건이었습니다. Valkey replica 재부팅도 요청 실패 없이 지나갔습니다.</p>
+<h3>cross-zone 비활성화로 생긴 진입 구간의 실패 시간</h3>
+<p>진입 구간에서는 cross-zone 부하 분산을 비활성화한 트레이드 오프가 드러났습니다. az1의 gateway Pod가 없어지면 az1의 NLB 노드에는 요청을 넘길 대상이 없으므로 az1 클라이언트의 요청은 DNS 응답이 바뀔 때까지 실패했습니다.</p>
+<p>alias 레코드에서는 DNS 응답이 48초 뒤에 바뀌었습니다. NLB <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/network-load-balancers.html" target="_blank" rel="noopener">문서</a>에 따르면 NLB는 상태 확인에 실패한 AZ의 DNS 레코드를 내리고 대상 상태 평가를 활성화한 alias 레코드는 이 상태를 따릅니다. CloudWatch alarm 상태 확인을 붙인 A 레코드에서는 272초가 걸렸습니다. Route 53 <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-determining-health-of-endpoints.html" target="_blank" rel="noopener">문서</a>에 따르면 이 상태 확인은 alarm의 상태를 읽지 않고 alarm이 보는 지표를 직접 읽습니다. 지표가 CloudWatch에 도착하는 시간만큼 판정이 늦어진 것으로 추정합니다.</p>
+
+<figure class="fig"><div class="canvas wide"><img src="route-53-az-affinity-routing-eks-az-locality-assets/fig02-failover.png" alt="az1의 gateway Pod를 없앤 뒤와 복구한 뒤에 az1 클라이언트가 받은 DNS 응답과 요청 결과를 alias 레코드 구성과 A 레코드 구성으로 나누어 같은 시간 축에 그린 그림. alias 레코드 구성은 48초에 DNS 응답이 바뀌고 요청 339건이 실패했으며 복구 뒤 44초에 az1 레코드가 돌아옴. A 레코드 구성은 272초에 DNS 응답이 바뀌고 요청 2,083건이 실패했으며 복구 뒤 332초에 az1 레코드가 돌아옴" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 레코드 유형에 따른 진입 구간 failover 시간</figcaption></figure>
+<p>이 테스트에서는 AZ마다 gateway Pod가 하나여서 Pod 하나의 장애가 그 AZ 진입점 전체의 장애가 됐습니다. 운영 환경에서는 AZ마다 gateway Pod를 둘 이상 두고 레코드는 alias로 만드는 구성이 맞습니다. A 레코드 구성의 첫 실행은 상태 확인에 alarm의 이전 지표 설정이 남아 있어 AZ 레코드가 응답에서 빠진 채로 진행됐고 설정을 다시 복사한 뒤에 다시 실행했습니다.</p>
+
+<h3>primary 교체 뒤에 복구되지 않은 GLIDE의 쓰기</h3>
+<p>ElastiCache의 <code>test-failover</code>로 primary를 다른 AZ의 replica로 교체했습니다. 교체는 19.6초 만에 끝났습니다. 그런데 노드 주소 세 개로 만든 GLIDE Go v2.6.1의 독립형(standalone) 클라이언트는 그 뒤에도 쓰기를 이전 primary로 보냈고 쓰기는 테스트가 끝날 때까지 실패했습니다. 테스트 서비스가 Valkey 오류를 기록만 하고 200으로 응답해서 HTTP 요청은 실패하지 않았습니다.</p>
+<p>대응 두 가지를 같은 테스트로 비교했습니다. 쓰기가 세 번 연속 실패하면 클라이언트를 새로 만들게 한 Pod는 26초 뒤에 쓰기가 돌아왔습니다. 현재 primary를 가리키는 DNS 이름인 primary endpoint로 연결한 클라이언트는 36초 뒤에 돌아왔지만 그 뒤에 새로 만든 클라이언트가 <code>Primary conflict</code> 오류로 실패했습니다. 그래서 클라이언트를 새로 만드는 처리가 맞습니다. cluster mode를 활성화한 구성은 테스트하지 않았습니다.</p>
+<details class="more"><summary><span>명령: 구간별 장애 주입과 복구</span></summary><div class="more-body prose">
+<p>구간마다 구성 요소를 없애고 되돌린 명령입니다. replica의 캐시 클러스터 ID는 변수로 바꿨습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 진입 구간: az1의 gateway Pod 제거와 복구
+kubectl -n istio-ingress scale deploy/gw-az1 --replicas=0
+kubectl -n istio-ingress scale deploy/gw-az1 --replicas=1
+
+# 서비스 구간: az1의 svc-b Pod 전체 제거와 복구
+kubectl -n azlab scale deploy/svc-b-az1 --replicas=0
+kubectl -n azlab scale deploy/svc-b-az1 --replicas=2
+
+# 캐시 구간: az2의 replica 재부팅
+aws elasticache reboot-cache-cluster --cache-cluster-id "$REPLICA_IN_2B" --cache-node-ids-to-reboot 0001
+
+# 캐시 구간: primary를 다른 AZ의 replica로 교체
+aws elasticache test-failover --replication-group-id azlab-valkey --node-group-id 0001</code></pre></div>
+<p>랩의 스크립트는 클라이언트를 띄운 뒤 정해진 시각에 위 명령을 실행하고 요청 기록을 모읍니다. 진입 구간 테스트에서는 2초마다 az1에서 조회한 VPC Resolver의 응답과 NLB 대상, alarm의 상태를 함께 기록했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># alias 레코드 구성: 60초 뒤에 제거, 240초 유지, 복구 뒤 180초 관찰
+bash scripts/failover.sh f1 --stage f1-alias-probe --dns C --rps 20 --base 60 --hold 240 --tail 180
+
+# A 레코드 구성: 제거한 상태와 복구 뒤를 600초씩 관찰
+bash scripts/failover.sh f1 --stage f1-a-record --dns C --rps 20 --base 60 --hold 600 --tail 600</code></pre></div>
+</div></details>
+<details class="more"><summary><span>전체 결과: 진입 구간 회차별 시간과 탐침 기록</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>회차</th><th>az1 클라이언트의 실패</th><th>실패가 이어진 구간</th><th>az4 클라이언트의 실패</th><th>DNS 응답 변경</th><th>요청이 넘어간 시점</th><th>복구 뒤 DNS 응답</th><th>복구 뒤 요청이 모두 돌아온 시점</th></tr>
+</thead>
+<tbody>
+<tr><td>alias 레코드 1회차</td><td>387건</td><td>5초~53초</td><td>142건</td><td>기록하지 않음</td><td>55초</td><td>기록하지 않음</td><td>66초</td></tr>
+<tr><td>alias 레코드 2회차</td><td>339건</td><td>5초~47초</td><td>110건</td><td>48초</td><td>49초</td><td>44초에 az1 레코드</td><td>52초</td></tr>
+<tr><td>A 레코드와 CloudWatch alarm 상태 확인</td><td>2,083건</td><td>5초~271초</td><td>67건</td><td>272초</td><td>272초</td><td>29초에 세 AZ의 주소, 332초에 az1 레코드</td><td>337초</td></tr>
+</tbody>
+</table></div>
+<p class="cap">진입 구간 failover의 회차별 값. 시간은 gateway Pod를 없앤 시각과 되돌린 시각부터 센 값(2026-12-06)</p>
+<p>az4 클라이언트는 Region 레코드로 세 AZ의 주소를 받으므로 az1 주소로 간 요청이 실패했습니다. 서비스 구간 테스트에서는 az1의 svc-b가 없는 동안 요청의 p50이 3.54ms에서 4.68ms로 늘었습니다.</p>
+<p>실패한 요청은 시간 초과까지 기다리므로 실패 건수는 초당 20건보다 적게 쌓입니다. 구성은 건수보다 실패가 이어진 시간으로 비교합니다.</p>
+<p>A 레코드 구성의 실행에서 분석 스크립트가 출력한 탐침 기록입니다. NLB 대상은 2초 뒤에 빠지기 시작했는데 DNS 응답은 272초 뒤에 바뀌었습니다. CloudWatch alarm은 DNS 응답이 바뀐 뒤인 349초에 ALARM이 됐습니다. 복구 뒤에는 Region 레코드가 29초부터 세 AZ의 주소로 응답했고 그동안 az1 클라이언트의 요청은 세 AZ의 NLB 노드로 나뉘었습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>  errors: 2083 from 2026-12-06T03:28:09Z to 2026-12-06T03:32:35Z (267 s)
+  other clients during the failure: requests=36260 errors=67
+  moved away from apne2-az1: 2026-12-06T03:32:36Z (272 s after inject)
+  dns-probe.txt: changes
+    2026-12-06T03:27:01Z  at the start               apne2-az1
+    2026-12-06T03:32:36Z   272 s after inject        apne2-az2 apne2-az3
+    2026-12-06T03:38:39Z    29 s after restored      apne2-az1 apne2-az2 apne2-az3
+    2026-12-06T03:43:42Z   332 s after restored      apne2-az1
+  target-probe.txt: changes
+    2026-12-06T03:27:01Z  at the start               targets: ap-northeast-2a=healthy ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: OK
+    2026-12-06T03:28:06Z     2 s after inject        targets: ap-northeast-2a=draining ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: OK
+    2026-12-06T03:29:37Z    93 s after inject        targets: ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: OK
+    2026-12-06T03:33:53Z   349 s after inject        targets: ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: ALARM
+    2026-12-06T03:38:12Z     2 s after restored      targets: ap-northeast-2a=initial ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: ALARM
+    2026-12-06T03:38:43Z    33 s after restored      targets: ap-northeast-2a=healthy ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: ALARM
+    2026-12-06T03:44:52Z   402 s after restored      targets: ap-northeast-2a=healthy ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: OK</code></pre></div>
+</div></details>
+<details class="more"><summary><span>경과와 명령: A 레코드 구성과 상태 확인의 지표 설정</span></summary><div class="more-body prose">
+<p>A 레코드 구성은 AZ 레코드의 값을 NLB 노드의 주소로 적고 AZ마다 상태 확인을 붙였습니다. Region과 Global 레코드는 alias 그대로입니다. A 레코드에는 대상 상태 평가가 없으므로 Route 53 <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/routing-policy-azaffinity.html" target="_blank" rel="noopener">문서</a>의 안내대로 상태 확인이 없으면 항상 정상으로 취급됩니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>{
+  "Action": "CREATE",
+  "ResourceRecordSet": {
+    "Name": "api.azlab.internal",
+    "Type": "A",
+    "SetIdentifier": "apne2-az1",
+    "AZAffinity": {
+      "LocationType": "AvailabilityZone",
+      "LocationId": "apne2-az1"
+    },
+    "TTL": 10,
+    "ResourceRecords": [
+      {
+        "Value": "10.101.23.x"
+      }
+    ],
+    "HealthCheckId": "11111111-2222-3333-4444-555555555555"
+  }
+}</code></pre></div>
+<p>상태 확인은 AZ마다 하나씩 만든 CloudWatch alarm을 가리킵니다. alarm은 NLB 지표 <code>HealthyHostCount</code>의 1분 최소값이 1보다 작으면 ALARM이 됩니다.</p>
+<p>첫 실행에서는 alarm 세 개가 OK인데 상태 확인 세 개가 비정상이었습니다. alarm을 만들 때 지표 차원 값을 잘못 넣었다가 수정했는데 상태 확인에는 생성할 때 복사한 이전 값이 그대로 남아 있었습니다. 데이터가 없는 상태 확인은 비정상으로 처리되게 설정했으므로 Route 53은 AZ 레코드를 모두 건너뛰고 Region 레코드로 응답했습니다. Route 53 <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/health-checks-creating-values.html" target="_blank" rel="noopener">문서</a>도 alarm 설정을 바꾼 뒤에는 상태 확인을 업데이트해야 한다고 안내합니다.</p>
+<p>상태 확인에 같은 alarm을 다시 지정하면 설정을 새로 복사합니다. 아래는 az1의 상태 확인을 수정한 명령과 그 뒤의 설정, 상태입니다. 상태 확인 ID는 변수로, NLB와 대상 그룹 이름은 예시 값으로 바꿨습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ aws route53 update-health-check --health-check-id "$HC_AZ1" \
+    --alarm-identifier "Region=ap-northeast-2,Name=azlab-nlb-az1-no-healthy-target"
+
+$ aws route53 get-health-check --health-check-id "$HC_AZ1" \
+    --query 'HealthCheck.{Type:HealthCheckConfig.Type,InsufficientDataHealthStatus:HealthCheckConfig.InsufficientDataHealthStatus,CloudWatchAlarmConfiguration:CloudWatchAlarmConfiguration}'
+{
+    "Type": "CLOUDWATCH_METRIC",
+    "InsufficientDataHealthStatus": "Unhealthy",
+    "CloudWatchAlarmConfiguration": {
+        "EvaluationPeriods": 1,
+        "Threshold": 1.0,
+        "ComparisonOperator": "LessThanThreshold",
+        "Period": 60,
+        "MetricName": "HealthyHostCount",
+        "Namespace": "AWS/NetworkELB",
+        "Statistic": "Minimum",
+        "Dimensions": [
+            {
+                "Name": "LoadBalancer",
+                "Value": "net/my-nlb/0123456789abcdef"
+            },
+            {
+                "Name": "TargetGroup",
+                "Value": "targetgroup/my-tg/0123456789abcdef"
+            },
+            {
+                "Name": "AvailabilityZone",
+                "Value": "ap-northeast-2a"
+            }
+        ]
+    }
+}
+
+$ aws route53 get-health-check-status --health-check-id "$HC_AZ1" \
+    --query 'HealthCheckObservations[0].StatusReport.Status' --output text
+Success: 1 datapoint was not less than the threshold (1.0), CW datapoints - requested: 4, received: 1, used: 1, breached: 0, all used datapoints outside evaluation period.</code></pre></div>
+</div></details>
+<details class="more"><summary><span>결과와 코드: primary 교체 뒤 GLIDE 클라이언트 구성별 쓰기</span></summary><div class="more-body prose">
+<p>두 번째 primary 교체 테스트에서는 svc-b의 구성을 AZ마다 다르게 두었습니다. 교체는 21.5초 만에 끝났고 이전 primary는 az3의 노드였습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>svc-b의 클라이언트 구성</th><th>실패한 쓰기</th><th>실패한 읽기</th><th>마지막 오류</th><th>비고</th></tr>
+</thead>
+<tbody>
+<tr><td>노드 주소 세 개(az1)</td><td>1,556건</td><td>0건</td><td>테스트가 끝난 592초까지 계속</td><td>395초 무렵까지는 시간 초과, 그 뒤는 <code>ReadOnly</code> 오류</td></tr>
+<tr><td>primary endpoint와 replica 노드 주소 둘(az2)</td><td>97건</td><td>0건</td><td>36초</td><td>primary가 목록의 노드로 옮겨 온 뒤 새 클라이언트는 <code>Primary conflict</code>로 실패</td></tr>
+<tr><td>노드 주소 세 개, 쓰기 세 번 연속 실패 시 클라이언트 재생성(az3)</td><td>68건</td><td>43건</td><td>26초</td><td>교체된 primary가 이 Pod와 같은 AZ의 노드</td></tr>
+</tbody>
+</table></div>
+<p class="cap">primary 교체 뒤 svc-b의 클라이언트 구성별 Valkey 오류. 시간은 <code>test-failover</code>를 호출한 시각부터 센 값(2026-12-06)</p>
+<p>두 번째 구성의 목록은 primary endpoint와 replica 노드 주소 둘입니다. primary가 목록에 있는 노드로 옮겨 온 뒤에 이 목록으로 클라이언트를 새로 만들면 primary가 둘로 보여 실패합니다.</p>
+<p>첫 번째 테스트에서는 세 AZ의 svc-b가 모두 노드 주소 세 개 구성이었고 쓰기 오류 3,755건이 테스트가 끝날 때까지 이어졌습니다. 읽기 오류는 교체 직후 primary가 있던 AZ에서 나온 8건이 전부였습니다. 기록에 남은 오류 원문입니다. 호스트 이름은 가렸습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>set: timed out
+set: An error was signalled by the server: - ReadOnly: You can't write against a read only replica.
+Primary conflict. More than one primary found in a Standalone setup: Primary nodes: Some(master.&lt;valkey-host&gt;:6379), Some(&lt;valkey-host&gt;:6379)</code></pre></div>
+<p>클라이언트를 새로 만드는 처리입니다. 랩 코드에서 테스트용 시계와 로그를 뺀 것입니다. 새로 만든 클라이언트는 새 primary로 쓰기를 보냈습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">go</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>// 쓰기가 after번 연속 실패하거나 ReadOnly 오류가 오면 클라이언트를 새로 만듦
+func (r *refreshingKV) Set(ctx context.Context, key, value string) error {
+	err := r.client().Set(ctx, key, value)
+	if r.noteWrite(err) {
+		go r.rebuild()
+	}
+	return err
+}
+
+func (r *refreshingKV) noteWrite(err error) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err == nil {
+		r.fails = 0
+		return false
+	}
+	r.fails++
+	if !isReadOnly(err) &amp;&amp; r.fails &lt; r.after {
+		return false
+	}
+	if r.building || time.Since(r.lastTry) &lt; r.minGap { // 시도는 5초에 한 번
+		return false
+	}
+	r.building, r.lastTry = true, time.Now()
+	return true
+}
+
+func (r *refreshingKV) rebuild() {
+	fresh, err := r.build()
+	r.mu.Lock()
+	r.building = false
+	if err != nil { // 새 클라이언트를 만들지 못하면 이전 클라이언트를 그대로 사용
+		r.mu.Unlock()
+		return
+	}
+	old := r.cur
+	r.cur, r.fails = fresh, 0
+	r.mu.Unlock()
+	old.Close()
+}</code></pre></div>
+<p>ElastiCache의 failover 동작은 <a href="https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/AutoFailover.html" target="_blank" rel="noopener">문서</a>에 있습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s7"><header class="sec-head"><p class="eyebrow">06</p><h2>적용 순서와 사용하기 좋은 사례</h2><p class="lede">전송 비용은 서비스 구간에서 가장 많이 줄었으므로 Istio 로컬리티를 먼저 적용하고 진입 구간은 DNS 질의 경로와 failover 시간을 확인한 뒤 적용하는 순서가 맞습니다.</p></header><div class="prose">
+<p>비용과 지연 시간 모두에서 적용할 만합니다. 네 가지는 모두 설정 변경이고 새로 필요한 구성 요소는 노드마다 두는 DNS 캐시 정도입니다. 초당 1,000건을 받는 서비스라면 표 4의 단가로 환산한 월 전송 비용은 554 USD에서 2 USD 수준으로 내려갑니다. 응답이 4KiB이고 서비스 호출이 두 단계인 구성을 기준으로 한 추정입니다.</p>
+<p>적용은 줄어드는 양이 큰 구간부터 합니다. Istio DestinationRule에 outlier detection을 먼저 넣고 GLIDE의 읽기 전략과 클라이언트 재생성 처리를 다음에 넣습니다. 진입 구간은 Pod의 DNS 질의 경로를 확인하고 gateway를 AZ마다 둘 이상 둔 뒤에 적용합니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>사용 사례</th><th>적용하는 설정</th><th>조건</th></tr>
+</thead>
+<tbody>
+<tr><td>호출 단계가 여러 개인 마이크로서비스</td><td>DestinationRule에 outlier detection 추가</td><td>AZ마다 그 AZ의 부하에 맞는 수의 Pod</td></tr>
+<tr><td>내부 NLB 뒤의 진입점</td><td>AZ별 alias 레코드와 Region, Global 레코드, NLB cross-zone 비활성화</td><td>Pod의 DNS 질의가 자기 AZ에서 VPC Resolver에 닿는 경로, AZ마다 gateway 둘 이상</td></tr>
+<tr><td>대상이 NLB 하나인 진입점</td><td>NLB의 <code>availability_zone_affinity</code> 설정</td><td>넘어갈 단계를 직접 정할 필요가 없을 때</td></tr>
+<tr><td>서비스가 없는 AZ의 클라이언트</td><td>Region 레코드가 서비스가 있는 AZ의 주소로 응답</td><td>이 트래픽은 어느 구성에서나 AZ를 넘음</td></tr>
+<tr><td>읽기가 많은 캐시</td><td>GLIDE의 <code>AzAffinityReplicaAndPrimary</code></td><td>AZ마다 Valkey 노드, primary 교체 뒤 클라이언트 재생성 처리</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 6.</b> 이번 테스트에서 확인한 사용 사례와 조건</p>
+<p>맞지 않는 경우도 있습니다. 쓰기가 많은 캐시는 primary가 한 AZ에만 있으므로 읽기 전략으로 줄어드는 양이 적습니다. AZ마다 용량이 다른 서비스에 로컬리티를 적용하면 용량이 작은 AZ에 부하가 몰립니다. Route 53 문서에 따르면 VPC Resolver를 거치지 않는 질의는 Global 레코드만 받으므로 인터넷에서 오는 클라이언트에는 AZ별 레코드가 응답하지 않습니다.</p>
+
+<p>이 테스트는 노드를 AZ마다 한 대만 두었고 실제 AZ 장애를 만들지 못했습니다. 노드가 여러 대인 클러스터의 지연 시간과 AZ 전체가 응답하지 않을 때의 동작은 적용하기 전에 직접 확인해야 합니다.</p>
+<details class="more"><summary><span>운영: 적용한 뒤 확인할 지표</span></summary><div class="more-body prose">
+<p>운영하면서 볼 지표는 구간마다 다릅니다. 진입 구간은 NLB의 AZ별 <code>HealthyHostCount</code>와 클라이언트가 받는 DNS 응답의 AZ 분포를 봅니다. 서비스 구간은 Envoy가 대상에서 뺀 Pod의 수를, 캐시 구간은 Valkey 노드별 읽기 수를 봅니다. 비용은 비용 보고서의 사용 유형 <code>DataTransfer-Regional-Bytes</code>로 확인합니다.</p>
+</div></details>
+<details class="more"><summary><span>계산: 월 전송 비용 추정</span></summary><div class="more-body prose">
+<p>월 전송 비용은 표 4의 100만 요청당 비용에 한 달 요청 수를 곱해 구했습니다. 한 달은 30일로 계산했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>한 달 요청 수    1,000건/초 x 86,400초 x 30일 = 2,592,000,000건 (2,592 x 100만 건)
+기준 구성        2,592 x 0.2139 USD = 554.4 USD
+네 가지 적용 후  2,592 x 0.0009 USD = 2.3 USD</code></pre></div>
+<p>요청당 전송량은 응답 4KiB, Valkey 값 1KiB인 테스트 요청의 값입니다. 서비스가 없는 AZ의 클라이언트가 보낸 트래픽과 클러스터 밖으로 나가는 트래픽은 들어 있지 않습니다.</p>
+</div></details>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>Conditions for a request path that ends inside one AZ</h2></header><div class="prose">
+<p>On an Amazon EKS cluster that spans several Availability Zones (AZs), calls between services are spread over all AZs by default, and traffic that crosses an AZ is charged a data transfer fee. On November 20, 2026 AWS announced <a href="https://aws.amazon.com/about-aws/whats-new/2026/11/route-53-affinity-routing/" target="_blank" rel="noopener">Amazon Route 53 AZ-affinity routing</a>, which answers a DNS query with the record that matches the AZ the query came from.</p>
+<p>AZ-affinity routing is a Route 53 routing policy in which you create several records of the same name, one per location. When a resource in a VPC looks up the name through VPC Resolver, the default DNS server of the VPC, VPC Resolver tells Route 53 which AZ the query came from and Route 53 answers with the record of that AZ. According to the <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/routing-policy-azaffinity.html" target="_blank" rel="noopener">documentation</a>, when that AZ has no record or its record is unhealthy, Route 53 falls back to the record of a wider location in the order Zone Group, Region, Partition, Global. What this feature means is that a client reaches the entry point of its own AZ through one name without choosing a zonal address itself, and moves to another AZ when that entry point has a problem.</p>
+<p>But DNS decides only the first segment of the request path. After it the request passes a Network Load Balancer (NLB), an Istio ingress gateway, service Pods and a cache in turn, and a different component chooses the AZ of the next destination on each segment. If even one segment is left at its default, the request leaves its AZ on that segment. In the test of this post too, more than half of the data that crossed AZs remained when only DNS and the NLB were aligned to the AZ.</p>
+<figure class="fig"><div class="canvas wide"><img src="route-53-az-affinity-routing-eks-az-locality-assets/fig01-setup-en.png" alt="Test setup with clients in four AZs and, in each of three AZs, a zonal record in a Route 53 private hosted zone, an internal NLB node, an Istio ingress gateway, svc-a, svc-b and an ElastiCache for Valkey node. The left side marks the entry, service and cache segments, the right side lists the four settings applied per segment, and the bottom lists what was measured" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Test setup and the setting applied on each segment</figcaption></figure>
+<p>On an EKS cluster that already existed in the Seoul Region I placed one node per AZ in private subnets and one Istio ingress gateway, svc-a, svc-b and Valkey node in each of three AZs. Clients in four AZs send requests to the name <code>api.azlab.internal</code>, and a request goes through the internal NLB, the gateway, svc-a and svc-b and reads a value from Valkey. The fourth AZ holds only a client, to cover the case where the client's own AZ has no record.</p>
+<p>In this post, AZ locality means that a request is handled to the end inside the AZ it started from. What I wanted to confirm is which setting keeps the request in the same AZ on each segment, and how long a request on such a path takes to move to another AZ when a component of one AZ is gone.</p>
+<details class="more"><summary><span>Test environment and measurement method</span></summary><div class="more-body prose">
+<p>This is the configuration used in the test. All nodes and Pods are in private subnets.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Value</th></tr>
+</thead>
+<tbody>
+<tr><td>Cluster</td><td>Amazon EKS 1.37, Seoul Region. Four m8g.large nodes for the test, one per AZ</td></tr>
+<tr><td>AZs</td><td>Services and clients in apne2-az1 (2a), apne2-az2 (2b) and apne2-az3 (2c), a client only in apne2-az4 (2d)</td></tr>
+<tr><td>Entry</td><td>Internal NLB (IP targets) created by the AWS Load Balancer Controller, 1 Istio ingress gateway Pod per AZ</td></tr>
+<tr><td>Services</td><td>Istio 1.30.9 in sidecar mode. 2 Pods each of svc-a and svc-b per AZ</td></tr>
+<tr><td>Cache</td><td>ElastiCache for Valkey 9.1, 3 cache.t4g.small nodes (1 primary, 2 replicas), one per AZ. The client is Valkey GLIDE Go v2.6.1</td></tr>
+<tr><td>Load</td><td>50 requests per second per client AZ for 3 or 5 minutes. A connection sends 10 requests, then a new connection is made and DNS is looked up again</td></tr>
+<tr><td>Request</td><td>4 KiB response. svc-b reads a 1 KiB value once per request and writes once every 10 requests</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Test environment (2026-12-06)</p>
+<p>The gateway, svc-a and svc-b return their own AZ ID in the response, and the client records the AZs each request passed in one line. The AZ of the NLB node comes from the source address the gateway saw. With client IP preservation turned off on the NLB target group, the source address the gateway sees is the address of the NLB node. This is one line recorded by the client.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>{"ts":"2026-12-06T01:46:47.237523951Z","run":"s4b-valkey-az-affinity-primary",
+ "client_az":"apne2-az2","dst_ip":"10.101.39.x","dst_az":"apne2-az2",
+ "lb_az":"apne2-az2","gw_az":"apne2-az2","a_az":"apne2-az2","b_az":"apne2-az2",
+ "status":200,"ms":10.998,"dns_ms":0.449,"dns_n":1,"new_conn":true,"vk_read_ms":0.372}</code></pre></div>
+<p>The data that crossed AZs comes from VPC Flow Logs. Of the records exchanged between the addresses in the test, I summed only the bytes of the sending side (<code>flow-direction</code> is egress) and counted them as cross-AZ when the source and destination addresses are in different AZs. Traffic between Pods on the same node was not recorded in the flow logs. So I used the bytes that crossed an AZ per request instead of their share of all bytes.</p>
+</div></details>
+<details class="more"><summary><span>Terms and the role of each component</span></summary><div class="more-body prose">
+<p>The terms in the main text and what each component did in this test.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Term</th><th>Meaning</th><th>Role in this test</th></tr>
+</thead>
+<tbody>
+<tr><td>AZ ID</td><td>An identifier that points to the same AZ in every account (<code>apne2-az1</code>). An AZ name (<code>ap-northeast-2a</code>) can map to a different AZ in each account</td><td>The location value of the Route 53 records and the AZ notation in the client records</td></tr>
+<tr><td>VPC Resolver</td><td>The default DNS server of a VPC. Tells Route 53 which AZ a query came from</td><td>The basis on which an AZ-affinity record decides the AZ to answer with</td></tr>
+<tr><td>Alias record</td><td>A Route 53 record whose target is the DNS name of an AWS resource. The health of the target can be used as the health of the record</td><td>The zonal records that point at the zonal DNS names of the NLB</td></tr>
+<tr><td>Cross-zone load balancing</td><td>A setting that lets a load balancer node send requests to targets in other AZs as well</td><td>Turned off so that an NLB node sends only to the gateway of its own AZ</td></tr>
+<tr><td>Istio ingress gateway</td><td>An Envoy proxy that receives requests from outside the mesh and passes them to services</td><td>One per AZ, registered as a target of the NLB</td></tr>
+<tr><td>Sidecar</td><td>An Envoy proxy inside a service Pod that sends and receives requests on its behalf</td><td>Chooses which AZ's Pod of the next service gets the request</td></tr>
+<tr><td>DestinationRule</td><td>An Istio resource that sets how requests to one service are load balanced</td><td>Holds outlier detection so that locality load balancing works</td></tr>
+<tr><td>Outlier detection</td><td>A feature that takes a Pod that keeps returning errors out of the load balancing targets for a while</td><td>The basis for judging whether Pods in the same AZ are healthy and for moving to another AZ</td></tr>
+<tr><td>Valkey GLIDE</td><td>The official client library of Valkey. A read strategy decides the node that gets the reads</td><td>Makes svc-b read from the node in its own AZ</td></tr>
+<tr><td>Primary, replica</td><td>The node that takes writes, and a node that receives a copy of its data and takes reads</td><td>One in each of three AZs</td></tr>
+<tr><td>Standalone client</td><td>The GLIDE client type that connects to Valkey with cluster mode disabled</td><td>Built by svc-b from three node addresses</td></tr>
+<tr><td>Primary endpoint</td><td>A DNS name that ElastiCache keeps pointing at the current primary node</td><td>Used in the comparison of ways to handle a primary replacement</td></tr>
+<tr><td>CoreDNS</td><td>The DNS server that resolves names inside the cluster. It takes a Pod's query and queries VPC Resolver again for names outside the cluster</td><td>The factor that changes the AZ where a Pod's query reaches VPC Resolver</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Terms and their role in this test</p>
+</div></details>
+</div></section>
+<section class="sec" id="en-s2"><header class="sec-head"><p class="eyebrow">01</p><h2>Entry segment: the AZ that depends on the DNS query path</h2><p class="lede">Route 53 answers with the record of the AZ where the query reaches VPC Resolver, so a Pod whose query passes through a CoreDNS in another AZ gets the address of that CoreDNS's AZ.</p></header><div class="prose">
+<p>I set two things on the entry segment. On the NLB I turned off cross-zone load balancing, which lets an NLB node send requests to targets in other AZs as well. In Route 53 I created three zonal records plus a Region record and a Global record for <code>api.azlab.internal</code>. The zonal records are alias records that point at the zonal DNS names of the NLB, with Evaluate target health turned on.</p>
+<p>The NLB <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/network-load-balancers.html" target="_blank" rel="noopener">documentation</a> says cross-zone load balancing is off by default. In the baseline configuration I had turned it on, and 33.3% of the requests went from an NLB node to the gateway in the same AZ. After I turned it off, every request went to the gateway in the same AZ.</p>
+<p>The result of the AZ-affinity records depended on the path a Pod uses to look up DNS.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>DNS query path</th><th>Requests that went to the NLB node of the client's own AZ (az1, az2, az3 clients)</th><th>DNS lookup time p50</th></tr>
+</thead>
+<tbody>
+<tr><td>Cluster CoreDNS (EKS default)</td><td class="num">71.0%, 14.8%, 16.1%</td><td class="num">1.07 to 1.61 ms</td></tr>
+<tr><td>Node's resolver</td><td class="num">100% in all three AZs</td><td class="num">0.32 to 0.43 ms</td></tr>
+<tr><td>DNS cache on every node</td><td class="num">100% in all three AZs</td><td class="num">0.36 to 0.51 ms</td></tr>
+<tr><td>CoreDNS in every AZ</td><td class="num">100% in all three AZs</td><td class="num">0.34 to 0.49 ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> Results by DNS query path. 50 requests per second per client AZ, 1 run per path</p>
+<p>The CoreDNS Pods of this cluster were only in az1 and az4. A query that went through the CoreDNS in az1 got the az1 record whichever AZ the Pod was in, and a query that went through the CoreDNS in az4 got the three addresses of the Region record. As a result 69% of all requests piled onto the NLB node in az1. Requests to the client's own AZ did not increase, and the load only leaned to one AZ.</p>
+<p>On the other three paths the query reaches VPC Resolver in the same AZ as the Pod. A Pod that inherits the node's resolver cannot look up Service names inside the cluster. In production the fitting choices are a DNS cache on every node (NodeLocal DNSCache) or a CoreDNS in every AZ that is chosen first from the same AZ.</p>
+<p>The NLB has a setting with the same purpose. When I changed the NLB attribute <code>dns_record.client_routing_policy</code> to <code>availability_zone_affinity</code>, all requests also went to the NLB node of the client's own AZ. With one NLB as the target, this setting is enough. AZ-affinity records are the choice when each AZ has a different target or the fallback steps have to be set by hand.</p>
+
+<details class="more"><summary><span>Settings and output: annotations of the NLB Service and NLB attributes</span></summary><div class="more-body prose">
+<p>This is the Service the AWS Load Balancer Controller reads when it creates the NLB. Cross-zone load balancing and the NLB's own DNS policy go together in the same annotation. The annotations that set the name, subnets and tags are left out.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: v1
+kind: Service
+metadata:
+  name: azlab-gw-nlb
+  namespace: istio-ingress
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+    service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+    service.beta.kubernetes.io/aws-load-balancer-attributes: load_balancing.cross_zone.enabled=false,dns_record.client_routing_policy=any_availability_zone
+    # the gateway sees the NLB node address as the source, which records the AZ of the NLB node that passed the request
+    service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: preserve_client_ip.enabled=false,deregistration_delay.timeout_seconds=15
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-protocol: http
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-port: "15021"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-path: /healthz/ready
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-interval: "5"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-timeout: "2"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-healthy-threshold: "2"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-unhealthy-threshold: "2"
+spec:
+  type: LoadBalancer
+  loadBalancerClass: service.k8s.aws/nlb
+  selector:
+    azlab-gw: "true"
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP</code></pre></div>
+<p>The NLB attributes queried after applying it.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ aws elbv2 describe-load-balancer-attributes --load-balancer-arn "$NLB_ARN" \
+    --query 'Attributes[?Key==`load_balancing.cross_zone.enabled`||Key==`dns_record.client_routing_policy`].[Key,Value]' \
+    --output text
+load_balancing.cross_zone.enabled       false
+dns_record.client_routing_policy        any_availability_zone</code></pre></div>
+<p>After changing the NLB attribute to <code>availability_zone_affinity</code>, I queried VPC Resolver six times from a Pod in each AZ. The answers are counted by AZ. Both with a name that has only a simple alias record to the NLB and with the NLB's own DNS name, the answer was the address of the client's own AZ, and az4, which has no service, got the addresses of three AZs.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>custom name (simple alias to the NLB)
+  az1: {'az1': 6}   az2: {'az2': 6}   az3: {'az3': 6}   az4: {'az1 az2 az3': 6}
+the NLB's own DNS name
+  az1: {'az1': 6}   az2: {'az2': 6}   az3: {'az3': 6}   az4: {'az1 az2 az3': 6}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Commands and output: creating the AZ-affinity records and the dig answers per AZ</span></summary><div class="more-body prose">
+<p>The records are created with a Route 53 <code>ChangeResourceRecordSets</code> request. Below are the az1 record and the Region record from the change list. The az2 and az3 records differ only in the AZ of <code>SetIdentifier</code>, <code>LocationId</code> and <code>DNSName</code>. The Global record has <code>LocationType</code> <code>Global</code> and <code>LocationId</code> <code>global</code>. The hosted zone ID and the NLB name are replaced with example values.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>{
+  "Action": "CREATE",
+  "ResourceRecordSet": {
+    "Name": "api.azlab.internal",
+    "Type": "A",
+    "SetIdentifier": "apne2-az1",
+    "AZAffinity": {
+      "LocationType": "AvailabilityZone",
+      "LocationId": "apne2-az1"
+    },
+    "AliasTarget": {
+      "HostedZoneId": "ZEXAMPLE1234567",
+      "DNSName": "ap-northeast-2a.my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com",
+      "EvaluateTargetHealth": true
+    }
+  }
+},
+{
+  "Action": "CREATE",
+  "ResourceRecordSet": {
+    "Name": "api.azlab.internal",
+    "Type": "A",
+    "SetIdentifier": "ap-northeast-2",
+    "AZAffinity": {
+      "LocationType": "Region",
+      "LocationId": "ap-northeast-2"
+    },
+    "AliasTarget": {
+      "HostedZoneId": "ZEXAMPLE1234567",
+      "DNSName": "my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com",
+      "EvaluateTargetHealth": true
+    }
+  }
+}</code></pre></div>
+<p>The output of the lab script that applied the changes. The six changes are one deletion of the existing simple alias record and five record creations.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ scripts/r53.sh az-alias   # 2026-12-06T00:54:52Z
+az-alias: 6 changes applied and in sync at 00:55:27Z
+Region             ap-northeast-2   alias      my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com.
+AvailabilityZone   apne2-az1        alias      ap-northeast-2a.my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com.
+AvailabilityZone   apne2-az2        alias      ap-northeast-2b.my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com.
+AvailabilityZone   apne2-az3        alias      ap-northeast-2c.my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com.
+Global             global           alias      my-nlb-0123456789abcdef.elb.ap-northeast-2.amazonaws.com.</code></pre></div>
+<p>The Route 53 <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/routing-policy-azaffinity.html" target="_blank" rel="noopener">documentation</a> says the answer of this policy cannot be checked with <code>TestDNSAnswer</code>. So I queried VPC Resolver directly from a Pod in each AZ. The last part of each address is masked, and the three addresses are the NLB nodes of az1, az2 and az3 in that order. az4 has no record, so the three addresses of the Region record come back.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ kubectl -n azlab-client exec deploy/toolbox-az1 -- dig +short api.azlab.internal @169.254.169.253
+10.101.23.x
+$ kubectl -n azlab-client exec deploy/toolbox-az2 -- dig +short api.azlab.internal @169.254.169.253
+10.101.39.x
+$ kubectl -n azlab-client exec deploy/toolbox-az3 -- dig +short api.azlab.internal @169.254.169.253
+10.101.51.x
+$ kubectl -n azlab-client exec deploy/toolbox-az4 -- dig +short api.azlab.internal @169.254.169.253
+10.101.23.x
+10.101.39.x
+10.101.51.x</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Settings: Pod settings for the four DNS query paths</span></summary><div class="more-body prose">
+<p>I made the four paths by changing only the DNS settings of the client Pod. The cluster CoreDNS path is the default with nothing written.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Node's resolver: inherits the node's /etc/resolv.conf and queries VPC Resolver directly
+spec:
+  dnsPolicy: Default
+
+# DNS cache on every node: the cache on the same node (DaemonSet) takes the query and asks VPC Resolver
+spec:
+  dnsPolicy: "None"
+  dnsConfig:
+    nameservers: ["169.254.20.10"]
+
+# CoreDNS in every AZ: the address of the test CoreDNS Service set as the nameserver
+spec:
+  dnsPolicy: "None"
+  dnsConfig:
+    nameservers: ["172.20.x.x"]</code></pre></div>
+<p>The CoreDNS in every AZ is a DaemonSet with one Pod per node, and it forwards names outside the cluster to the node's resolver. The Service has <code>trafficDistribution</code>. The Kubernetes <a href="https://kubernetes.io/docs/reference/networking/virtual-ips/#traffic-distribution" target="_blank" rel="noopener">documentation</a> says <code>PreferClose</code> is the former name of <code>PreferSameZone</code>.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: v1
+kind: Service
+metadata:
+  name: azlab-dns
+  namespace: azlab-dns
+spec:
+  selector:
+    app: azlab-dns
+  trafficDistribution: PreferClose
+  ports:
+    - {name: dns, port: 53, targetPort: 53, protocol: UDP}
+    - {name: dns-tcp, port: 53, targetPort: 53, protocol: TCP}</code></pre></div>
+<p>Because the cluster is shared, I did not change the CoreDNS in <code>kube-system</code>. I did not test a configuration that spreads the existing CoreDNS over every AZ and sets the same value on the <code>kube-dns</code> Service.</p>
+</div></details>
+</div></section>
+<section class="sec" id="en-s3"><header class="sec-head"><p class="eyebrow">02</p><h2>Service segment: Istio locality that works with outlier detection</h2><p class="lede">Locality load balancing is on by default in Istio, but Pods in the same AZ were chosen first only for services whose DestinationRule holds outlier detection.</p></header><div class="prose">
+<p>Even after the entry segment was aligned to the AZ, requests from the gateway to svc-a and from svc-a to svc-b were spread evenly over the Pods of three AZs. The Envoy on the sending side balanced the load over all Pods of the next service.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Segment</th><th>No DestinationRule</th><th>Outlier detection added</th></tr>
+</thead>
+<tbody>
+<tr><td>gateway to svc-a</td><td class="num">32.7%</td><td class="num">100%</td></tr>
+<tr><td>svc-a to svc-b</td><td class="num">33.3%</td><td class="num">100%</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Share of requests that went to a Pod in the same AZ. Clients in az1 to az3, 1 run per configuration</p>
+<p>According to the Istio <a href="https://istio.io/latest/docs/tasks/traffic-management/locality-load-balancing/" target="_blank" rel="noopener">documentation</a>, locality load balancing is enabled in the default mesh configuration, and locality-aware failover works once outlier detection is set in a DestinationRule. Outlier detection takes a Pod that keeps returning errors out of the load balancing targets for a while, and Envoy uses this information to judge whether the Pods in the same AZ are healthy. So I did not write <code>localityLbSetting</code> and applied one DestinationRule with only outlier detection to each of svc-a and svc-b.</p>
+<p>When the same AZ has healthy Pods, all requests go to them, so each AZ needs a number of Pods that fits the load that AZ receives. If Pods are concentrated in one AZ, the AZ with fewer Pods can be overloaded first once locality is applied.</p>
+<details class="more"><summary><span>Settings and output: the DestinationRule and the result of applying it</span></summary><div class="more-body prose">
+<p>Envoy tells AZs apart by the <code>topology.kubernetes.io/zone</code> label of the node a Pod is on.</p>
+<p>This is the DestinationRule applied to svc-a. svc-b got the same rule with only the host changed. A Pod that returns three 5xx responses in a row is taken out of the targets for 30 seconds, and all Pods of one AZ are allowed to be taken out.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: svc-a-locality
+  namespace: azlab
+spec:
+  host: svc-a.azlab.svc.cluster.local
+  trafficPolicy:
+    outlierDetection:
+      consecutive5xxErrors: 3
+      interval: 5s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 100</code></pre></div>
+<p>The command that applied it and the rule as queried afterward.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ kubectl apply -f k8s/istio/locality.yaml
+
+$ kubectl -n azlab get destinationrule \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.trafficPolicy}{"\n"}{end}'
+svc-a-locality {"outlierDetection":{"baseEjectionTime":"30s","consecutive5xxErrors":3,"interval":"5s","maxEjectionPercent":100}}
+svc-b-locality {"outlierDetection":{"baseEjectionTime":"30s","consecutive5xxErrors":3,"interval":"5s","maxEjectionPercent":100}}</code></pre></div>
+<p>The gateway is also an Envoy, so the rule of svc-a applies on the segment from the gateway to svc-a. For services that do not use a mesh, <code>trafficDistribution</code> on a Kubernetes Service can make the same AZ the first choice, and in this test I used it only on the DNS Service.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><p class="eyebrow">03</p><h2>Cache segment: Valkey reads that depend on the read strategy</h2><p class="lede">AzAffinity in GLIDE reads only from a replica in the same AZ, so the reads of the primary's AZ went to other AZs, and all reads stayed in the same AZ only with the strategy that includes the primary.</p></header><div class="prose">
+<p>ElastiCache for Valkey had one primary node, which takes writes, and two replica nodes, which receive a copy of its data, one in each of three AZs. svc-b uses Valkey GLIDE, the official client library of Valkey, to read a value once per request and send one write every ten requests. GLIDE takes the node that gets the reads as a setting called the read strategy.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Read strategy</th><th>Commands that went to the node in the same AZ</th><th>Cross-AZ data per request</th><th>Read time p50 (svc-b in az1, az2, az3)</th></tr>
+</thead>
+<tbody>
+<tr><td><code>PreferReplica</code></td><td class="num">33.0%</td><td class="num">0.85 KiB</td><td class="num">1.45 ms, 1.20 ms, 1.12 ms</td></tr>
+<tr><td><code>AzAffinity</code></td><td class="num">63.9%</td><td class="num">0.44 KiB</td><td class="num">1.45 ms, 0.31 ms, 0.49 ms</td></tr>
+<tr><td><code>AzAffinityReplicaAndPrimary</code></td><td class="num">93.9%</td><td class="num">0.08 KiB</td><td class="num">0.37 ms, 0.33 ms, 0.47 ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> Results by GLIDE read strategy. The primary is in az1, 1 run per strategy</p>
+<p>According to <a href="https://valkey.io/blog/az-affinity-strategy/" target="_blank" rel="noopener">the Valkey post</a>, <code>AzAffinity</code> reads first from a replica in the client's AZ and falls back to other replicas and the primary when there is none. The primary was in az1, so svc-b in az1 had no replica in its AZ and read from replicas in other AZs. <code>AzAffinityReplicaAndPrimary</code> reads from the primary in the same AZ after a replica in the same AZ, so the reads of az1 stayed in az1 as well.</p>
+<p>The roughly 6% that did not go to the same AZ with this strategy are the writes sent to the primary from az2 and az3. Writes go to the primary whatever the read strategy is.</p>
+<p>The client AZ value passed to GLIDE has to be the AZ name the Valkey nodes report (<code>ap-northeast-2a</code>), while Route 53 AZ-affinity records take the AZ ID (<code>apne2-az1</code>). So I gave the Pods the two values as separate environment variables.</p>
+<details class="more"><summary><span>Code: read strategy setting of the GLIDE Go client</span></summary><div class="more-body prose">
+<p>This is a shortened version of the code where svc-b builds the Valkey client. It passes all three node addresses and sets the read strategy and the client AZ.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">go</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>import (
+    glide "github.com/valkey-io/valkey-glide/go/v2"
+    "github.com/valkey-io/valkey-glide/go/v2/config"
+)
+
+cfg := config.NewClientConfiguration().
+    WithUseTLS(true).
+    WithRequestTimeout(500 * time.Millisecond)
+for _, a := range addrs { // three Valkey node addresses
+    cfg = cfg.WithAddress(&amp;config.NodeAddress{Host: a.Host, Port: a.Port})
+}
+
+// clientAZ is the AZ name, the same value the nodes report in INFO (e.g. ap-northeast-2a)
+switch readFrom {
+case "prefer_replica":
+    cfg = cfg.WithReadFrom(config.PreferReplica)
+case "az_affinity":
+    cfg = cfg.WithReadFrom(config.AzAffinity).WithClientAZ(clientAZ)
+case "az_affinity_replicas_and_primary":
+    cfg = cfg.WithReadFrom(config.AzAffinityReplicaAndPrimary).WithClientAZ(clientAZ)
+}
+client, err := glide.NewClient(cfg)</code></pre></div>
+<p>According to the Valkey post, the <code>availability-zone</code> setting that states a node's AZ was added in Valkey 8. In the per-strategy measurements, the number of reads and writes each node received comes from the difference in <code>INFO commandstats</code> before and after the run.</p>
+</div></details>
+</div></section>
+<section class="sec" id="en-s5"><header class="sec-head"><p class="eyebrow">04</p><h2>Latency and cross-AZ data with every segment aligned</h2><p class="lede">With all four segments aligned, the data that crossed AZs per request fell from 14.25 KiB to 0.09 KiB, and most of the drop came from the service segment.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Configuration (cumulative from the top)</th><th>Requests with every segment in the same AZ</th><th>Latency p50</th><th>Cross-AZ data per request</th><th>Transfer cost per 1 million requests (estimate)</th></tr>
+</thead>
+<tbody>
+<tr><td>Baseline: NLB cross-zone on, defaults elsewhere</td><td class="num">1.3%</td><td class="num">6.37 ms</td><td class="num">14.25 KiB</td><td class="num">0.2139 USD</td></tr>
+<tr><td>NLB cross-zone off</td><td class="num">3.9%</td><td class="num">6.02 ms</td><td class="num">10.62 KiB</td><td class="num">0.1763 USD</td></tr>
+<tr><td>Route 53 AZ-affinity records</td><td class="num">11.0%</td><td class="num">5.60 ms</td><td class="num">9.01 KiB</td><td class="num">0.1638 USD</td></tr>
+<tr><td>Istio outlier detection</td><td class="num">100%</td><td class="num">4.16 ms</td><td class="num">0.89 KiB</td><td class="num">0.0088 USD</td></tr>
+<tr><td>GLIDE <code>AzAffinity</code></td><td class="num">100%</td><td class="num">3.52 ms</td><td class="num">0.44 KiB</td><td class="num">0.0042 USD</td></tr>
+<tr><td>GLIDE <code>AzAffinityReplicaAndPrimary</code></td><td class="num">100%</td><td class="num">3.23 ms</td><td class="num">0.09 KiB</td><td class="num">0.0009 USD</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 4.</b> Results measured while adding one setting at a time. Clients in az1 to az3, cost is an estimate at the list price of the Seoul Region. 1 run per configuration</p>
+<p>The data dropped most on the service segment. Of the 14.25 KiB of the baseline configuration, 8.14 KiB crossed AZs between the gateway, svc-a and svc-b, because the 4 KiB response passes once over each segment.</p>
+<p>The difference in cost is larger than the difference in data. According to the AWS <a href="https://docs.aws.amazon.com/cur/latest/userguide/cur-data-transfers-charges.html" target="_blank" rel="noopener">documentation</a>, the data transfer charge inside a Region is applied to each of the two resources that exchange the data, so I calculated the service segment, where EC2 instances talk to each other, at 0.02 USD per GB. The rules of the transfer charge between AZs are in <a href="https://whchoi98.github.io/docs/techblog/networking/aws-networking-dto-dp-02/" target="_blank" rel="noopener">an earlier post</a>.</p>
+<p>The median latency fell from 6.37 ms to 3.23 ms. However, with one node per AZ, Pods in the same AZ were on the same node, so this value includes the effect of talking inside one node. I estimate that the drop is smaller on a cluster with several nodes per AZ.</p>
+<details class="more"><summary><span>Full results: per-segment share by configuration and cross-AZ data by segment</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Configuration (cumulative from the top)</th><th>Latency p99</th></tr>
+</thead>
+<tbody>
+<tr><td>Baseline: NLB cross-zone on, defaults elsewhere</td><td class="num">12.41 ms</td></tr>
+<tr><td>NLB cross-zone off</td><td class="num">11.59 ms</td></tr>
+<tr><td>Route 53 AZ-affinity records</td><td class="num">10.14 ms</td></tr>
+<tr><td>Istio outlier detection</td><td class="num">8.09 ms</td></tr>
+<tr><td>GLIDE <code>AzAffinity</code></td><td class="num">8.04 ms</td></tr>
+<tr><td>GLIDE <code>AzAffinityReplicaAndPrimary</code></td><td class="num">6.99 ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Latency p99 by configuration. The data and cost of Table 4 exclude the traffic of az4, which has no service, and every segment means from the client to svc-b (2026-12-06)</p>
+<p>The share of requests that went to the same AZ on each segment, by configuration. It is based on the requests sent by the clients in az1 to az3.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Configuration</th><th>Requests</th><th>Client to NLB</th><th>NLB to gateway</th><th>gateway to svc-a</th><th>svc-a to svc-b</th><th>Valkey commands</th></tr>
+</thead>
+<tbody>
+<tr><td>Baseline</td><td class="num">59,998</td><td class="num">32.55%</td><td class="num">33.34%</td><td class="num">33.95%</td><td class="num">33.24%</td><td class="num">33.37%</td></tr>
+<tr><td>NLB cross-zone off</td><td class="num">59,997</td><td class="num">32.95%</td><td class="num">100%</td><td class="num">33.58%</td><td class="num">33.72%</td><td class="num">33.37%</td></tr>
+<tr><td>AZ-affinity records, cluster CoreDNS</td><td class="num">35,998</td><td class="num">33.98%</td><td class="num">100%</td><td class="num">33.57%</td><td class="num">33.12%</td><td class="num">33.44%</td></tr>
+<tr><td>AZ-affinity records, node's resolver</td><td class="num">35,997</td><td class="num">100%</td><td class="num">100%</td><td class="num">32.93%</td><td class="num">32.94%</td><td class="num">33.41%</td></tr>
+<tr><td>AZ-affinity records, CoreDNS in every AZ</td><td class="num">35,998</td><td class="num">100%</td><td class="num">100%</td><td class="num">32.85%</td><td class="num">33.65%</td><td class="num">33.39%</td></tr>
+<tr><td>AZ-affinity records, DNS cache on every node</td><td class="num">59,998</td><td class="num">100%</td><td class="num">100%</td><td class="num">32.70%</td><td class="num">33.32%</td><td class="num">33.32%</td></tr>
+<tr><td>NLB's own setting (<code>availability_zone_affinity</code>)</td><td class="num">35,998</td><td class="num">100%</td><td class="num">100%</td><td class="num">33.60%</td><td class="num">33.27%</td><td class="num">33.14%</td></tr>
+<tr><td>Istio outlier detection</td><td class="num">59,997</td><td class="num">100%</td><td class="num">100%</td><td class="num">100%</td><td class="num">100%</td><td class="num">32.97%</td></tr>
+<tr><td>GLIDE <code>AzAffinity</code></td><td class="num">59,998</td><td class="num">100%</td><td class="num">100%</td><td class="num">100%</td><td class="num">100%</td><td class="num">63.91%</td></tr>
+<tr><td>GLIDE <code>AzAffinityReplicaAndPrimary</code></td><td class="num">59,997</td><td class="num">100%</td><td class="num">100%</td><td class="num">100%</td><td class="num">100%</td><td class="num">93.86%</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Share of requests that went to the same AZ on each segment, by configuration. The request count is the total sent by the clients in four AZs, and every configuration had 0 errors (2026-12-06)</p>
+<p>The data that crossed AZs per request, split by segment. The traffic of az4, which has no service, is excluded.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Configuration</th><th>Client and NLB</th><th>NLB and gateway</th><th>gateway and svc-a</th><th>svc-a and svc-b</th><th>svc-b and Valkey</th></tr>
+</thead>
+<tbody>
+<tr><td>Baseline</td><td class="num">2.10</td><td class="num">3.12</td><td class="num">4.12</td><td class="num">4.02</td><td class="num">0.84</td></tr>
+<tr><td>NLB cross-zone off</td><td class="num">1.94</td><td class="num">0</td><td class="num">3.99</td><td class="num">3.87</td><td class="num">0.82</td></tr>
+<tr><td>Route 53 AZ-affinity records</td><td class="num">0</td><td class="num">0</td><td class="num">4.16</td><td class="num">4.00</td><td class="num">0.84</td></tr>
+<tr><td>Istio outlier detection</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0.85</td></tr>
+<tr><td>GLIDE <code>AzAffinity</code></td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0.44</td></tr>
+<tr><td>GLIDE <code>AzAffinityReplicaAndPrimary</code></td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0.08</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Cross-AZ data per request by segment, in KiB. The totals of Table 4 also hold a little traffic between the Istio control plane and the sidecars (2026-12-06)</p>
+</div></details>
+<details class="more"><summary><span>Commands and assumptions: running a stage, summing the flow logs, converting to cost</span></summary><div class="more-body prose">
+<p>The order in which one configuration was measured. I changed the setting, ran the clients of four AZs at the same time, and then summed the client records and the flow logs.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># The stage that applies Istio locality: apply the setting, run the load, sum the records
+kubectl apply -f k8s/istio/locality.yaml
+bash scripts/run-stage.sh s3-istio-locality --dns C --rps 50 --duration 300
+
+# After the flow logs arrive in S3, download the records of the run window and sum them as same-AZ and cross-AZ
+python3 scripts/flowlogs.py evidence/s3-istio-locality
+
+# Comparison table by configuration
+python3 scripts/report-table.py evidence s0-baseline s1-crosszone-off s2-r53-dns-c \
+  s3-istio-locality s4a-valkey-az-affinity s4b-valkey-az-affinity-primary</code></pre></div>
+<p>The flow logs were set on the test subnets with a custom format. <code>pkt-srcaddr</code> and <code>pkt-dstaddr</code> are needed to see Pod addresses, and one flow is recorded on both interfaces, so I picked only the sending side with <code>flow-direction</code>.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>${version} ${account-id} ${interface-id} ${srcaddr} ${dstaddr} ${srcport} ${dstport} ${protocol} ${packets} ${bytes} ${start} ${end} ${action} ${log-status} ${az-id} ${pkt-srcaddr} ${pkt-dstaddr} ${flow-direction} ${traffic-path}</code></pre></div>
+<p>The cost was converted with the following assumptions. The data transfer price inside the Seoul Region is 0.01 USD per GB (looked up on 2026-12-06).</p>
+<ul>
+<li>Traffic between EC2 instances is charged to both instances, so 0.02 USD per GB</li>
+<li>Traffic between an EC2 instance and an ElastiCache node is charged only on the instance side, so 0.01 USD per GB</li>
+<li>Traffic between an EC2 instance and an NLB node is counted on the instance side only, at 0.01 USD per GB. I could not confirm whether the NLB side is charged as well, so this is the lower value</li>
+</ul>
+</div></details>
+</div></section>
+<section class="sec" id="en-s6"><header class="sec-head"><p class="eyebrow">05</p><h2>Failover time that differs by segment</h2><p class="lede">The service segment moved to another AZ within 2 seconds and the entry segment in about 50 seconds, and after the Valkey primary was replaced the writes of the standalone GLIDE client did not recover on their own.</p></header><div class="prose">
+<p>On the configuration with all four segments aligned, I removed one component per segment and checked the time requests took to move to another AZ and the requests that failed.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Removed</th><th>Time to move to another AZ</th><th>Failed requests</th><th>Time to return after recovery</th></tr>
+</thead>
+<tbody>
+<tr><td>gateway Pod of az1, alias records (2 runs)</td><td>49 s, 55 s</td><td>339, 387</td><td>52 s, 66 s</td></tr>
+<tr><td>gateway Pod of az1, A records with a CloudWatch alarm health check</td><td>272 s</td><td>2,083</td><td>337 s</td></tr>
+<tr><td>All svc-b Pods of az1</td><td>2 s</td><td>3</td><td>1 s</td></tr>
+<tr><td>Reboot of the Valkey replica in az2</td><td>Read from nodes in other AZs for about 8 s</td><td>0, with 1 read error</td><td>Right after the node came back</td></tr>
+<tr><td>Valkey primary replacement</td><td>19.6 s until the replacement finished</td><td>0, with write errors to the end</td><td>Writes did not recover</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 5.</b> Failover test results by segment. Failed requests are HTTP error counts. 20 requests per second per client AZ, 2 runs for alias records and 1 run for the others</p>
+<p>The service segment was the fastest. When all svc-b Pods of az1 were gone, the sidecar of svc-a sent requests to svc-b in other AZs, and the failures were 3 requests in the first second. The reboot of the Valkey replica also passed without a failed request.</p>
+<h3>Failure time on the entry segment caused by cross-zone off</h3>
+<p>On the entry segment the trade-off of turning off cross-zone load balancing showed. When the gateway Pod of az1 is gone, the NLB node of az1 has no target to pass requests to, so the requests of the az1 client failed until the DNS answer changed.</p>
+<p>With alias records the DNS answer changed after 48 seconds. According to the NLB <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/network-load-balancers.html" target="_blank" rel="noopener">documentation</a>, an NLB removes the DNS record of an AZ that fails its health check, and an alias record with Evaluate target health turned on follows that state. With A records that carry a CloudWatch alarm health check it took 272 seconds. According to the Route 53 <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-determining-health-of-endpoints.html" target="_blank" rel="noopener">documentation</a>, this health check does not read the state of the alarm and reads the metric the alarm watches directly. I estimate that the decision was late by the time the metric takes to arrive in CloudWatch.</p>
+
+<figure class="fig"><div class="canvas wide"><img src="route-53-az-affinity-routing-eks-az-locality-assets/fig02-failover-en.png" alt="Figure on one time axis of the DNS answers and request results of the az1 client after the az1 gateway Pod was removed and after it was restored, for the alias record configuration and the A record configuration. With alias records the DNS answer changed at 48 seconds, 339 requests failed, and the az1 record came back 44 seconds after recovery. With A records the DNS answer changed at 272 seconds, 2,083 requests failed, and the az1 record came back 332 seconds after recovery" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Entry-segment failover time by record type</figcaption></figure>
+<p>In this test each AZ had one gateway Pod, so the failure of one Pod was the failure of the whole entry point of that AZ. In production the fitting configuration is two or more gateway Pods per AZ and alias records. The first run of the A record configuration went on with the zonal records left out of the answers because the health checks still held the alarm's former metric settings, and I ran it again after copying the settings anew.</p>
+
+<h3>GLIDE writes that did not recover after the primary replacement</h3>
+<p>I replaced the primary with a replica in another AZ using <code>test-failover</code> of ElastiCache. The replacement finished in 19.6 seconds. But the standalone client of GLIDE Go v2.6.1 built from three node addresses kept sending writes to the former primary after that, and the writes failed until the test ended. The HTTP requests did not fail because the test service only records Valkey errors and answers 200.</p>
+<p>I compared two ways to handle it in the same test. The Pod that builds a new client after three failed writes in a row had its writes back after 26 seconds. The client connected through the primary endpoint, the DNS name that points at the current primary, came back after 36 seconds, but a client built after that failed with a <code>Primary conflict</code> error. So building a new client is the fitting handling. I did not test a configuration with cluster mode enabled.</p>
+<details class="more"><summary><span>Commands: failure injection and recovery by segment</span></summary><div class="more-body prose">
+<p>The commands that removed and restored a component on each segment. The cache cluster ID of the replica is replaced with a variable.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Entry segment: remove and restore the gateway Pod of az1
+kubectl -n istio-ingress scale deploy/gw-az1 --replicas=0
+kubectl -n istio-ingress scale deploy/gw-az1 --replicas=1
+
+# Service segment: remove and restore all svc-b Pods of az1
+kubectl -n azlab scale deploy/svc-b-az1 --replicas=0
+kubectl -n azlab scale deploy/svc-b-az1 --replicas=2
+
+# Cache segment: reboot the replica in az2
+aws elasticache reboot-cache-cluster --cache-cluster-id "$REPLICA_IN_2B" --cache-node-ids-to-reboot 0001
+
+# Cache segment: replace the primary with a replica in another AZ
+aws elasticache test-failover --replication-group-id azlab-valkey --node-group-id 0001</code></pre></div>
+<p>The lab script starts the clients, runs the commands above at set times and collects the request records. In the entry segment tests it also recorded, every 2 seconds, the answer of VPC Resolver queried from az1, the NLB targets and the state of the alarm.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Alias record configuration: remove after 60 s, hold for 240 s, watch for 180 s after recovery
+bash scripts/failover.sh f1 --stage f1-alias-probe --dns C --rps 20 --base 60 --hold 240 --tail 180
+
+# A record configuration: watch the removed state and the time after recovery for 600 s each
+bash scripts/failover.sh f1 --stage f1-a-record --dns C --rps 20 --base 60 --hold 600 --tail 600</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Full results: times per run on the entry segment and the probe records</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Run</th><th>Failures of the az1 client</th><th>Span of the failures</th><th>Failures of the az4 client</th><th>DNS answer change</th><th>When requests moved</th><th>DNS answer after recovery</th><th>When all requests were back after recovery</th></tr>
+</thead>
+<tbody>
+<tr><td>Alias records, run 1</td><td>387</td><td>5 s to 53 s</td><td>142</td><td>Not recorded</td><td>55 s</td><td>Not recorded</td><td>66 s</td></tr>
+<tr><td>Alias records, run 2</td><td>339</td><td>5 s to 47 s</td><td>110</td><td>48 s</td><td>49 s</td><td>az1 record at 44 s</td><td>52 s</td></tr>
+<tr><td>A records with a CloudWatch alarm health check</td><td>2,083</td><td>5 s to 271 s</td><td>67</td><td>272 s</td><td>272 s</td><td>Addresses of three AZs at 29 s, az1 record at 332 s</td><td>337 s</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Values per run of the entry-segment failover. Times count from when the gateway Pod was removed and from when it was restored (2026-12-06)</p>
+<p>The az4 client gets the addresses of three AZs from the Region record, so its requests to the az1 address failed. In the service segment test, the p50 of the requests rose from 3.54 ms to 4.68 ms while svc-b of az1 was gone.</p>
+<p>A failed request waits until its timeout, so failures pile up at fewer than 20 per second. When comparing configurations, the span of the failures is a better measure than the count.</p>
+<p>This is the probe record the analysis script printed for the run of the A record configuration. The NLB target started to drain after 2 seconds, but the DNS answer changed after 272 seconds. The CloudWatch alarm went to ALARM at 349 seconds, after the DNS answer had changed. After recovery the Region record answered with the addresses of three AZs from 29 seconds on, and during that time the requests of the az1 client were spread over the NLB nodes of three AZs.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>  errors: 2083 from 2026-12-06T03:28:09Z to 2026-12-06T03:32:35Z (267 s)
+  other clients during the failure: requests=36260 errors=67
+  moved away from apne2-az1: 2026-12-06T03:32:36Z (272 s after inject)
+  dns-probe.txt: changes
+    2026-12-06T03:27:01Z  at the start               apne2-az1
+    2026-12-06T03:32:36Z   272 s after inject        apne2-az2 apne2-az3
+    2026-12-06T03:38:39Z    29 s after restored      apne2-az1 apne2-az2 apne2-az3
+    2026-12-06T03:43:42Z   332 s after restored      apne2-az1
+  target-probe.txt: changes
+    2026-12-06T03:27:01Z  at the start               targets: ap-northeast-2a=healthy ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: OK
+    2026-12-06T03:28:06Z     2 s after inject        targets: ap-northeast-2a=draining ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: OK
+    2026-12-06T03:29:37Z    93 s after inject        targets: ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: OK
+    2026-12-06T03:33:53Z   349 s after inject        targets: ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: ALARM
+    2026-12-06T03:38:12Z     2 s after restored      targets: ap-northeast-2a=initial ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: ALARM
+    2026-12-06T03:38:43Z    33 s after restored      targets: ap-northeast-2a=healthy ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: ALARM
+    2026-12-06T03:44:52Z   402 s after restored      targets: ap-northeast-2a=healthy ap-northeast-2b=healthy ap-northeast-2c=healthy alarm-az1: OK</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Course and commands: the A record configuration and the metric settings of the health check</span></summary><div class="more-body prose">
+<p>In the A record configuration the value of each zonal record is the address of the NLB node, with one health check per AZ. The Region and Global records stay alias records. An A record has no Evaluate target health, so as the Route 53 <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/routing-policy-azaffinity.html" target="_blank" rel="noopener">documentation</a> says, it is always treated as healthy when it has no health check.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>{
+  "Action": "CREATE",
+  "ResourceRecordSet": {
+    "Name": "api.azlab.internal",
+    "Type": "A",
+    "SetIdentifier": "apne2-az1",
+    "AZAffinity": {
+      "LocationType": "AvailabilityZone",
+      "LocationId": "apne2-az1"
+    },
+    "TTL": 10,
+    "ResourceRecords": [
+      {
+        "Value": "10.101.23.x"
+      }
+    ],
+    "HealthCheckId": "11111111-2222-3333-4444-555555555555"
+  }
+}</code></pre></div>
+<p>Each health check points at a CloudWatch alarm made per AZ. The alarm goes to ALARM when the 1-minute minimum of the NLB metric <code>HealthyHostCount</code> is below 1.</p>
+<p>In the first run the three alarms were OK but the three health checks were unhealthy. I had put a wrong metric dimension value in when creating the alarms and corrected it, but the health checks still held the former value they copied at creation. I had set a health check with no data to be treated as unhealthy, so Route 53 skipped all zonal records and answered with the Region record. The Route 53 <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/health-checks-creating-values.html" target="_blank" rel="noopener">documentation</a> also says a health check must be updated after the alarm settings change.</p>
+<p>Naming the same alarm on the health check again copies the settings anew. Below are the command that fixed the health check of az1 and its settings and status afterward. The health check ID is replaced with a variable, and the NLB and target group names with example values.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ aws route53 update-health-check --health-check-id "$HC_AZ1" \
+    --alarm-identifier "Region=ap-northeast-2,Name=azlab-nlb-az1-no-healthy-target"
+
+$ aws route53 get-health-check --health-check-id "$HC_AZ1" \
+    --query 'HealthCheck.{Type:HealthCheckConfig.Type,InsufficientDataHealthStatus:HealthCheckConfig.InsufficientDataHealthStatus,CloudWatchAlarmConfiguration:CloudWatchAlarmConfiguration}'
+{
+    "Type": "CLOUDWATCH_METRIC",
+    "InsufficientDataHealthStatus": "Unhealthy",
+    "CloudWatchAlarmConfiguration": {
+        "EvaluationPeriods": 1,
+        "Threshold": 1.0,
+        "ComparisonOperator": "LessThanThreshold",
+        "Period": 60,
+        "MetricName": "HealthyHostCount",
+        "Namespace": "AWS/NetworkELB",
+        "Statistic": "Minimum",
+        "Dimensions": [
+            {
+                "Name": "LoadBalancer",
+                "Value": "net/my-nlb/0123456789abcdef"
+            },
+            {
+                "Name": "TargetGroup",
+                "Value": "targetgroup/my-tg/0123456789abcdef"
+            },
+            {
+                "Name": "AvailabilityZone",
+                "Value": "ap-northeast-2a"
+            }
+        ]
+    }
+}
+
+$ aws route53 get-health-check-status --health-check-id "$HC_AZ1" \
+    --query 'HealthCheckObservations[0].StatusReport.Status' --output text
+Success: 1 datapoint was not less than the threshold (1.0), CW datapoints - requested: 4, received: 1, used: 1, breached: 0, all used datapoints outside evaluation period.</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Results and code: writes by GLIDE client configuration after the primary replacement</span></summary><div class="more-body prose">
+<p>In the second primary replacement test, svc-b had a different configuration in each AZ. The replacement finished in 21.5 seconds, and the former primary was the node in az3.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Client configuration of svc-b</th><th>Failed writes</th><th>Failed reads</th><th>Last error</th><th>Note</th></tr>
+</thead>
+<tbody>
+<tr><td>Three node addresses (az1)</td><td>1,556</td><td>0</td><td>Continued to 592 s, when the test ended</td><td>Timeouts until about 395 s, <code>ReadOnly</code> errors after that</td></tr>
+<tr><td>Primary endpoint and two replica node addresses (az2)</td><td>97</td><td>0</td><td>36 s</td><td>After the primary moved to a node in the list, a new client fails with <code>Primary conflict</code></td></tr>
+<tr><td>Three node addresses, new client after three failed writes in a row (az3)</td><td>68</td><td>43</td><td>26 s</td><td>The replaced primary was the node in the same AZ as this Pod</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Valkey errors after the primary replacement by client configuration of svc-b. Times count from the call to <code>test-failover</code> (2026-12-06)</p>
+<p>The list of the second configuration is the primary endpoint and two replica node addresses. When a client is built from this list after the primary has moved to a node in the list, it sees two primaries and fails.</p>
+<p>In the first test svc-b in all three AZs had the three node addresses configuration, and 3,755 write errors continued until the test ended. The read errors were only the 8 that came from the AZ where the primary had been, right after the replacement. These are the error texts as recorded. The host name is masked.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>set: timed out
+set: An error was signalled by the server: - ReadOnly: You can't write against a read only replica.
+Primary conflict. More than one primary found in a Standalone setup: Primary nodes: Some(master.&lt;valkey-host&gt;:6379), Some(&lt;valkey-host&gt;:6379)</code></pre></div>
+<p>This is the handling that builds a new client. It is the lab code without the test clock and logging. The newly built client sent writes to the new primary.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">go</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>// Builds a new client when writes fail after times in a row or a ReadOnly error comes
+func (r *refreshingKV) Set(ctx context.Context, key, value string) error {
+	err := r.client().Set(ctx, key, value)
+	if r.noteWrite(err) {
+		go r.rebuild()
+	}
+	return err
+}
+
+func (r *refreshingKV) noteWrite(err error) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err == nil {
+		r.fails = 0
+		return false
+	}
+	r.fails++
+	if !isReadOnly(err) &amp;&amp; r.fails &lt; r.after {
+		return false
+	}
+	if r.building || time.Since(r.lastTry) &lt; r.minGap { // one attempt every 5 seconds
+		return false
+	}
+	r.building, r.lastTry = true, time.Now()
+	return true
+}
+
+func (r *refreshingKV) rebuild() {
+	fresh, err := r.build()
+	r.mu.Lock()
+	r.building = false
+	if err != nil { // keep the former client when a new one cannot be built
+		r.mu.Unlock()
+		return
+	}
+	old := r.cur
+	r.cur, r.fails = fresh, 0
+	r.mu.Unlock()
+	old.Close()
+}</code></pre></div>
+<p>The failover behavior of ElastiCache is described in the <a href="https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/AutoFailover.html" target="_blank" rel="noopener">documentation</a>.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s7"><header class="sec-head"><p class="eyebrow">06</p><h2>Order of adoption and fitting use cases</h2><p class="lede">The transfer cost fell most on the service segment, so the fitting order is Istio locality first and the entry segment after checking the DNS query path and the failover time.</p></header><div class="prose">
+<p>It is worth applying for both cost and latency. All four are setting changes, and the only new component needed is about the DNS cache on every node. For a service that takes 1,000 requests per second, the monthly transfer cost at the unit prices of Table 4 goes from 554 USD down to about 2 USD. This is an estimate based on a 4 KiB response and two service hops.</p>
+<p>Apply it starting from the segment where the most goes away. Put outlier detection in the Istio DestinationRules first, then the GLIDE read strategy and the handling that builds a new client. Apply the entry segment after checking the DNS query path of the Pods and placing two or more gateways per AZ.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Use case</th><th>Setting to apply</th><th>Condition</th></tr>
+</thead>
+<tbody>
+<tr><td>Microservices with several call hops</td><td>Outlier detection added to the DestinationRule</td><td>A number of Pods in each AZ that fits the load of that AZ</td></tr>
+<tr><td>Entry point behind an internal NLB</td><td>Zonal alias records with Region and Global records, NLB cross-zone off</td><td>A path where a Pod's DNS query reaches VPC Resolver in its own AZ, two or more gateways per AZ</td></tr>
+<tr><td>Entry point whose target is one NLB</td><td>The NLB's <code>availability_zone_affinity</code> setting</td><td>When the fallback steps do not have to be set by hand</td></tr>
+<tr><td>Clients in an AZ without the service</td><td>The Region record answers with the addresses of the AZs that have the service</td><td>This traffic crosses AZs in every configuration</td></tr>
+<tr><td>Read-heavy cache</td><td><code>AzAffinityReplicaAndPrimary</code> in GLIDE</td><td>A Valkey node in every AZ, handling that builds a new client after a primary replacement</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 6.</b> Use cases and conditions confirmed in this test</p>
+<p>There are cases it does not fit. A write-heavy cache has its primary in only one AZ, so the read strategy removes little. Applying locality to a service whose capacity differs by AZ piles load onto the AZ with less capacity. According to the Route 53 documentation, a query that does not go through VPC Resolver gets only the Global record, so the zonal records do not answer clients that come from the internet.</p>
+
+<p>This test had only one node per AZ and could not create a real AZ failure. The latency on a cluster with several nodes and the behavior when a whole AZ does not respond have to be checked first-hand before adoption.</p>
+<details class="more"><summary><span>Operations: metrics to check after adoption</span></summary><div class="more-body prose">
+<p>The metrics to watch in operation differ by segment. On the entry segment, watch the zonal <code>HealthyHostCount</code> of the NLB and the AZ distribution of the DNS answers the clients get. On the service segment watch the number of Pods Envoy has taken out of the targets, and on the cache segment the number of reads per Valkey node. Check the cost with the usage type <code>DataTransfer-Regional-Bytes</code> in the cost report.</p>
+</div></details>
+<details class="more"><summary><span>Calculation: estimate of the monthly transfer cost</span></summary><div class="more-body prose">
+<p>The monthly transfer cost is the cost per 1 million requests of Table 4 multiplied by the number of requests in a month. A month is counted as 30 days.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>Requests per month   1,000/s x 86,400 s x 30 days = 2,592,000,000 (2,592 x 1 million)
+Baseline             2,592 x 0.2139 USD = 554.4 USD
+All four applied     2,592 x 0.0009 USD = 2.3 USD</code></pre></div>
+<p>The data per request is the value of the test request with a 4 KiB response and a 1 KiB Valkey value. Traffic from clients in an AZ without the service and traffic that leaves the cluster are not included.</p>
+</div></details>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://aws.amazon.com/about-aws/whats-new/2026/11/route-53-affinity-routing/" target="_blank" rel="noopener">Amazon Route 53 now supports Availability Zone (AZ) affinity routing</a></td><td class="nowrap"><span class="l-ko">What's New</span><span class="l-en">What's New</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/routing-policy-azaffinity.html" target="_blank" rel="noopener">AZ-affinity routing (Amazon Route 53 Developer Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/health-checks-creating-values.html" target="_blank" rel="noopener">Values that you specify when you create or update health checks (Amazon Route 53 Developer Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-determining-health-of-endpoints.html" target="_blank" rel="noopener">How Amazon Route 53 determines whether a health check is healthy (Amazon Route 53 Developer Guide)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/network-load-balancers.html" target="_blank" rel="noopener">Network Load Balancers (Elastic Load Balancing)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://docs.aws.amazon.com/cur/latest/userguide/cur-data-transfers-charges.html" target="_blank" rel="noopener">Understanding data transfer charges (AWS Data Exports)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/AutoFailover.html" target="_blank" rel="noopener">Minimizing downtime in ElastiCache by using Multi-AZ with Valkey and Redis OSS</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://istio.io/latest/docs/tasks/traffic-management/locality-load-balancing/" target="_blank" rel="noopener">Locality Load Balancing (Istio)</a></td><td class="nowrap"><span class="l-ko">Istio 문서</span><span class="l-en">Istio docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://valkey.io/blog/az-affinity-strategy/" target="_blank" rel="noopener">Reducing application latency and lowering Cloud bill by setting up your client library (Valkey)</a></td><td class="nowrap"><span class="l-ko">Valkey 블로그</span><span class="l-en">Valkey blog</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://glide.valkey.io/how-to/connections/read-strategy" target="_blank" rel="noopener">Read Strategy (Valkey GLIDE)</a></td><td class="nowrap"><span class="l-ko">GLIDE 문서</span><span class="l-en">GLIDE docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/guide/service/annotations/" target="_blank" rel="noopener">Service annotations (AWS Load Balancer Controller)</a></td><td class="nowrap"><span class="l-ko">GitHub 문서</span><span class="l-en">GitHub docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-12"><td class="num"><b>12</b></td><td class="t"><a href="https://kubernetes.io/docs/reference/networking/virtual-ips/#traffic-distribution" target="_blank" rel="noopener">Virtual IPs and Service Proxies: Traffic distribution (Kubernetes)</a></td><td class="nowrap"><span class="l-ko">Kubernetes 문서</span><span class="l-en">Kubernetes docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-13"><td class="num"><b>13</b></td><td class="t"><a href="https://kubernetes.io/docs/tasks/administer-cluster/nodelocaldns/" target="_blank" rel="noopener">Using NodeLocal DNSCache in Kubernetes Clusters</a></td><td class="nowrap"><span class="l-ko">Kubernetes 문서</span><span class="l-en">Kubernetes docs</span></td><td class="nowrap num">2026-12-06</td></tr>
+<tr id="src-14"><td class="num"><b>14</b></td><td class="t"><a href="https://whchoi98.github.io/docs/techblog/networking/aws-networking-dto-dp-02/" target="_blank" rel="noopener">AWS 네트워크 데이터 전송 및 처리 요금, 아키텍처로 이해하기 [2부: 리전 안의 트래픽]</a></td><td class="nowrap"><span class="l-ko">이 블로그의 글</span><span class="l-en">Post on this blog</span></td><td class="nowrap num">2026-12-06</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">이 글의 수치는 2026년 12월 6일(한국 시간) 한 계정의 서울 리전(ap-northeast-2)에서 직접 테스트한 결과입니다. Amazon EKS 1.37, Istio 1.30.9(sidecar 방식), ElastiCache for Valkey 9.1(cache.t4g.small 노드 3개), Valkey GLIDE Go v2.6.1을 사용했습니다. 노드는 m8g.large 네 대입니다.</span><span class="l-en">The figures in this post come from my own test in one account in the Seoul Region (ap-northeast-2) on December 6, 2026 (Korea time), with Amazon EKS 1.37, Istio 1.30.9 (sidecar mode), ElastiCache for Valkey 9.1 (three cache.t4g.small nodes) and Valkey GLIDE Go v2.6.1 on four m8g.large nodes.</span></p>
+<p><span class="l-ko">클라이언트는 AZ마다 초당 50건(failover 테스트는 20건)을 보냈고 응답은 4KiB, Valkey 값은 1KiB입니다. 구성마다 한 번 실행했습니다. 노드를 AZ마다 한 대만 두었으므로 같은 AZ의 Pod는 같은 노드에 있었고 지연 시간의 감소에는 같은 노드 안에서 통신한 효과가 들어 있습니다.</span><span class="l-en">The clients sent 50 requests per second per AZ (20 in the failover tests), with 4 KiB responses and 1 KiB Valkey values. Each configuration ran once. There was one node per AZ, so Pods in the same AZ were on the same node and the lower latency includes the effect of talking inside one node.</span></p>
+<p><span class="l-ko">AZ를 넘는 전송량은 VPC Flow Logs로 집계했습니다. 비용은 2026년 12월 6일에 조회한 서울 리전의 공시 가격(GB당 0.01 USD)으로 환산한 추정값이고 NLB 쪽에도 요금이 부과되는지는 확인하지 못해 인스턴스 쪽만 계산했습니다.</span><span class="l-en">The data that crossed AZs was summed from VPC Flow Logs. The cost is an estimate at the list price of the Seoul Region looked up on December 6, 2026 (0.01 USD per GB); I could not confirm whether the NLB side is charged as well, so only the instance side is counted.</span></p>
+<p><span class="l-ko">failover는 Pod 수를 0으로 줄이거나 ElastiCache API를 호출해 만들었으므로 실제 AZ 장애와는 다릅니다. 본문의 시각은 UTC이고 계정 ID, 주소, 리소스 이름은 예시 값으로 바꿨습니다.</span><span class="l-en">The failovers were made by scaling Pods to zero or by calling the ElastiCache API, which is not the same as a real AZ failure. Times in the post are UTC, and account IDs, addresses and resource names are replaced with example values.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  /* 접는 상자: 인쇄할 때는 모두 펼친다 */
+  window.addEventListener('beforeprint',function(){var ds=document.querySelectorAll('details.more');for(var i=0;i<ds.length;i++){ds[i].setAttribute('open','')}});
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
