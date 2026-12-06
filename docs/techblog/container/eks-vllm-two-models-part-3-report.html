@@ -226,11 +226,11 @@ html[data-lang="en"] .l-ko{display:none!important}
 <section class="sec" id="ko-s1"><header class="sec-head"><h2>두 모델이 답하는 로그인 페이지까지 10개 단계</h2></header><div class="prose">
 <p>0단계에서 8단계까지 마치면 로그인 페이지에서 요청을 보내고 두 모델의 답을 토큰 단위로 받습니다. 요청은 Amazon CloudFront, 내부 Application Load Balancer(ALB), BFF(Backend for Frontend), 게이트웨이를 차례로 지납니다. 그 끝에 GPU 노드의 vLLM 파드가 있습니다. BFF는 로그인 토큰을 검증하고 요청을 어느 모델로 보낼지 정하는 앱입니다.</p>
 <p>그림 1은 완성된 환경의 구성 요소마다 그것을 만드는 단계의 번호를 붙인 구조도입니다. 아래쪽 카드 10개가 이 글에서 따라갈 단계입니다.</p>
-<figure class="fig"><div class="canvas wide"><img src="eks-vllm-two-models-part-3-assets/fig01-build-map.png" alt="완성된 환경의 구조도에 구성 요소를 만든 단계의 번호를 붙인 그림. 요청 경로의 CloudFront, 내부 ALB, BFF, Cognito, S3 페이지는 7단계, 게이트웨이는 4단계, Decider 12B는 5단계, 깨우기 API는 6단계, GPU 노드의 Gemma 4 31B와 Qwen3.8-27B, compile 캐시는 3단계, S3 모델 버킷과 Pod Identity, Karpenter NodePool은 1단계, 모델 적재 Job은 2단계, AMP는 8단계에 만들고 아래쪽에 0단계에서 9단계의 이름과 도구를 카드로 정리했다." width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 구축 단계와 아키텍처. 원 안의 번호는 그 구성 요소를 만든 단계이고 파란 글자는 사용한 도구입니다. 웹 검색은 8단계 뒤에 BFF의 도구로 더해 +로 표시했습니다.</figcaption></figure>
+<figure class="fig"><div class="canvas wide"><img src="eks-vllm-two-models-part-3-assets/fig01-build-map.png" alt="완성된 환경의 구조도에 구성 요소를 만든 단계의 번호를 붙인 그림. 요청 경로의 CloudFront, 내부 ALB, BFF, Cognito, S3 페이지는 7단계, 게이트웨이는 4단계, Decider 12B는 5단계, 깨우기 API는 6단계, GPU 노드의 Gemma 4 31B와 Qwen3.8-27B, compile 캐시는 3단계, S3 모델 버킷과 EKS Pod Identity, Karpenter NodePool은 1단계, Public 서브넷에서 NAT 게이트웨이를 거치지 않고 받는 모델 적재 Job은 2단계, AMP는 8단계에 만들고 아래쪽에 0단계에서 9단계의 이름과 도구를 카드로 정리했다." width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 구축 단계와 아키텍처. 원 안의 번호는 그 구성 요소를 만든 단계이고 파란 글자는 사용한 도구입니다. 웹 검색은 8단계 뒤에 BFF의 도구로 더해 +로 표시했습니다.</figcaption></figure>
 <p>이 글은 시리즈 "OpenWeight on AWS GPU(OW on GPU)"의 3부입니다. 이 시리즈는 오픈 웨이트 모델을 AWS의 GPU 인스턴스에서 직접 서빙하는 방법을 다룹니다. 예제 환경은 Amazon Elastic Kubernetes Service(Amazon EKS)에서 오픈 소스 추론 엔진 vLLM으로 Gemma 4 31B와 Qwen3.8-27B를 함께 서빙합니다. <a href="https://whchoi98.github.io/docs/techblog/container/eks-vllm-two-models-part-1/" target="_blank" rel="noopener">1부</a>는 API 호출 한 건이 지나는 8개 단계를 따라갔습니다. <a href="https://whchoi98.github.io/docs/techblog/container/eks-vllm-two-models-part-2/" target="_blank" rel="noopener">2부</a>는 두 모델을 서빙하는 구조와 Amazon EKS 최적화를 설명했습니다.</p>
 <p>3부는 이 환경을 처음부터 만드는 순서입니다. VPC를 만드는 것에서 시작해 로그인한 브라우저에 두 모델의 답이 스트리밍될 때까지를 10개 단계(0단계에서 9단계)로 나눴습니다. 본문에는 단계마다 만드는 것과 주요 측정값을 적고 명령, 확인 항목, 막히기 쉬운 곳은 그 단계의 펼쳐 보는 상자에 같은 순서로 넣었습니다. 코드와 매니페스트는 공개 저장소 <a href="https://github.com/whchoi98/ow-on-gpu" target="_blank" rel="noopener">ow-on-gpu</a>에 있으므로 저장소를 열어 두고 읽는 것을 권합니다. 이 글은 Kubernetes와 AWS의 기본 개념(파드, Deployment, VPC, IAM)을 알고 LLM 서빙 환경을 처음 구축하는 엔지니어를 대상으로 합니다.</p>
 <details class="more"><summary><span>측정한 날짜와 완성된 환경의 노드 9대</span></summary><div class="more-body prose">
-<p>본문의 값은 2026년 11월 14일과 15일에 서울 리전(ap-northeast-2)에서 측정했고 측정 횟수는 표에 적었습니다. 5단계 Strands Decider 12B의 값은 2026년 11월 24일에 측정했습니다.</p>
+<p>본문의 값은 2026년 11월 14일과 15일에 서울 리전(ap-northeast-2)에서 측정했고 측정 횟수는 표에 적었습니다. 5단계 Strands Decider 12B의 값은 2026년 11월 24일에 측정했습니다. 2단계의 재실행과 3단계의 KV 캐시 고정은 2026년 12월 5일에 확인했습니다.</p>
 <p>모든 구성 요소가 실행 중일 때 클러스터의 노드는 9대입니다.</p>
 <div class="scroll"><table>
 <thead>
@@ -244,7 +244,7 @@ html[data-lang="en"] .l-ko{display:none!important}
 <tr><td>decider</td><td>g6e.xlarge (NVIDIA L40S 1장)</td><td class="num">1</td><td>Strands Decider 12B</td></tr>
 </tbody>
 </table></div>
-<p class="cap">완성된 환경의 노드 9대(2026년 11월 26일 확인). addons를 뺀 노드는 Karpenter가 NodePool의 조건에 맞춰 만듭니다.</p>
+<p class="cap">완성된 환경의 노드 9대(2026년 11월 26일 확인). addons를 뺀 노드는 Karpenter가 NodePool의 조건에 맞춰 만듭니다. 적재 Job의 노드는 Job을 실행할 때만 떠 있어 이 수에 넣지 않았습니다.</p>
 </div></details>
 </div></section>
 
@@ -257,7 +257,7 @@ html[data-lang="en"] .l-ko{display:none!important}
 <tbody>
 <tr><td>0</td><td>버전 조합, 체크포인트, 할당량 확인 (리소스 없음)</td><td>AWS CLI</td><td>-</td></tr>
 <tr><td>1</td><td>VPC, EKS, Karpenter, 모델 버킷, NodePool</td><td>AWS CDK, Terraform, kubectl</td><td><code>infra/cdk-vpc</code>, <code>infra/terraform</code>, <code>k8s/base</code></td></tr>
-<tr><td>2</td><td>Amazon S3에 모델 3종 적재</td><td>kubectl (Job)</td><td><code>jobs/model-sync</code></td></tr>
+<tr><td>2</td><td>Amazon S3에 모델 3종 적재</td><td>kubectl (Job)</td><td><code>k8s/model-sync</code>, <code>jobs/model-sync</code></td></tr>
 <tr><td>3</td><td>vLLM 파드 2개, compile 캐시 게시</td><td>kubectl</td><td><code>k8s/gemma</code>, <code>k8s/qwen</code>, <code>jobs/cache-publish</code></td></tr>
 <tr><td>4</td><td>게이트웨이 계층</td><td>Helm, kubectl</td><td><code>k8s/gateway</code></td></tr>
 <tr><td>5</td><td>Strands Decider 12B</td><td>Terraform, Docker, kubectl</td><td><code>k8s/decider</code>, <code>infra/terraform</code></td></tr>
@@ -344,7 +344,7 @@ bash tests/run-all.sh</code></pre></div>
 </ul>
 </div></details>
 <h3>1단계 네트워크와 EKS 기반</h3>
-<p>VPC는 AWS CDK 스택 <code>EksVpcStack</code>으로 만듭니다. 대역은 10.200.0.0/16이고 4개 AZ에 Public, Private, Isolated 서브넷을 두며 워크로드는 Private 서브넷에서 실행합니다. Terraform은 이 VPC를 조회해 EKS 1.37 클러스터, 애드온, Karpenter, AWS Load Balancer Controller, 모델 버킷, IAM 역할을 만듭니다. <code>k8s/base</code>는 네임스페이스, NodePool 4개(gemma-od, qwen-od, decider, system), EC2NodeClass, NVIDIA device plugin을 적용합니다.</p>
+<p>VPC는 AWS CDK 스택 <code>EksVpcStack</code>으로 만듭니다. 대역은 10.200.0.0/16이고 4개 AZ에 Public, Private, Isolated 서브넷을 두며 워크로드는 Private 서브넷에서 실행합니다. 2단계의 적재 Job만 Public 서브넷의 노드에서 실행합니다. Terraform은 이 VPC를 조회해 EKS 1.37 클러스터, 애드온, Karpenter, AWS Load Balancer Controller, 모델 버킷, IAM 역할을 만듭니다. <code>k8s/base</code>는 네임스페이스, NodePool 4개(gemma-od, qwen-od, decider, system), EC2NodeClass, NVIDIA device plugin을 적용합니다.</p>
 <details class="more"><summary><span>1단계: 적용 명령, 확인 항목, 막히기 쉬운 곳</span></summary><div class="more-body prose">
 <p>VPC, Amazon EKS, 클러스터의 기본 리소스를 차례로 적용하는 명령입니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>(cd infra/cdk-vpc &amp;&amp; npx cdk deploy)
@@ -376,21 +376,23 @@ kubectl apply -k k8s/base</code></pre></div>
 </div></details>
 <h3>2단계 모델 적재</h3>
 <p>적재 Job이 Hugging Face의 저장소 3개를 Amazon S3의 모델 버킷에 올립니다. Gemma 4 31B, Qwen3.8-27B, 5단계에서 배포할 Strands Decider 12B입니다. Decider 12B의 체크포인트는 가중치를 모두 담고 있어 기반 모델을 따로 올리지 않습니다. Job은 한 번만 실행하고 그 뒤로 서빙 파드는 Amazon S3에서만 읽습니다. 파일을 받는 대로 <code>s5cmd pipe</code>로 올려 가중치를 로컬 디스크에 쌓지 않습니다. 파일은 8개를 동시에 처리합니다.</p>
+<p>Job은 전용 NodePool <code>model-sync</code>가 Public 서브넷에 띄우는 8 vCPU 노드 한 대에서 실행하고 이 노드에는 퍼블릭 IP를 할당합니다. Hugging Face에서 받는 트래픽이 NAT 게이트웨이를 지나지 않으므로 받은 양에 따라 부과되는 데이터 처리 요금이 없습니다. 이 구성을 고른 이유와 퍼블릭 IP에 둔 제한은 <a href="https://whchoi98.github.io/docs/techblog/container/eks-vllm-two-models-part-2/" target="_blank" rel="noopener">2부</a>에 있습니다. 2026년 12월 5일의 재실행은 이미 올라간 객체를 모두 건너뛰어 이 경로로 실제 전송한 값은 아직 없습니다.</p>
 <div class="scroll"><table>
 <thead>
-<tr><th>확인할 것</th><th>첫 적재 (2026년 11월 14일)</th><th>Decider 12B 추가 (2026년 11월 24일)</th></tr>
+<tr><th>확인할 것</th><th>첫 적재 (2026년 11월 14일)</th><th>Decider 12B 추가 (2026년 11월 24일)</th><th>전용 노드에서 재실행 (2026년 12월 5일)</th></tr>
 </thead>
 <tbody>
-<tr><td>Job 로그의 <code>verified</code> 줄</td><td>객체 수와 크기가 기대값과 일치</td><td>객체 수와 크기가 기대값과 일치</td></tr>
-<tr><td>Job 로그의 <code>summary</code> 줄</td><td>객체 73개, 74.90GB</td><td>객체 13개, 23.97GB. 이미 있는 32개는 건너뜀</td></tr>
-<tr><td>전송과 검증에 걸린 시간</td><td>491.4초</td><td>314.9초</td></tr>
-<tr><td>Job 시작부터 완료까지</td><td>9분 8초</td><td>6분 35초</td></tr>
+<tr><td>Job 로그의 <code>verified</code> 줄</td><td>객체 수와 크기가 기대값과 일치</td><td>객체 수와 크기가 기대값과 일치</td><td>객체 수와 크기가 기대값과 일치</td></tr>
+<tr><td>Job 로그의 <code>summary</code> 줄</td><td>객체 73개, 74.90GB</td><td>객체 13개, 23.97GB. 이미 있는 32개는 건너뜀</td><td>전송 0개. 이미 있는 45개는 건너뜀</td></tr>
+<tr><td>전송과 검증에 걸린 시간</td><td>491.4초</td><td>314.9초</td><td>0.4초</td></tr>
+<tr><td>Job 시작부터 완료까지</td><td>9분 8초</td><td>6분 35초</td><td>70초</td></tr>
 </tbody>
 </table></div>
-<p class="cap"><b>표 2.</b> 2단계의 확인 항목과 측정한 값(1회씩). 첫 적재의 값에는 당시 사용하던 Decider v1과 그 기반 모델이 들어 있습니다. 지금의 저장소 3개를 합치면 객체 45개, 94.07GB입니다.</p>
+<p class="cap"><b>표 2.</b> 2단계의 확인 항목과 측정한 값(1회씩). 첫 적재의 값에는 당시 사용하던 Decider v1과 그 기반 모델이 들어 있습니다. 지금의 저장소 3개를 합치면 객체 45개, 94.07GB입니다. 앞의 두 번은 Private 서브넷의 노드에서 NAT 게이트웨이를 거쳐 받았고 세 번째는 Public 서브넷의 전용 노드로 옮긴 뒤의 확인입니다.</p>
 <details class="more"><summary><span>2단계: 적재 명령과 막히기 쉬운 곳</span></summary><div class="more-body prose">
-<p>적재 Job을 적용하고 완료를 기다리는 명령입니다.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>kubectl apply -k jobs/model-sync
+<p>전용 NodePool과 적재 Job을 적용하고 완료를 기다리는 명령입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>kubectl apply -k k8s/model-sync
+kubectl apply -k jobs/model-sync
 kubectl -n model-jobs logs -f job/model-sync
 kubectl -n model-jobs wait --for=condition=complete job/model-sync --timeout=60m</code></pre></div>
 <p>막히기 쉬운 곳입니다.</p>
@@ -398,6 +400,7 @@ kubectl -n model-jobs wait --for=condition=complete job/model-sync --timeout=60m
 <li><code>jobs/model-sync/params.env</code>의 <code>BUCKET</code>은 Terraform 출력 <code>model_bucket</code>과 같아야 합니다.</li>
 <li>다시 실행하려면 <code>kubectl -n model-jobs delete job model-sync</code>로 Job을 지우고 적용합니다. Job의 파드 템플릿은 바꿀 수 없기 때문입니다. Job을 지우면 로그도 사라지므로 먼저 저장합니다.</li>
 <li>저장소는 리비전 해시로 고정했습니다. Job은 받으면서 계산한 해시를 Hugging Face가 알려 준 값과 비교합니다. 끝나면 S3의 객체 목록을 기대값과 비교하고 다르면 실패합니다.</li>
+<li><code>model-sync</code> NodePool의 노드는 Job이 끝나 비면 5분 뒤 Karpenter가 회수합니다. 2026년 12월 5일의 재실행 뒤에 노드가 없어진 것을 확인했습니다.</li>
 </ul>
 </div></details>
 </div></section>
@@ -412,7 +415,7 @@ kubectl -n model-jobs wait --for=condition=complete job/model-sync --timeout=60m
 <tbody>
 <tr><td>가중치 로드</td><td>19.1초</td><td>34.3초</td></tr>
 <tr><td>가중치가 차지한 GPU 메모리</td><td>30.63GiB</td><td>34.39GiB</td></tr>
-<tr><td>KV 캐시</td><td>5.37GiB (34,052토큰)</td><td>2.46GiB (42,780토큰)</td></tr>
+<tr><td>KV 캐시</td><td>5.37GiB (34,052토큰). 2026년 12월 5일부터 7.15GiB (45,321토큰)로 고정</td><td>2.46GiB (42,780토큰)</td></tr>
 <tr><td>엔진 초기화</td><td>95.84초 (compile 캐시 없음)</td><td>57.85초 (compile 캐시 적중)</td></tr>
 <tr><td>게시한 compile 캐시</td><td>객체 522개, 90.8MB</td><td>객체 2,056개, 216.7MB</td></tr>
 </tbody>
@@ -429,7 +432,8 @@ kubectl apply -k jobs/cache-publish</code></pre></div>
 init engine (profile, create kv cache, warmup model) took 95.84 s (compilation: 61.03 s)</code></pre></div>
 <p>막히기 쉬운 곳입니다.</p>
 <ul>
-<li>플래그는 이미지 안에서 <code>vllm serve --help</code>로 확인한 뒤 사용합니다. v0.33.0 이미지에 이 구성의 플래그 14개가 모두 있었습니다.</li>
+<li>플래그는 이미지 안에서 <code>vllm serve --help</code>로 확인한 뒤 사용합니다. 2026년 11월 14일의 구성에 쓴 플래그 14개가 v0.33.0 이미지에 모두 있었습니다.</li>
+<li>Gemma 4 31B의 KV 캐시는 <code>--gpu-memory-utilization=0.90</code>에서 기동마다 달랐습니다. compile을 한 기동은 5.37GiB, compile 캐시를 복원한 기동은 7.15GiB였습니다. 2026년 12월 5일에 이 인자를 <code>--kv-cache-memory-bytes=7675576320</code>으로 바꿔 두 기동 모두 7.15GiB로 뜨게 했습니다. 저장소의 <code>k8s/gemma</code>는 이 값을 사용하고 값을 정한 과정은 <a href="https://whchoi98.github.io/docs/techblog/container/eks-vllm-two-models-part-2/" target="_blank" rel="noopener">2부</a>에 있습니다.</li>
 <li>Qwen3.8-27B는 <code>--gpu-memory-utilization</code> 0.85에서 엔진이 시작하지 못해 컨테이너가 다시 시작됐고 0.90에서 시작했습니다. 원인은 <a href="https://whchoi98.github.io/docs/techblog/container/eks-vllm-two-models-part-2/" target="_blank" rel="noopener">2부</a>에 있습니다. <code>--max-num-seqs</code>도 기본값 1024에서는 엔진이 시작하지 못해 32로 두었습니다.</li>
 <li>Qwen3.8-27B의 readinessProbe는 <code>/health</code>가 아닌 <code>/is_sleeping</code>을 확인하고 그 이유는 <a href="https://whchoi98.github.io/docs/techblog/container/eks-vllm-two-models-part-2/" target="_blank" rel="noopener">2부</a>에 있습니다.</li>
 <li>compile 캐시의 S3 prefix에는 vLLM 버전, 모델, 정밀도, GPU 아키텍처를 넣습니다. 구성이 하나라도 바뀌면 새 prefix로 게시합니다.</li>
@@ -658,11 +662,11 @@ kubectl -n app exec -i &lt;bff-pod&gt; -- python - &lt; bench/bff/lang_check_in_
 <section class="sec" id="en-s1"><header class="sec-head"><h2>Ten steps to a signed-in page answered by two models</h2></header><div class="prose">
 <p>After steps 0 to 8 you send a request from a sign-in page and receive the answers of two models token by token. The request passes Amazon CloudFront, an internal Application Load Balancer (ALB), the BFF (Backend for Frontend) and the gateway in that order. The vLLM pods on the GPU nodes are at the end. The BFF is the app that verifies the sign-in token and decides which model a request goes to.</p>
 <p>Figure 1 is the architecture of the finished environment with the number of the step that builds each component. The ten cards at the bottom are the steps this post follows.</p>
-<figure class="fig"><div class="canvas wide"><img src="eks-vllm-two-models-part-3-assets/fig01-build-map-en.png" alt="The architecture of the finished environment with the build step on each component. On the request path CloudFront, the internal ALB, the BFF, Cognito and the S3 pages come from step 7, the gateway from step 4, Decider 12B from step 5 and the wake API from step 6. Gemma 4 31B, Qwen3.8-27B and the compile cache on the GPU nodes come from step 3, the S3 model bucket, Pod Identity and the Karpenter NodePools from step 1, the model sync Job from step 2 and AMP from step 8. Cards at the bottom list steps 0 to 9 with their names and tools." width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Build steps on the architecture. The number in a circle is the step that built the component and the blue text is the tool used. Web search was added to the BFF as a tool after step 8 and is marked with a plus sign.</figcaption></figure>
+<figure class="fig"><div class="canvas wide"><img src="eks-vllm-two-models-part-3-assets/fig01-build-map-en.png" alt="The architecture of the finished environment with the build step on each component. On the request path CloudFront, the internal ALB, the BFF, Cognito and the S3 pages come from step 7, the gateway from step 4, Decider 12B from step 5 and the wake API from step 6. Gemma 4 31B, Qwen3.8-27B and the compile cache on the GPU nodes come from step 3, the S3 model bucket, EKS Pod Identity and the Karpenter NodePools from step 1, the model sync Job, which downloads in a public subnet without passing through a NAT gateway, from step 2 and AMP from step 8. Cards at the bottom list steps 0 to 9 with their names and tools." width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Build steps on the architecture. The number in a circle is the step that built the component and the blue text is the tool used. Web search was added to the BFF as a tool after step 8 and is marked with a plus sign.</figcaption></figure>
 <p>This post is Part 3 of the series "OpenWeight on AWS GPU (OW on GPU)". The series covers how to serve open-weight models yourself on AWS GPU instances. The example environment serves Gemma 4 31B and Qwen3.8-27B together with vLLM, an open source inference engine, on Amazon Elastic Kubernetes Service (Amazon EKS). <a href="https://whchoi98.github.io/docs/techblog/container/eks-vllm-two-models-part-1/" target="_blank" rel="noopener">Part 1</a> followed the eight stages one API call goes through. <a href="https://whchoi98.github.io/docs/techblog/container/eks-vllm-two-models-part-2/" target="_blank" rel="noopener">Part 2</a> explained the architecture for serving two models and the Amazon EKS optimizations.</p>
 <p>Part 3 is the order in which to build this environment from the start. It runs from creating the VPC to the moment the answers of two models stream into a signed-in browser, split into ten steps (step 0 to step 9). The text of each step says what it creates and gives its main measured values, and its commands, its checks and where it tends to go wrong are in a box you open under that step, always in the same order. The code and manifests are in the public repository <a href="https://github.com/whchoi98/ow-on-gpu" target="_blank" rel="noopener">ow-on-gpu</a>, so it helps to read with the repository open. The post is written for engineers who know the basics of Kubernetes and AWS (pods, Deployments, VPC, IAM) and are building an LLM serving environment for the first time.</p>
 <details class="more"><summary><span>When the values were measured, and the 9 nodes of the finished environment</span></summary><div class="more-body prose">
-<p>The values were measured on November 14 and 15, 2026, in the Seoul Region (ap-northeast-2), and the tables give the number of runs. The values for Strands Decider 12B in step 5 were measured on November 24, 2026.</p>
+<p>The values were measured on November 14 and 15, 2026, in the Seoul Region (ap-northeast-2), and the tables give the number of runs. The values for Strands Decider 12B in step 5 were measured on November 24, 2026. The rerun of step 2 and the fixed KV cache of step 3 were checked on December 5, 2026.</p>
 <p>With every component running, the cluster has 9 nodes.</p>
 <div class="scroll"><table>
 <thead>
@@ -676,7 +680,7 @@ kubectl -n app exec -i &lt;bff-pod&gt; -- python - &lt; bench/bff/lang_check_in_
 <tr><td>decider</td><td>g6e.xlarge (1 NVIDIA L40S)</td><td class="num">1</td><td>Strands Decider 12B</td></tr>
 </tbody>
 </table></div>
-<p class="cap">The 9 nodes of the finished environment (checked November 26, 2026). Except for addons, Karpenter creates the nodes to match the NodePools.</p>
+<p class="cap">The 9 nodes of the finished environment (checked November 26, 2026). Except for addons, Karpenter creates the nodes to match the NodePools. The node of the sync Job exists only while the Job runs, so it is not counted here.</p>
 </div></details>
 </div></section>
 
@@ -689,7 +693,7 @@ kubectl -n app exec -i &lt;bff-pod&gt; -- python - &lt; bench/bff/lang_check_in_
 <tbody>
 <tr><td>0</td><td>Checks of the version matrix, checkpoints and quotas (no resources)</td><td>AWS CLI</td><td>-</td></tr>
 <tr><td>1</td><td>VPC, EKS, Karpenter, model bucket, NodePools</td><td>AWS CDK, Terraform, kubectl</td><td><code>infra/cdk-vpc</code>, <code>infra/terraform</code>, <code>k8s/base</code></td></tr>
-<tr><td>2</td><td>Three models loaded into Amazon S3</td><td>kubectl (Job)</td><td><code>jobs/model-sync</code></td></tr>
+<tr><td>2</td><td>Three models loaded into Amazon S3</td><td>kubectl (Job)</td><td><code>k8s/model-sync</code>, <code>jobs/model-sync</code></td></tr>
 <tr><td>3</td><td>Two vLLM pods, compile cache publish</td><td>kubectl</td><td><code>k8s/gemma</code>, <code>k8s/qwen</code>, <code>jobs/cache-publish</code></td></tr>
 <tr><td>4</td><td>The gateway layer</td><td>Helm, kubectl</td><td><code>k8s/gateway</code></td></tr>
 <tr><td>5</td><td>Strands Decider 12B</td><td>Terraform, Docker, kubectl</td><td><code>k8s/decider</code>, <code>infra/terraform</code></td></tr>
@@ -776,7 +780,7 @@ bash tests/run-all.sh</code></pre></div>
 </ul>
 </div></details>
 <h3>Step 1: Network and EKS base</h3>
-<p>The VPC comes from the AWS CDK stack <code>EksVpcStack</code>. Its range is 10.200.0.0/16, it has public, private and isolated subnets in four AZs, and workloads run in the private subnets. Terraform looks up this VPC and creates the EKS 1.37 cluster, the add-ons, Karpenter, the AWS Load Balancer Controller, the model bucket and the IAM roles. <code>k8s/base</code> applies the namespaces, four NodePools (gemma-od, qwen-od, decider, system), the EC2NodeClass and the NVIDIA device plugin.</p>
+<p>The VPC comes from the AWS CDK stack <code>EksVpcStack</code>. Its range is 10.200.0.0/16, it has public, private and isolated subnets in four AZs, and workloads run in the private subnets. Only the sync Job of step 2 runs on a node in a public subnet. Terraform looks up this VPC and creates the EKS 1.37 cluster, the add-ons, Karpenter, the AWS Load Balancer Controller, the model bucket and the IAM roles. <code>k8s/base</code> applies the namespaces, four NodePools (gemma-od, qwen-od, decider, system), the EC2NodeClass and the NVIDIA device plugin.</p>
 <details class="more"><summary><span>Step 1: the apply commands, the checks, where it tends to go wrong</span></summary><div class="more-body prose">
 <p>The commands that apply the VPC, Amazon EKS and the base resources of the cluster in order.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>(cd infra/cdk-vpc &amp;&amp; npx cdk deploy)
@@ -808,21 +812,23 @@ kubectl apply -k k8s/base</code></pre></div>
 </div></details>
 <h3>Step 2: Model sync</h3>
 <p>A sync Job loads three Hugging Face repositories into the model bucket in Amazon S3. They are Gemma 4 31B, Qwen3.8-27B and Strands Decider 12B, which step 5 deploys. The Decider 12B checkpoint holds the full weights, so no separate base model is loaded. The Job runs once, and after that the serving pods read only from Amazon S3. It uploads each file with <code>s5cmd pipe</code> as it downloads, so weights are not staged on local disk. It handles 8 files at a time.</p>
+<p>The Job runs on the one 8-vCPU node that its own NodePool, <code>model-sync</code>, starts in a public subnet, and the node gets a public IP. The traffic from Hugging Face does not pass through a NAT gateway, so there is no data processing charge for the amount downloaded. <a href="https://whchoi98.github.io/docs/techblog/container/eks-vllm-two-models-part-2/" target="_blank" rel="noopener">Part 2</a> explains why this setup was chosen and the limits placed on the public IP. The rerun on December 5, 2026 skipped every object already in the bucket, so there is no measured transfer over this path yet.</p>
 <div class="scroll"><table>
 <thead>
-<tr><th>What to check</th><th>First sync (November 14, 2026)</th><th>Decider 12B added (November 24, 2026)</th></tr>
+<tr><th>What to check</th><th>First sync (November 14, 2026)</th><th>Decider 12B added (November 24, 2026)</th><th>Rerun on the dedicated node (December 5, 2026)</th></tr>
 </thead>
 <tbody>
-<tr><td>The <code>verified</code> lines in the Job log</td><td>Object counts and sizes match the expected values</td><td>Object counts and sizes match the expected values</td></tr>
-<tr><td>The <code>summary</code> line in the Job log</td><td>73 objects, 74.90 GB</td><td>13 objects, 23.97 GB. The 32 objects already there were skipped</td></tr>
-<tr><td>Time to transfer and verify</td><td>491.4 s</td><td>314.9 s</td></tr>
-<tr><td>From Job start to completion</td><td>9 min 8 s</td><td>6 min 35 s</td></tr>
+<tr><td>The <code>verified</code> lines in the Job log</td><td>Object counts and sizes match the expected values</td><td>Object counts and sizes match the expected values</td><td>Object counts and sizes match the expected values</td></tr>
+<tr><td>The <code>summary</code> line in the Job log</td><td>73 objects, 74.90 GB</td><td>13 objects, 23.97 GB. The 32 objects already there were skipped</td><td>0 transferred. The 45 objects already there were skipped</td></tr>
+<tr><td>Time to transfer and verify</td><td>491.4 s</td><td>314.9 s</td><td>0.4 s</td></tr>
+<tr><td>From Job start to completion</td><td>9 min 8 s</td><td>6 min 35 s</td><td>70 s</td></tr>
 </tbody>
 </table></div>
-<p class="cap"><b>Table 2.</b> Checks and measured values for step 2 (one run each). The first sync includes the Decider v1 in use then and its base model. The three repositories now add up to 45 objects, 94.07 GB.</p>
+<p class="cap"><b>Table 2.</b> Checks and measured values for step 2 (one run each). The first sync includes the Decider v1 in use then and its base model. The three repositories now add up to 45 objects, 94.07 GB. The first two runs downloaded through a NAT gateway on a node in a private subnet, and the third is the check after the move to the dedicated node in a public subnet.</p>
 <details class="more"><summary><span>Step 2: the sync commands and where it tends to go wrong</span></summary><div class="more-body prose">
-<p>The commands that apply the sync Job and wait for it to complete.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>kubectl apply -k jobs/model-sync
+<p>The commands that apply the dedicated NodePool and the sync Job and wait for the Job to complete.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>kubectl apply -k k8s/model-sync
+kubectl apply -k jobs/model-sync
 kubectl -n model-jobs logs -f job/model-sync
 kubectl -n model-jobs wait --for=condition=complete job/model-sync --timeout=60m</code></pre></div>
 <p>Where it tends to go wrong:</p>
@@ -830,6 +836,7 @@ kubectl -n model-jobs wait --for=condition=complete job/model-sync --timeout=60m
 <li><code>BUCKET</code> in <code>jobs/model-sync/params.env</code> must equal the Terraform output <code>model_bucket</code>.</li>
 <li>To run it again, delete the Job with <code>kubectl -n model-jobs delete job model-sync</code> and apply. The pod template of a Job cannot be changed. Deleting the Job also deletes its log, so save the log first.</li>
 <li>The repositories are pinned by revision hash. The Job compares the hashes it computes during download with the values from Hugging Face. At the end it compares the S3 object listing with the expected values and fails if they differ.</li>
+<li>Karpenter reclaims the node of the <code>model-sync</code> NodePool 5 minutes after the Job ends and the node is empty. After the rerun on December 5, 2026, I confirmed that the node was gone.</li>
 </ul>
 </div></details>
 </div></section>
@@ -844,7 +851,7 @@ kubectl -n model-jobs wait --for=condition=complete job/model-sync --timeout=60m
 <tbody>
 <tr><td>Weight load</td><td>19.1 s</td><td>34.3 s</td></tr>
 <tr><td>GPU memory taken by the weights</td><td>30.63 GiB</td><td>34.39 GiB</td></tr>
-<tr><td>KV cache</td><td>5.37 GiB (34,052 tokens)</td><td>2.46 GiB (42,780 tokens)</td></tr>
+<tr><td>KV cache</td><td>5.37 GiB (34,052 tokens). Fixed at 7.15 GiB (45,321 tokens) since December 5, 2026</td><td>2.46 GiB (42,780 tokens)</td></tr>
 <tr><td>Engine initialization</td><td>95.84 s (no compile cache)</td><td>57.85 s (compile cache hit)</td></tr>
 <tr><td>Compile cache published</td><td>522 objects, 90.8 MB</td><td>2,056 objects, 216.7 MB</td></tr>
 </tbody>
@@ -861,7 +868,8 @@ kubectl apply -k jobs/cache-publish</code></pre></div>
 init engine (profile, create kv cache, warmup model) took 95.84 s (compilation: 61.03 s)</code></pre></div>
 <p>Where it tends to go wrong:</p>
 <ul>
-<li>Check flags with <code>vllm serve --help</code> inside the image before using them. All 14 flags of this setup were present in the v0.33.0 image.</li>
+<li>Check flags with <code>vllm serve --help</code> inside the image before using them. All 14 flags used in the setup of November 14, 2026 were present in the v0.33.0 image.</li>
+<li>At <code>--gpu-memory-utilization=0.90</code> the KV cache of Gemma 4 31B differed from one startup to the next. It was 5.37 GiB in a startup that compiled and 7.15 GiB in a startup that restored the compile cache. On December 5, 2026, I changed this argument to <code>--kv-cache-memory-bytes=7675576320</code>, so both startups come up with 7.15 GiB. <code>k8s/gemma</code> in the repository uses this value, and <a href="https://whchoi98.github.io/docs/techblog/container/eks-vllm-two-models-part-2/" target="_blank" rel="noopener">Part 2</a> explains how it was chosen.</li>
 <li>At <code>--gpu-memory-utilization</code> 0.85 the Qwen3.8-27B engine failed to start and the container restarted, and it started at 0.90. The cause is in <a href="https://whchoi98.github.io/docs/techblog/container/eks-vllm-two-models-part-2/" target="_blank" rel="noopener">Part 2</a>. With the default <code>--max-num-seqs</code> of 1024 the engine also failed to start, so it is set to 32.</li>
 <li>The readinessProbe of Qwen3.8-27B checks <code>/is_sleeping</code>, not <code>/health</code>, and <a href="https://whchoi98.github.io/docs/techblog/container/eks-vllm-two-models-part-2/" target="_blank" rel="noopener">Part 2</a> explains why.</li>
 <li>The S3 prefix of the compile cache includes the vLLM version, the model, the precision and the GPU architecture. If any part of the setup changes, publish to a new prefix.</li>
@@ -1125,7 +1133,7 @@ kubectl -n app exec -i &lt;bff-pod&gt; -- python - &lt; bench/bff/lang_check_in_
 <ul>
 <li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
 </ul>
-<p><span class="l-ko">이 글의 값은 2026년 11월 14일과 15일에 서울 리전(ap-northeast-2)의 한 환경에서 측정했고 측정 횟수는 표마다 적었습니다. 금액은 2026년 11월 15일에 확인한 공개 단가를 바탕으로 한 시간당 세전 USD 추정치이고 최종 금액은 사용량과 요금 변경에 따라 달라집니다. 9단계(정리)는 실행하지 않은 계획입니다. 참고 자료의 링크는 2026년 11월 21일에 확인했습니다. 2026년 11월 26일에 Strands Decider를 v2의 12B 모델(g6e.xlarge)로 바꾼 내용으로 고쳤습니다. 5단계의 값은 11월 24일에 측정했고 Decider 노드의 가격은 11월 26일에 조회했습니다.</span><span class="l-en">The values in this post were measured on November 14 and 15, 2026, in one environment in the Seoul Region (ap-northeast-2), and the number of runs is given with each table. Amounts are pre-tax hourly USD estimates based on the public prices checked on November 15, 2026, and the final amount changes with usage and price changes. Step 9 (cleanup) is a plan that has not been run. The links in the references were checked on November 21, 2026. On November 26, 2026 the post was updated for the move to the Strands Decider v2 12B model (g6e.xlarge). The values of step 5 were measured on November 24, and the price of the Decider node was looked up on November 26.</span></p>
+<p><span class="l-ko">이 글의 값은 2026년 11월 14일과 15일에 서울 리전(ap-northeast-2)의 한 환경에서 측정했고 측정 횟수는 표마다 적었습니다. 금액은 2026년 11월 15일에 확인한 공개 단가를 바탕으로 한 시간당 세전 USD 추정치이고 최종 금액은 사용량과 요금 변경에 따라 달라집니다. 9단계(정리)는 실행하지 않은 계획입니다. 참고 자료의 링크는 2026년 11월 21일에 확인했습니다. 2026년 11월 26일에 Strands Decider를 v2의 12B 모델(g6e.xlarge)로 바꾼 내용으로 고쳤습니다. 5단계의 값은 11월 24일에 측정했고 Decider 노드의 가격은 11월 26일에 조회했습니다. 2026년 12월 6일에 2단계의 전용 NodePool과 3단계의 KV 캐시 고정을 더했고 이 내용은 12월 5일에 확인했습니다.</span><span class="l-en">The values in this post were measured on November 14 and 15, 2026, in one environment in the Seoul Region (ap-northeast-2), and the number of runs is given with each table. Amounts are pre-tax hourly USD estimates based on the public prices checked on November 15, 2026, and the final amount changes with usage and price changes. Step 9 (cleanup) is a plan that has not been run. The links in the references were checked on November 21, 2026. On November 26, 2026 the post was updated for the move to the Strands Decider v2 12B model (g6e.xlarge). The values of step 5 were measured on November 24, and the price of the Decider node was looked up on November 26. On December 6, 2026 the post was updated with the dedicated NodePool of step 2 and the fixed KV cache of step 3, both checked on December 5.</span></p>
 </footer>
 
 </div>
