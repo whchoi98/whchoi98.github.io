@@ -1,0 +1,1142 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ALB와 NLB 액세스 로그의 legacy 방식과 CloudWatch Logs 방식</title>
+<meta name="description" content="ALB와 NLB의 액세스 로그를 legacy 속성과 CloudWatch Logs 전송으로 함께 S3에 쌓아 비교했습니다. S3에만 쌓는다면 남는 기록은 같고 옮길 이유는 형식, 버킷 조건, 경로, 받는 곳의 수에서 생깁니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/networking/alb-nlb-access-logs-legacy-vs-cloudwatch-logs/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --good-bg:#e4f2ea; --warn-bg:#f7eedb; --bad-bg:#f8e5e3;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+/* 고지: 게시일 줄 아래에 한 줄을 통째로 쓴다. 옮겨 싣는 글에는 없다 */
+.meta-top .notice{flex-basis:100%}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:4px 0 0;font-size:17px;line-height:1.6;color:var(--ink)}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 언어 이름과 복사 버튼이 있는 상자 */
+.snippet{border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden;min-width:0}
+.snippet-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px 6px 14px;background:var(--soft);border-bottom:1px solid var(--line)}
+.snippet-bar .lang{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent}
+button.copy{font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);cursor:pointer}
+button.copy:hover{border-color:var(--accent);color:var(--accent)}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:var(--good);color:var(--good)}
+/* 접는 상자: 명령, 로그, 전체 결과처럼 따라 하거나 검증하려는 독자가 펼쳐 보는 내용 */
+details.more{border:1px solid var(--line);border-radius:10px;background:var(--surface);min-width:0}
+details.more>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;font-size:13.5px;font-weight:700;color:var(--ink);cursor:pointer;list-style:none;border-radius:10px}
+details.more>summary::-webkit-details-marker{display:none}
+details.more>summary::before{content:"";flex:none;width:6px;height:6px;margin-left:2px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s}
+details.more[open]>summary::before{transform:rotate(45deg)}
+details.more>summary::after{content:"펼치기";margin-left:auto;font-size:12px;font-weight:400;color:var(--muted);white-space:nowrap}
+details.more[open]>summary::after{content:"접기"}
+html[data-lang="en"] details.more>summary::after{content:"Show"}
+html[data-lang="en"] details.more[open]>summary::after{content:"Hide"}
+details.more>summary:hover{color:var(--accent)}
+details.more[open]>summary{background:var(--soft);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.more-body{padding:16px 16px 18px}
+.more-body>:first-child{margin-top:0}
+.prose>details.more{margin-top:20px}
+.prose>details.more+*{margin-top:20px}
+.prose>details.more+details.more{margin-top:8px}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;white-space:nowrap;line-height:1.6}
+.pill.good{background:var(--good-bg);color:var(--good)}
+.pill.warn{background:var(--warn-bg);color:var(--warn)}
+.pill.bad{background:var(--bad-bg);color:var(--bad)}
+.pill.info{background:var(--soft);color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy,details.more>summary::after{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  details.more{break-inside:auto}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-08</span><span class="l-en">Published 2026-12-08</span></span><span>Networking</span><span><span class="l-ko">읽는 시간 10분</span><span class="l-en">10 min read</span></span><span class="wide basis" data-storyline="compare" data-kind="feature"><span class="l-ko">직접 테스트: 서울 리전의 내부용 ALB와 NLB에 두 로깅 방식을 함께 활성화, 구성마다 1회 실행</span><span class="l-en">Tested first-hand: An internal ALB and NLB in the Seoul Region with both logging methods enabled, 1 run per configuration</span></span><span class="wide notice"><span class="l-ko">이 글은 AWS의 공식 입장과 무관하며 개인이 테스트한 환경과 결과입니다.</span><span class="l-en">This post does not represent the official position of AWS. It reports the environment and the results of the author's own tests.</span></span></div>
+<h1><span class="l-ko">ALB와 NLB 액세스 로그의 legacy 방식과 CloudWatch Logs 방식</span><span class="l-en">Legacy and CloudWatch Logs delivery of ALB and NLB access logs</span></h1>
+<p class="thesis"><span class="l-ko">ALB와 NLB의 CloudWatch Logs 방식 로깅은 로드 밸런서 속성 대신 CloudWatch Logs의 전송 리소스로 액세스 로그를 S3, CloudWatch Logs, Firehose에 보내는 기능입니다. S3에만 쌓는다면 legacy 방식을 유지해도 남는 기록은 같고 옮길 이유는 형식, 버킷의 리전과 암호화, 경로, 받는 곳의 수에서 생깁니다. 서울 리전에서 한 로드 밸런서에 두 방식을 함께 활성화하고 같은 요청을 기록해 직접 테스트해 보니 기록 수와 필드 값이 같았고 ALB에서는 새 방식의 객체가 약 4분 18초 늦게 도착했습니다. Parquet로 받으면 컬럼 하나만 읽는 Athena 쿼리가 읽어 들인 데이터의 크기(스캔 규모)가 legacy 로그를 조회할 때의 1,000분의 1에도 못 미쳤습니다. 구성마다 한 번 실행한 결과이고 요금은 청구서로 확인하지 못했습니다.</span><span class="l-en">CloudWatch Logs delivery for ALB and NLB sends access logs to S3, CloudWatch Logs or Firehose through delivery resources in CloudWatch Logs instead of load balancer attributes. If the logs only go to S3, keeping the legacy method leaves the same records, and the reasons to move are the format, the Region and encryption of the bucket, the path and the number of destinations. I enabled both methods on the same load balancers in the Seoul Region and logged the same requests: the record counts and field values matched, and on the ALB the objects of the new method arrived about 4 minutes 18 seconds later. With Parquet, an Athena query that reads one column read less than one thousandth of the data (the scan size) that the same query read from the legacy files. Each configuration ran once, and the charges were not checked on a bill.</span></p>
+<div class="tags"><span>#Elastic Load Balancing</span><span>#Application Load Balancer</span><span>#Network Load Balancer</span><span>#Amazon CloudWatch Logs</span><span>#Amazon S3</span><span>#Amazon Athena</span><span>#Apache Parquet</span></div>
+<ul class="facts"><li><span class="l-ko"><b>기록 내용</b> 두 방식이 남긴 기록 수와 공통 필드 34개의 값이 같았고 legacy에만 HTTP/2 오류 코드 필드 2개가 더 있습니다.</span><span class="l-en"><b>Records</b> Both methods left the same number of records with the same values in the 34 shared fields, and only legacy has 2 more fields for HTTP/2 error codes.</span></li><li><span class="l-ko"><b>S3 전송의 선택지</b> 새 방식은 한 로그를 형식이 다른 전송 6개로 나눠 보내고 legacy 속성이 거절한 다른 리전의 버킷과 SSE-KMS 버킷에도 전달했습니다.</span><span class="l-en"><b>Options for S3</b> The new method sent one log through 6 deliveries in different formats and delivered to a bucket in another Region and to an SSE-KMS bucket, both of which the legacy attributes rejected.</span></li><li><span class="l-ko"><b>도착 시간</b> ALB는 새 방식의 객체가 legacy보다 약 4분 18초 늦었고 NLB는 두 방식의 도착 시각이 같았습니다.</span><span class="l-en"><b>Arrival</b> On the ALB the objects of the new method arrived about 4 minutes 18 seconds after the legacy ones, and on the NLB both arrived at the same time.</span></li><li><span class="l-ko"><b>분석</b> 컬럼 하나를 읽는 Athena 쿼리의 스캔 규모는 legacy에서 36.4MB, Parquet 전송에서 30.5KB였습니다.</span><span class="l-en"><b>Analysis</b> An Athena query that reads one column scanned 36.4 MB on the legacy files and 30.5 KB on the Parquet delivery.</span></li><li><span class="l-ko"><b>유지 판단</b> 같은 리전의 SSE-S3 버킷 하나에 gzip 텍스트로 쌓는 구성이라면 legacy를 유지해도 기록에는 차이가 없습니다.</span><span class="l-en"><b>Keeping legacy</b> If gzip text in one SSE-S3 bucket in the same Region is all you need, staying on legacy makes no difference to the records.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">S3에만 쌓는 경우에 남는 선택 기준</a><a href="#ko-s2">1. 로드 밸런서 속성과 전송 리소스의 구성 차이</a><a href="#ko-s3">2. 형식 외에 S3 전송에서 늘어난 선택지</a><a href="#ko-s4">3. 형식별 파일 크기와 Athena 스캔 규모</a><a href="#ko-s5">4. 방식별 객체 도착 시간</a><a href="#ko-s6">5. 요금과 운영의 차이</a><a href="#ko-s7">6. legacy 유지와 전환의 판단 기준</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">What is left to decide when the logs only go to S3</a><a href="#en-s2">1. Load balancer attributes and delivery resources</a><a href="#en-s3">2. Options for S3 delivery beyond the format</a><a href="#en-s4">3. File size and Athena scan size per format</a><a href="#en-s5">4. Object arrival time per method</a><a href="#en-s6">5. Charges and operations</a><a href="#en-s7">6. When to keep legacy and when to move</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>S3에만 쌓는 경우에 남는 선택 기준</h2></header><div class="prose">
+<p>Application Load Balancer(ALB)와 Network Load Balancer(NLB)의 액세스 로그는 로드 밸런서 속성에 S3 버킷 이름을 적어 활성화하는 방식으로 써 왔습니다. NLB는 2025년 11월에, ALB는 2026년 7월에 Amazon CloudWatch Logs를 거쳐 내보내는 방식이 추가되었고 문서는 속성으로 활성화하는 기존 방식을 legacy라고 부릅니다.</p>
+<p>새 방식은 CloudWatch Logs의 vended logs를 사용합니다. vended logs는 AWS 서비스가 사용자를 대신해 내보내는 로그입니다. 로드 밸런서를 전송 소스(delivery source)로 등록하고 로그를 받을 곳을 전송 대상(delivery destination)으로 만든 다음 둘을 전송(delivery)으로 연결합니다. 받을 곳은 Amazon S3, CloudWatch Logs 로그 그룹, Amazon Data Firehose 가운데 고르고 S3로 보낼 때는 파일 형식과 경로를 전송마다 정합니다. 이 기능이 생기면서 로그를 둘 곳과 형식을 로드 밸런서 속성과 분리해서 정하고 바꾸게 되었습니다.</p>
+<p>S3에만 쌓는 경우에는 두 방식이 남긴 기록이 같았습니다. 차이는 파일 형식에서만 나지 않았고 버킷의 리전과 암호화 방식, 객체 경로, 한 로그를 보낼 수 있는 곳의 수, 객체가 도착하는 시간에서도 났습니다.</p>
+<p>서울 리전의 기존 VPC에 내부용 ALB와 NLB를 하나씩 추가하고 두 방식을 함께 활성화해서 직접 테스트해 보았습니다. 요청마다 일련번호를 넣어 보낸 뒤 두 방식이 S3에 남긴 객체를 내려받아 번호로 대조했습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="alb-nlb-access-logs-legacy-vs-cloudwatch-logs-assets/fig01-setup.png" alt="테스트 구성. 기존 VPC의 프라이빗 서브넷에 클라이언트, 내부용 ALB와 NLB, 대상 2대를 두고 로드 밸런서마다 legacy 속성과 CloudWatch Logs 전송을 함께 활성화했다. 스테디 20분과 버스트 1분의 트래픽을 보내고 일련번호 대조, 도착 시각, Athena 스캔 크기, 버킷 정책의 쓰기 권한 제거로 비교했다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 테스트 구성. 한 로드 밸런서에 두 방식을 함께 활성화하고 같은 요청을 양쪽에 기록</figcaption></figure>
+<p>지금 legacy 방식으로 문제없이 쌓고 있는 로그를 옮겨야 하는지, 옮긴다면 무엇을 얻고 무엇을 내주는지가 남는 질문입니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><h2>1. 로드 밸런서 속성과 전송 리소스의 구성 차이</h2><p class="lede">legacy는 로드 밸런서 속성에 버킷 하나를 적는 방식이고 CloudWatch Logs 방식은 로드 밸런서 밖에 전송 리소스를 만들어 연결하는 방식입니다.</p></header><div class="prose">
+<p>그림 2는 요청 하나가 두 방식에서 S3 객체가 되기까지의 경로입니다. 파란 선이 요청이고 회색 선이 legacy 방식, 주황 선이 CloudWatch Logs 방식의 기록 경로입니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="alb-nlb-access-logs-legacy-vs-cloudwatch-logs-assets/fig02-detail-architecture.png" alt="두 로깅 방식의 상세 아키텍처. 클라이언트의 요청이 ALB와 NLB를 거쳐 대상으로 간다. legacy 방식은 로드 밸런서 속성 세 개에 적은 버킷 하나에 gzip 텍스트를 쓴다. CloudWatch Logs 방식은 전송 소스, 전송, 전송 대상을 거쳐 형식별 prefix의 버킷, SSE-KMS 버킷, 도쿄 리전 버킷에 쓴다. 아래 패널은 legacy 속성으로 거절된 구성, CloudWatch Logs 방식의 한도, 기록 내용과 요금을 적었다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 두 로깅 방식의 상세 아키텍처. 2026-12-08 서울 리전에서 테스트한 구성이고 요금은 청구서로 확인하지 않은 값</figcaption></figure>
+<p>legacy 방식의 설정은 <code>access_logs.s3.enabled</code>, <code>access_logs.s3.bucket</code>, <code>access_logs.s3.prefix</code> 속성이 전부입니다. 버킷과 prefix를 하나씩만 적을 수 있고 형식은 gzip으로 압축한 텍스트 한 가지입니다. 활성화하면 Elastic Load Balancing이 버킷에 테스트 파일을 써서 권한을 확인합니다.</p>
+<p>CloudWatch Logs 방식에서는 로드 밸런서의 속성이 바뀌지 않습니다. 전송 소스는 로드 밸런서와 로그 유형의 조합마다 하나씩 만들고 형식은 전송 대상에, 경로와 필드는 전송에 적습니다. <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-cloudwatch-logs.html" target="_blank" rel="noopener">문서</a>에 따르면 콘솔에서는 legacy가 속성(Attributes) 탭에, 새 방식이 통합(Integrations) 탭에 있습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>legacy 방식</th><th>CloudWatch Logs 방식</th></tr>
+</thead>
+<tbody>
+<tr><td>설정하는 곳</td><td>로드 밸런서 속성</td><td>CloudWatch Logs의 전송 소스, 전송 대상, 전송</td></tr>
+<tr><td>받을 곳</td><td>S3</td><td>S3, CloudWatch Logs, Firehose (S3만 테스트)</td></tr>
+<tr><td>S3 파일 형식</td><td>gzip 텍스트</td><td>plain, w3c, json, parquet</td></tr>
+<tr><td>한 로그를 받는 S3 위치</td><td>버킷 1개와 prefix 1개</td><td>전송 소스 하나에 전송 6개까지</td></tr>
+<tr><td>버킷에 쓰는 서비스 주체</td><td>ALB는 <code>logdelivery.elasticloadbalancing.amazonaws.com</code>, NLB는 <code>delivery.logs.amazonaws.com</code></td><td><code>delivery.logs.amazonaws.com</code></td></tr>
+<tr><td>ALB의 로그 유형</td><td>액세스, 연결, 상태 확인 로그를 각각의 속성으로</td><td>같은 세 유형을 각각의 전송 소스로</td></tr>
+<tr><td>NLB에서 기록되는 연결</td><td>TLS 리스너의 연결</td><td>TLS 리스너의 연결</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> 두 방식의 구성. 2026-12-08에 문서와 테스트로 확인</p>
+<p>두 방식은 한 로드 밸런서에 함께 활성화되었고 서로 영향을 주지 않았습니다. 이번 테스트는 이 점을 이용해 같은 요청을 양쪽에 기록했습니다. 함께 활성화해 둔 동안에는 같은 기록이 두 번 저장됩니다.</p>
+<details class="more"><summary><span>명령과 출력: legacy 속성 활성화</span></summary><div class="more-body prose">
+<p>ALB의 legacy 액세스 로그를 활성화한 명령과 출력입니다. NLB도 같은 속성 이름을 사용합니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>aws elbv2 modify-load-balancer-attributes --load-balancer-arn "$ALB_ARN" \
+  --attributes Key=access_logs.s3.enabled,Value=true \
+               Key=access_logs.s3.bucket,Value=&lt;legacy-bucket&gt; \
+               Key=access_logs.s3.prefix,Value=alb \
+  --query 'Attributes[?starts_with(Key,`access_logs`)]' --output table
+
++-------------------------+--------------------+
+|           Key           |       Value        |
++-------------------------+--------------------+
+|  access_logs.s3.enabled |  true              |
+|  access_logs.s3.bucket  |  &lt;legacy-bucket&gt;   |
+|  access_logs.s3.prefix  |  alb               |
++-------------------------+--------------------+
+
+# 활성화한 직후 버킷에 생긴 객체 (도착 시각, 크기, 키)
+2026-12-08T03:02:01+00:00   90  alb/AWSLogs/&lt;account-id&gt;/ELBAccessLogTestFile</code></pre></div>
+</div></details>
+<details class="more"><summary><span>명령과 출력: 전송 소스, 전송 대상, 전송 생성</span></summary><div class="more-body prose">
+<p>ALB 액세스 로그를 Parquet로 받는 전송 하나를 만든 명령과 마지막 명령의 출력입니다. 형식이 다른 전송은 2번과 3번을 되풀이해서 만듭니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 1. 전송 소스: 로드 밸런서와 로그 유형
+aws logs put-delivery-source --name elb-log-lab-alb-access \
+  --resource-arn "$ALB_ARN" --log-type ALB_ACCESS_LOGS
+
+# 2. 전송 대상: 받을 곳과 형식
+aws logs put-delivery-destination --name elb-log-lab-alb-parquet --output-format parquet \
+  --delivery-destination-configuration destinationResourceArn=arn:aws:s3:::&lt;vended-bucket&gt;/alb-parquet
+
+# 3. 전송: 소스와 대상을 연결
+aws logs create-delivery --delivery-source-name elb-log-lab-alb-access \
+  --delivery-destination-arn arn:aws:logs:ap-northeast-2:&lt;account-id&gt;:delivery-destination:elb-log-lab-alb-parquet
+
+{
+    "delivery": {
+        "id": "&lt;delivery-id&gt;",
+        "arn": "arn:aws:logs:ap-northeast-2:&lt;account-id&gt;:delivery:&lt;delivery-id&gt;",
+        "deliverySourceName": "elb-log-lab-alb-access",
+        "deliveryDestinationArn": "arn:aws:logs:ap-northeast-2:&lt;account-id&gt;:delivery-destination:elb-log-lab-alb-parquet",
+        "deliveryDestinationType": "S3",
+        "recordFields": [
+            "type",
+            "time",
+            "elb",
+            ...
+        ],
+        "s3DeliveryConfiguration": {
+            "suffixPath": "{region}/{yyyy}/{MM}/{dd}/",
+            "enableHiveCompatiblePath": false
+        }
+    }
+}</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><h2>2. 형식 외에 S3 전송에서 늘어난 선택지</h2><p class="lede">legacy 속성이 거절한 다른 리전의 버킷과 SSE-KMS 버킷에 새 방식은 로그를 전달했고 한 로그를 형식이 다른 전송 6개로 나눠 받았습니다.</p></header><div class="prose">
+<p>형식을 고르는 것 말고 S3 전송에서 달라지는 것을 legacy 속성과 같은 조건으로 시도했습니다. 표 2에서 legacy 쪽은 속성을 바꾸는 명령이 돌려준 응답이고 새 방식 쪽은 버킷에 들어온 객체로 확인한 결과입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>선택지</th><th>legacy 속성</th><th>CloudWatch Logs 방식</th></tr>
+</thead>
+<tbody>
+<tr><td>같은 로그를 여러 곳에</td><td>버킷과 prefix를 하나만 적을 수 있음</td><td>전송 6개가 같은 기록을 각자 저장, 7번째는 <code>ConflictException</code></td></tr>
+<tr><td>다른 리전의 버킷</td><td><code>is not located in the same region with ELB</code> 오류</td><td>도쿄 리전의 버킷에 객체 도착</td></tr>
+<tr><td>SSE-KMS로 암호화한 버킷</td><td><code>Access Denied for bucket</code> 오류</td><td>객체 도착, 암호화 방식 <code>aws:kms</code></td></tr>
+<tr><td>Hive 호환 경로(키=값 형태의 파티션 경로)</td><td>없음</td><td><code>aws-account-id=…/region=…/year=…/month=…/day=…</code></td></tr>
+<tr><td>시간 단위 경로</td><td>없음, 일 단위까지</td><td><code>suffixPath</code>에 <code>{HH}</code> 추가</td></tr>
+<tr><td>필드 구분자</td><td>공백</td><td>공백, 탭, 쉼표</td></tr>
+<tr><td>필드 선택</td><td>없음</td><td>NLB는 26개 가운데 22개만 선택 가능, ALB는 34개가 모두 필수</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> S3 전송의 선택지별 결과. 다른 리전의 버킷과 SSE-KMS 버킷은 ALB의 연결 로그와 상태 확인 로그로 시도</p>
+<p>다른 리전의 버킷과 SSE-KMS 버킷은 액세스 로그의 전송 6개를 이미 다 쓴 뒤여서 ALB의 연결 로그와 상태 확인 로그로 시도했습니다. <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/application/enable-access-logging.html" target="_blank" rel="noopener">문서</a>는 ALB의 legacy 로그 버킷이 로드 밸런서와 같은 리전에 있어야 하고 암호화는 SSE-S3만 지원한다고 설명하므로 액세스 로그에서도 결과가 같을 것으로 봅니다. SSE-S3는 S3가 관리하는 키로, SSE-KMS는 AWS KMS의 키로 객체를 암호화하는 방식입니다. NLB의 legacy 로그는 문서상 SSE-KMS 버킷을 지원하므로 암호화의 차이는 ALB에만 해당합니다.</p>
+<p>SSE-KMS 버킷으로 보내려면 고객 관리형 키의 키 정책에 <code>delivery.logs.amazonaws.com</code>이 키를 쓰도록 허용하는 문장을 넣어야 했습니다. legacy 쪽은 키 정책에 Elastic Load Balancing의 서비스 주체를 넣고 다시 시도해도 같은 오류가 났습니다.</p>
+<p>형식은 전송 대상을 만들 때 정해지고 나중에 바꿀 수 없었습니다. 형식을 바꾸려면 전송 대상을 새로 만들어야 합니다. 경로는 운영 중에 바꿀 수 있었고 바꾼 뒤 첫 주기의 객체는 이전 경로에, 다음 주기부터는 새 경로에 들어왔습니다.</p>
+<p>필드 선택은 문서의 설명에서 기대한 것과 달랐습니다. ALB 액세스 로그는 필드 34개가 모두 필수여서 일부만 고른 전송은 <code>Mandatory record fields are missing</code> 오류로 거절되었습니다. NLB는 상호 TLS(mTLS) 인증서 필드 4개를 뺀 22개짜리 전송이 만들어졌습니다.</p>
+<details class="more"><summary><span>명령과 출력: 7번째 전송, 다른 리전의 버킷, SSE-KMS 버킷</span></summary><div class="more-body prose">
+<p>legacy 속성이 거절한 두 버킷과 같은 버킷에 CloudWatch Logs 방식으로 들어온 객체입니다. 도쿄 리전의 버킷은 기본 암호화가 SSE-S3여서 <code>AES256</code>으로 나옵니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 전송 소스 하나의 7번째 S3 전송
+aws logs create-delivery --delivery-source-name elb-log-lab-alb-access \
+  --delivery-destination-arn arn:aws:logs:ap-northeast-2:&lt;account-id&gt;:delivery-destination:elb-log-lab-alb-tokyo
+
+An error occurred (ConflictException) when calling the CreateDelivery operation: Maximum number of deliveries (6) for destination type S3 has been reached.
+
+# legacy 속성에 도쿄 리전의 버킷 (연결 로그 속성으로 시도)
+aws elbv2 modify-load-balancer-attributes --load-balancer-arn "$ALB_ARN" \
+  --attributes Key=connection_logs.s3.enabled,Value=true \
+               Key=connection_logs.s3.bucket,Value=&lt;tokyo-bucket&gt; \
+               Key=connection_logs.s3.prefix,Value=legacy-conn
+
+An error occurred (InvalidConfigurationRequest) when calling the ModifyLoadBalancerAttributes operation: S3Bucket: &lt;tokyo-bucket&gt; is not located in the same region with ELB: app/&lt;alb-name&gt;/&lt;alb-id&gt;
+
+# legacy 속성에 SSE-KMS 버킷 (상태 확인 로그 속성으로 시도)
+aws elbv2 modify-load-balancer-attributes --load-balancer-arn "$ALB_ARN" \
+  --attributes Key=health_check_logs.s3.enabled,Value=true \
+               Key=health_check_logs.s3.bucket,Value=&lt;kms-bucket&gt; \
+               Key=health_check_logs.s3.prefix,Value=legacy-hc
+
+An error occurred (InvalidConfigurationRequest) when calling the ModifyLoadBalancerAttributes operation: Access Denied for bucket: &lt;kms-bucket&gt;. Please check S3bucket permission
+
+# CloudWatch Logs 방식으로 같은 두 버킷에 들어온 객체 (암호화 방식, 형식, 크기)
+aws s3api head-object --bucket &lt;kms-bucket&gt; --key "$KEY" \
+  --query '[ServerSideEncryption, ContentType, ContentLength]' --output text
+aws:kms	application/x-gzip	640
+
+aws s3api head-object --bucket &lt;tokyo-bucket&gt; --region ap-northeast-1 --key "$KEY" \
+  --query '[ServerSideEncryption, ContentType, ContentLength]' --output text
+AES256	application/x-gzip	640</code></pre></div>
+</div></details>
+<details class="more"><summary><span>명령과 출력: 형식 변경, 필드 선택, 경로 변경</span></summary><div class="more-body prose">
+<p>경로를 바꾼 시각은 03:11:46 UTC입니다. 03:14:22에 도착한 객체는 이전 경로에, 03:19:22부터는 새 경로에 들어왔습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 만들어 둔 전송 대상의 형식 변경
+aws logs put-delivery-destination --name elb-log-lab-alb-csv --output-format json \
+  --delivery-destination-configuration destinationResourceArn=arn:aws:s3:::&lt;vended-bucket&gt;/alb-csv
+
+An error occurred (ValidationException) when calling the PutDeliveryDestination operation: Update to existing Delivery Destination with new Output Format is not allowed. Please create a new Delivery Destination instead.
+
+# ALB 액세스 로그에서 필드 7개만 고른 전송
+aws logs create-delivery --delivery-source-name elb-log-lab-alb-access \
+  --delivery-destination-arn arn:aws:logs:ap-northeast-2:&lt;account-id&gt;:delivery-destination:elb-log-lab-alb-sub \
+  --record-fields type time elb client_port target_port elb_status_code request_line
+
+An error occurred (ValidationException) when calling the CreateDelivery operation: Mandatory record fields are missing
+
+# NLB 액세스 로그에서 필수 필드 22개만 고른 전송
+aws logs create-delivery --delivery-source-name elb-log-lab-nlb-access \
+  --delivery-destination-arn arn:aws:logs:ap-northeast-2:&lt;account-id&gt;:delivery-destination:elb-log-lab-nlb-min \
+  --record-fields type version time elb listener client_port destination_port connection_time \
+    tls_handshake_time received_bytes sent_bytes incoming_tls_alert chosen_cert_arn chosen_cert_serial \
+    tls_cipher tls_protocol_version tls_keyexchange domain_name alpn_fe_protocol alpn_be_protocol \
+    alpn_client_preference_list tls_connection_creation_time \
+  --query 'delivery.{id:id,s3:s3DeliveryConfiguration,nFields:length(recordFields)}'
+{
+    "id": "&lt;delivery-id&gt;",
+    "s3": {
+        "suffixPath": "{region}/{yyyy}/{MM}/{dd}/",
+        "enableHiveCompatiblePath": false
+    },
+    "nFields": 22
+}
+
+# 운영 중인 전송의 경로 변경 (03:11:46 UTC)
+aws logs update-delivery-configuration --id &lt;delivery-id&gt; \
+  --s3-delivery-configuration '{"suffixPath":"hourly/{yyyy}/{MM}/{dd}/{HH}/","enableHiveCompatiblePath":false}'</code></pre></div>
+</div></details>
+<details class="more"><summary><span>버킷에 만들어진 객체 경로</span></summary><div class="more-body prose">
+<p>두 방식의 파일 이름은 같은 규칙을 따르고 끝의 임의 문자열과 확장자만 다릅니다. Parquet 객체는 <code>.log.parquet</code>로 끝납니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># legacy 방식
+&lt;legacy-bucket&gt;/alb/AWSLogs/&lt;account-id&gt;/elasticloadbalancing/ap-northeast-2/2026/12/08/
+  &lt;account-id&gt;_elasticloadbalancing_ap-northeast-2_app.&lt;alb-name&gt;.&lt;alb-id&gt;_20261208T0330Z_&lt;node-ip&gt;_v59caf1l.log.gz
+
+# CloudWatch Logs 방식, 기본 경로
+&lt;vended-bucket&gt;/alb-json/AWSLogs/&lt;account-id&gt;/elasticloadbalancing/ap-northeast-2/2026/12/08/
+  &lt;account-id&gt;_elasticloadbalancing_ap-northeast-2_app.&lt;alb-name&gt;.&lt;alb-id&gt;_20261208T0330Z_&lt;node-ip&gt;_38fe023c.log.gz
+&lt;vended-bucket&gt;/alb-parquet/AWSLogs/&lt;account-id&gt;/elasticloadbalancing/ap-northeast-2/2026/12/08/
+  &lt;account-id&gt;_elasticloadbalancing_ap-northeast-2_app.&lt;alb-name&gt;.&lt;alb-id&gt;_20261208T0305Z_&lt;node-ip&gt;_9b9a545c.log.parquet
+
+# enableHiveCompatiblePath=true
+&lt;vended-bucket&gt;/alb-hive/AWSLogs/aws-account-id=&lt;account-id&gt;/elasticloadbalancing/region=ap-northeast-2/year=2026/month=12/day=08/
+
+# enableHiveCompatiblePath=true, suffixPath에 {HH} 추가 (상태 확인 로그)
+&lt;vended-bucket&gt;/alb-hour/AWSLogs/aws-account-id=&lt;account-id&gt;/elasticloadbalancing/region=ap-northeast-2/year=2026/month=12/day=08/hour=03/
+
+# suffixPath를 hourly/{yyyy}/{MM}/{dd}/{HH}/ 로 바꾼 뒤
+&lt;vended-bucket&gt;/alb-csv/AWSLogs/&lt;account-id&gt;/elasticloadbalancing/hourly/2026/12/08/03/</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><h2>3. 형식별 파일 크기와 Athena 스캔 규모</h2><p class="lede">두 방식의 기록 수와 필드 값은 같았고 컬럼 하나를 읽는 쿼리의 스캔 규모는 legacy에서 36.4MB, Parquet 전송에서 30.5KB였습니다.</p></header><div class="prose">
+<p>ALB에는 390,400건, NLB의 TLS 리스너에는 26,100건을 보냈고 legacy와 새 방식의 모든 형식에서 같은 수의 기록이 나왔습니다. 일련번호로 대조했을 때 빠진 기록과 중복된 기록은 없었고 같은 요청의 필드 값을 legacy, JSON, Parquet 사이에서 비교해도 다른 값이 없었습니다.</p>
+<p>다른 것은 필드 수입니다. legacy의 ALB 로그 한 줄에는 필드가 36개 있고 새 방식에는 34개가 있습니다. 새 방식에 없는 두 필드는 줄 끝의 <code>target_error_code</code>와 <code>elb_error_code</code>로, HTTP/2 스트림이 <code>RST_STREAM</code>으로 끝났을 때의 오류 코드입니다. NLB는 두 방식 모두 26개였습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>형식</th><th>필드 수</th><th>저장 크기</th><th>기록 1건</th><th>컬럼 1개 쿼리</th><th>컬럼 2개 쿼리</th><th>전체 컬럼 쿼리</th></tr>
+</thead>
+<tbody>
+<tr><td>legacy gzip 텍스트</td><td class="num">36</td><td class="num">36.4MB</td><td class="num">93.3바이트</td><td class="num">36.4MB</td><td class="num">36.4MB</td><td class="num">36.4MB</td></tr>
+<tr><td>plain, w3c</td><td class="num">34</td><td class="num">24.9MB</td><td class="num">63.9바이트</td><td class="num">-</td><td class="num">-</td><td class="num">-</td></tr>
+<tr><td>json</td><td class="num">34</td><td class="num">28.5MB</td><td class="num">73.0바이트</td><td class="num">28.5MB</td><td class="num">28.5MB</td><td class="num">28.5MB</td></tr>
+<tr><td>parquet</td><td class="num">34</td><td class="num">18.7MB</td><td class="num">47.9바이트</td><td class="num">30.5KB</td><td class="num">9.3MB</td><td class="num">17.2MB</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> ALB 기록 390,400건의 형식별 저장 크기와 Amazon Athena 스캔 규모. 엔진 버전 3, 쿼리마다 3회 실행, plain과 w3c는 조회하지 않음</p>
+<p>스캔 규모는 쿼리가 결과를 내려고 읽어 들인 데이터의 크기입니다. gzip 텍스트와 JSON은 어떤 쿼리든 파일 전체를 읽었고 Parquet는 쿼리가 쓰는 컬럼만 읽었습니다. Athena는 이 크기에 요금을 매기므로 특정 컬럼만 집계하는 쿼리가 많을수록 차이가 커집니다. 실행 시간은 legacy 테이블이 5.3초에서 6.4초, Parquet 테이블이 0.6초에서 1.0초였는데 데이터가 수십 MB여서 이 시간을 큰 규모에 그대로 적용하기는 어렵습니다.</p>
+<p>plain과 w3c 전송의 객체는 바이트까지 같았습니다. 새 방식의 gzip 파일은 거의 같은 텍스트를 담고도 legacy보다 약 30% 작았는데 압축 설정의 차이로 추정합니다. Parquet의 컬럼은 34개 모두 문자열이고 압축은 GZIP이었습니다. 처리 시간이나 바이트 수를 계산하려면 쿼리에서 <code>CAST</code>를 써야 합니다.</p>
+<details class="more"><summary><span>같은 요청의 legacy 줄과 CloudWatch Logs 방식의 줄</span></summary><div class="more-body prose">
+<p>일련번호가 같은 요청 하나를 세 파일에서 찾은 것입니다. 주소와 식별자는 가렸습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># legacy: 필드 36개, 끝의 두 필드가 target_error_code와 elb_error_code
+http 2026-12-08T03:25:08.058966Z app/&lt;alb-name&gt;/&lt;alb-id&gt; &lt;client-ip&gt;:40240 &lt;target-ip&gt;:80 0.000 0.001 0.000 200 200 217 164 "GET http://&lt;alb-dns&gt;:80/r/b1/0123456/api/v1/cart/423606?session=...&amp;page=13&amp;lang=ko HTTP/1.1" "curl/8.11.1" - - arn:aws:elasticloadbalancing:ap-northeast-2:&lt;account-id&gt;:targetgroup/&lt;tg-name&gt;/&lt;tg-id&gt; "Root=1-6b177894-..." "-" "-" 0 2026-12-08T03:25:08.057000Z "forward" "-" "-" "&lt;target-ip&gt;:80" "200" "-" "-" TID_... "-" "-" "-" &lt;node-ip&gt; "-" "-"
+
+# CloudWatch Logs 방식 plain: 필드 34개, ip_address에서 끝남
+http 2026-12-08T03:25:08.058966Z app/&lt;alb-name&gt;/&lt;alb-id&gt; &lt;client-ip&gt;:40240 &lt;target-ip&gt;:80 0.000 0.001 0.000 200 200 217 164 "GET http://&lt;alb-dns&gt;:80/r/b1/0123456/api/v1/cart/423606?session=...&amp;page=13&amp;lang=ko HTTP/1.1" "curl/8.11.1" - - arn:aws:elasticloadbalancing:ap-northeast-2:&lt;account-id&gt;:targetgroup/&lt;tg-name&gt;/&lt;tg-id&gt; "Root=1-6b177894-..." "-" "-" 0 2026-12-08T03:25:08.057000Z "forward" "-" "-" "&lt;target-ip&gt;:80" "200" "-" "-" TID_... "-" "-" "-" &lt;node-ip&gt;
+
+# CloudWatch Logs 방식 json: 같은 34개가 키와 문자열 값으로
+{"request_line":"GET http://&lt;alb-dns&gt;:80/r/b1/0123456/api/v1/cart/423606?session=...&amp;page=13&amp;lang=ko HTTP/1.1","user_agent":"curl/8.11.1","trace_id":"Root=1-6b177894-...","domain_name":"-","chosen_cert_arn":"-","actions_executed":"forward","redirect_url":"-","error_reason":"-","target_port_list":"&lt;target-ip&gt;:80","target_status_code_list":"200","classification":"-","classification_reason":"-","transformed_host":"-","transformed_uri":"-","request_transform_status":"-","type":"http","time":"2026-12-08T03:25:08.058966Z","elb":"app/&lt;alb-name&gt;/&lt;alb-id&gt;","client_port":"&lt;client-ip&gt;:40240","target_port":"&lt;target-ip&gt;:80","request_processing_time":"0.000","target_processing_time":"0.001","response_processing_time":"0.000","elb_status_code":"200","target_status_code":"200","received_bytes":"217","sent_bytes":"164","ssl_cipher":"-","ssl_protocol":"-","target_group_arn":"arn:aws:elasticloadbalancing:ap-northeast-2:&lt;account-id&gt;:targetgroup/&lt;tg-name&gt;/&lt;tg-id&gt;","matched_rule_priority":"0","request_creation_time":"2026-12-08T03:25:08.057000Z","conn_trace_id":"TID_...","ip_address":"&lt;node-ip&gt;"}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Athena 테이블 정의와 쿼리</span></summary><div class="more-body prose">
+<p>legacy 테이블은 정규식 SerDe로, JSON 테이블은 JSON SerDe로 만들었고 쿼리는 테이블 이름만 바꿔 실행했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>-- Parquet 전송을 읽는 테이블. 컬럼 34개가 모두 string
+CREATE EXTERNAL TABLE IF NOT EXISTS alb_parquet (
+  type string, time string, elb string, client_port string, target_port string,
+  request_processing_time string, target_processing_time string, response_processing_time string,
+  elb_status_code string, target_status_code string, received_bytes string, sent_bytes string,
+  request_line string, user_agent string, ssl_cipher string, ssl_protocol string,
+  target_group_arn string, trace_id string, domain_name string, chosen_cert_arn string,
+  matched_rule_priority string, request_creation_time string, actions_executed string,
+  redirect_url string, error_reason string, target_port_list string, target_status_code_list string,
+  classification string, classification_reason string, conn_trace_id string, transformed_host string,
+  transformed_uri string, request_transform_status string, ip_address string)
+STORED AS PARQUET
+LOCATION 's3://&lt;vended-bucket&gt;/alb-parquet/AWSLogs/&lt;account-id&gt;/elasticloadbalancing/ap-northeast-2/';
+
+-- q1: 상태 코드별 건수 (컬럼 1개)
+SELECT elb_status_code, count(*) AS c FROM alb_parquet GROUP BY 1 ORDER BY 1;
+
+-- q2: API별 건수와 p99 처리 시간 (컬럼 2개)
+SELECT regexp_extract(request_line, '/api/v1/([a-z]+)/', 1) AS api, count(*) AS c,
+       approx_percentile(CAST(target_processing_time AS double), 0.99) AS p99
+FROM alb_parquet WHERE elb_status_code = '200' GROUP BY 1 ORDER BY 1;
+
+-- q3: 요청 하나 찾기 (전체 컬럼)
+SELECT * FROM alb_parquet WHERE request_line LIKE '%/r/b1/0123456/%';</code></pre></div>
+</div></details>
+<details class="more"><summary><span>쿼리별 스캔 규모와 실행 시간 전체</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>쿼리</th><th>테이블</th><th>스캔 규모(바이트)</th><th>실행 시간</th></tr>
+</thead>
+<tbody>
+<tr><td>q1 상태 코드별 건수</td><td>legacy</td><td class="num">36,428,793</td><td class="num">약 5.3초</td></tr>
+<tr><td>q1 상태 코드별 건수</td><td>json</td><td class="num">28,484,092</td><td class="num">약 4.2초</td></tr>
+<tr><td>q1 상태 코드별 건수</td><td>parquet</td><td class="num">30,510</td><td class="num">약 0.6초</td></tr>
+<tr><td>q2 API별 p99 처리 시간</td><td>legacy</td><td class="num">36,428,793</td><td class="num">약 5.8초</td></tr>
+<tr><td>q2 API별 p99 처리 시간</td><td>json</td><td class="num">28,484,092</td><td class="num">약 4.6초</td></tr>
+<tr><td>q2 API별 p99 처리 시간</td><td>parquet</td><td class="num">9,251,667</td><td class="num">약 1.0초</td></tr>
+<tr><td>q3 요청 하나 찾기</td><td>legacy</td><td class="num">36,428,793</td><td class="num">약 6.4초</td></tr>
+<tr><td>q3 요청 하나 찾기</td><td>json</td><td class="num">28,484,092</td><td class="num">약 5.5초</td></tr>
+<tr><td>q3 요청 하나 찾기</td><td>parquet</td><td class="num">17,195,540</td><td class="num">약 0.8초</td></tr>
+</tbody>
+</table></div>
+<p class="cap">세 번 실행한 값. 스캔 규모는 세 번 모두 같았고 세 테이블의 결과 행도 같음</p>
+<p>NLB 기록 26,100건의 크기는 legacy와 plain이 307,377바이트로 같았고 JSON이 406,291바이트, Parquet가 306,971바이트였습니다. NLB 로그는 한 줄이 짧아 형식에 따른 크기 차이가 작았습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><h2>4. 방식별 객체 도착 시간</h2><p class="lede">ALB에서는 새 방식의 객체가 같은 기록을 담은 legacy 객체보다 약 4분 18초 늦게 도착했고 NLB에서는 두 방식의 도착 시각이 같았습니다.</p></header><div class="prose">
+<p>기록에 찍힌 시각부터 그 기록이 든 객체가 버킷에 생긴 시각까지를 측정했습니다. 두 방식 모두 5분 구간으로 파일을 만들기 때문에 구간의 처음에 찍힌 기록이 가장 오래 기다립니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구간</th><th>legacy 방식</th><th>CloudWatch Logs 방식</th></tr>
+</thead>
+<tbody>
+<tr><td>ALB 스테디, 20분</td><td>5.5초~305.3초, 중앙값 155.3초</td><td>261.5초~565초, 중앙값 413.5초</td></tr>
+<tr><td>ALB 버스트, 약 1분</td><td>5.3초~71.3초, 중앙값 38.6초</td><td>213초~297초</td></tr>
+<tr><td>NLB 스테디, 20분</td><td>62초~362초, 중앙값 213초</td><td>legacy와 같음</td></tr>
+<tr><td>NLB 버스트, 약 1분</td><td>69초~122초</td><td>legacy와 같음</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 4.</b> 기록 시각부터 객체가 도착할 때까지 걸린 시간. 스테디와 버스트를 한 번씩 실행</p>
+<p>ALB의 legacy 객체는 5분 경계에서 6초 뒤에 도착했고 같은 기록을 담은 새 방식의 객체는 그보다 4분 16초에서 18초 뒤에 도착했습니다. 버스트에서는 차이가 더 벌어졌습니다. legacy는 버스트가 끝나고 12초 뒤에 5분 경계를 기다리지 않고 객체를 썼고 새 방식은 원래 주기대로 도착했습니다. 전송 6개의 객체는 30초에 걸쳐 차례로 들어왔습니다.</p>
+<p>NLB에서는 두 방식의 객체가 도착 시각, 파일 이름, plain 형식의 바이트 수까지 같았습니다. NLB의 legacy 로그는 버킷 정책의 서비스 주체도 <code>delivery.logs.amazonaws.com</code>이어서 이미 같은 전달 경로를 쓰는 것으로 추정합니다. NLB에서 새 방식으로 바꿔 달라지는 것은 S3 전송의 선택지뿐입니다.</p>
+<p>NLB의 TCP 리스너로 연결 2,000개를 보냈을 때는 두 방식 모두 기록이 남지 않았습니다. NLB 액세스 로그가 TLS 리스너의 연결만 기록한다는 문서의 설명과 같고 새 방식에서도 달라지지 않았습니다.</p>
+<details class="more"><summary><span>ALB 객체의 도착 시각 목록</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>기록이 든 5분 구간(UTC)</th><th>legacy 객체</th><th>CloudWatch Logs 방식 객체(json)</th></tr>
+</thead>
+<tbody>
+<tr><td>03:00~03:05</td><td>03:05:06</td><td>03:09:22</td></tr>
+<tr><td>03:05~03:10</td><td>03:10:06</td><td>03:14:23</td></tr>
+<tr><td>03:10~03:15</td><td>03:15:06</td><td>03:19:23</td></tr>
+<tr><td>03:15~03:20</td><td>03:20:06</td><td>03:24:24</td></tr>
+<tr><td>03:20~03:25</td><td>03:25:06</td><td>03:29:27</td></tr>
+<tr><td>03:25~03:26, 버스트</td><td>03:26:12</td><td>03:29:57</td></tr>
+</tbody>
+</table></div>
+<p class="cap">2026-12-08. 버스트는 03:24:57부터 03:26:00까지 보냄</p>
+<p>새 방식은 기록 시각이 5분 경계를 넘으면 다음 구간의 파일로 나눠 담았고 legacy는 객체를 쓴 시점까지의 기록을 한 파일에 담았습니다. 그래서 새 방식의 주기마다 경계 직후의 기록 몇 건이 든 작은 객체가 하나씩 더 생겼습니다.</p>
+</div></details>
+<details class="more"><summary><span>측정 방법</span></summary><div class="more-body prose">
+<ul>
+<li>클라이언트가 ALB에는 경로에, NLB에는 TLS의 서버 이름(SNI)에 실행 이름과 일련번호를 넣어 보냈습니다.</li>
+<li>두 방식의 버킷을 모두 내려받아 기록마다 일련번호를 뽑고 실행별로 보낸 수와 기록된 수, 중복을 셌습니다.</li>
+<li>도착까지 걸린 시간은 객체의 <code>LastModified</code>에서 기록의 <code>time</code> 필드를 뺀 값입니다.</li>
+<li>ALB 트래픽은 클라이언트 한 대에서 보내 ALB 노드 하나로만 들어갔습니다. 노드가 여러 개일 때의 파일 수는 확인하지 못했습니다.</li>
+</ul>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><h2>5. 요금과 운영의 차이</h2><p class="lede">발표문 기준으로 S3 전송 요금은 두 방식 모두 없고 버킷의 쓰기 권한이 빠진 구간의 기록은 어느 방식에서도 다시 채워지지 않았습니다.</p></header><div class="prose">
+<p>legacy 방식은 <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-access-logs.html" target="_blank" rel="noopener">문서</a>에 따르면 S3 저장 요금만 내고 로그 파일을 S3로 보내는 데에는 요금이 없습니다. 새 방식은 <a href="https://aws.amazon.com/about-aws/whats-new/2026/07/amazon-cloudwatch-logs/" target="_blank" rel="noopener">발표문</a>에 따르면 S3로 보내는 전송이 무료이고 Parquet 변환에 요금이 부과됩니다. 변환 단가는 2026-12-08에 AWS Price List API에서 조회한 서울 리전 값이 GB당 0.046 USD였습니다.</p>
+<p>확인하지 못한 것이 있습니다. CloudWatch Logs 문서의 일반 설명과 Price List에는 vended logs의 S3 전송 단가가 별도로 있고 이번 테스트는 1GB에 못 미쳐 청구서로 어느 쪽이 적용되는지 가리지 못했습니다. 트래픽이 큰 로드 밸런서에 적용하기 전에 하루치 사용량을 Cost Explorer에서 사용 유형별로 확인하기를 권합니다.</p>
+<p>운영에서는 한도, 버킷 정책, 남는 리소스, 권한이 빠졌을 때의 동작이 달랐습니다.</p>
+<ul>
+<li>전송 소스 하나에 S3 전송은 6개까지였고 형식을 바꾸려면 전송 대상을 새로 만들어야 했습니다.</li>
+<li>전송을 만들 때마다 CloudWatch Logs가 버킷 정책에 문장을 하나씩 붙여 전송 13개에 13문장이 되었습니다. prefix를 넓게 잡은 문장이 이미 있으면 붙지 않았습니다.</li>
+<li>로드 밸런서를 삭제해도 전송 소스와 전송은 남았습니다. legacy 속성은 로드 밸런서와 함께 사라집니다.</li>
+<li>버킷 정책에서 쓰기 권한을 10분 32초 동안 뺐을 때 legacy 속성은 활성화 상태 그대로였고 전송의 설명에도 오류 표시가 없었습니다. 그 구간의 기록은 legacy에서 5,852건, 권한을 뺀 전송에서 2,852건이 빠졌고 권한을 되돌린 뒤에도 채워지지 않았습니다.</li>
+</ul>
+<p>마지막 항목은 두 방식이 같습니다. 어느 방식이든 로그가 끊긴 것을 알려면 버킷에 객체가 제때 생기는지를 별도로 감시해야 합니다. 같은 버킷의 다른 prefix로 가는 전송은 영향을 받지 않았습니다.</p>
+<details class="more"><summary><span>요금 단가와 확인하지 못한 항목</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>값</th><th>출처</th></tr>
+</thead>
+<tbody>
+<tr><td>legacy 로그 전달</td><td>전달 요금 없음, S3 저장 요금</td><td>ELB 문서</td></tr>
+<tr><td>새 방식의 S3 전송</td><td>무료</td><td>2025년 11월, 2026년 7월 발표문</td></tr>
+<tr><td>Parquet 변환, 버지니아 북부</td><td>GB당 0.035 USD</td><td>발표문</td></tr>
+<tr><td>Parquet 변환, 버지니아 북부</td><td>GB당 0.03 USD</td><td>AWS Price List API</td></tr>
+<tr><td>Parquet 변환, 서울</td><td>GB당 0.046 USD</td><td>AWS Price List API</td></tr>
+<tr><td>vended logs의 S3 전송, 서울</td><td>GB당 0.38 USD부터 구간별</td><td>AWS Price List API</td></tr>
+</tbody>
+</table></div>
+<p class="cap">2026-12-08에 조회. 청구서로 확인한 값은 없음</p>
+<p>버지니아 북부의 Parquet 변환 단가는 발표문과 Price List API의 값이 달랐습니다. 이번 테스트의 ALB 기록은 압축 전 1건에 약 717바이트였습니다. 변환 요금이 압축 전 크기에 부과된다고 가정하면 1억 건에 3 USD 안팎이고 이 가정도 청구서로 확인하지 못했습니다.</p>
+</div></details>
+<details class="more"><summary><span>쓰기 권한을 뺀 테스트의 경과</span></summary><div class="more-body prose">
+<p>ALB에 초당 10건을 보내는 동안 버킷 정책에서 legacy 로그의 쓰기 문장과 새 방식의 전송 하나(Hive 경로의 json)가 쓰는 문장을 지웠다가 되돌렸습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>시각(UTC)</th><th>한 일과 관찰</th></tr>
+</thead>
+<tbody>
+<tr><td>03:35:15</td><td>ALB에 초당 10건의 요청 시작. 03:57:15까지 13,200건</td></tr>
+<tr><td>03:35:24</td><td>두 버킷 정책에서 쓰기 문장 제거</td></tr>
+<tr><td>03:40:06</td><td>legacy 객체가 오지 않음. <code>access_logs.s3.enabled</code>는 <code>true</code> 그대로</td></tr>
+<tr><td>03:44:22</td><td>권한을 뺀 전송의 객체가 오지 않음. 같은 버킷의 다른 전송은 도착</td></tr>
+<tr><td>03:45:06</td><td>legacy 객체가 오지 않음</td></tr>
+<tr><td>03:45:56</td><td>버킷 정책 복구</td></tr>
+<tr><td>03:49:23</td><td>권한을 뺐던 전송의 객체 도착. 03:40부터 03:45까지의 기록</td></tr>
+<tr><td>03:50:06</td><td>legacy 객체 도착. 03:45부터 03:50까지의 기록</td></tr>
+<tr><td>04:04:22</td><td>마지막 객체 도착. 빠진 구간의 객체는 끝까지 오지 않음</td></tr>
+</tbody>
+</table></div>
+<p class="cap">2026-12-08. 객체 도착 시각은 버킷의 목록에서 확인</p>
+<p>보낸 13,200건이 권한을 빼지 않은 전송에는 모두 있었습니다. legacy에는 7,348건이 남아 03:35:15부터 03:45:00까지의 기록이 빠졌고 권한을 뺀 전송에는 10,348건이 남아 03:35:15부터 03:40:00까지의 기록이 빠졌습니다. 새 방식은 객체를 쓰는 시점이 늦어 03:40부터 03:45까지의 기록을 복구 뒤에 썼기 때문에 빠진 구간이 하나 적었습니다. 로드 밸런서 속성과 전송의 조회 결과에는 실패를 알리는 값이 없었고 <code>AWS/Logs</code> 네임스페이스에서도 전송 실패를 나타내는 지표를 찾지 못했습니다.</p>
+</div></details>
+<details class="more"><summary><span>명령과 출력: 로드 밸런서 삭제 뒤 남은 전송 소스와 전송</span></summary><div class="more-body prose">
+<p>전송 소스가 가리키는 로드 밸런서가 없어진 뒤에도 두 리소스는 조회되었습니다. 지우려면 전송, 전송 대상, 전송 소스 순서로 직접 삭제해야 합니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 둘째 ALB를 삭제 (03:13:55 UTC)
+aws elbv2 delete-load-balancer --load-balancer-arn "$ALB2_ARN"
+
+# 삭제 뒤에도 남아 있는 전송 소스와 전송
+aws logs get-delivery-source --name elb-log-lab-alb2-access \
+  --query 'deliverySource.[name,logType,resourceArns[0]]' --output text
+elb-log-lab-alb2-access	ALB_ACCESS_LOGS	arn:aws:elasticloadbalancing:ap-northeast-2:&lt;account-id&gt;:loadbalancer/app/&lt;alb2-name&gt;/&lt;alb2-id&gt;
+
+aws logs describe-deliveries \
+  --query "deliveries[?deliverySourceName=='elb-log-lab-alb2-access'].[id,deliverySourceName,deliveryDestinationType]" --output text
+&lt;delivery-id&gt;	elb-log-lab-alb2-access	S3</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s7"><header class="sec-head"><h2>6. legacy 유지와 전환의 판단 기준</h2><p class="lede">같은 리전의 SSE-S3 버킷 하나에 gzip 텍스트로 쌓는 구성이라면 legacy를 유지해도 기록에는 차이가 없었고 전환할 이유는 아래 표의 조건에서 생깁니다.</p></header><div class="prose">
+<p>문서에 따르면 legacy 로그는 계속 사용할 수 있고 종료일은 2026-12-08까지 공지되지 않았습니다. 기록 수와 필드 값이 같았으므로 지금의 버킷과 분석 도구에 불편이 없다면 서둘러 옮길 이유를 찾지 못했습니다. legacy에는 HTTP/2 오류 코드 필드 2개가 더 있고 ALB 객체가 더 일찍 도착합니다.</p>
+<p>전환에는 트레이드 오프가 있습니다. 표 5는 CloudWatch Logs 방식으로 옮겼을 때 얻는 것과 내주는 것을 항목별로 나눈 것입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>얻는 것</th><th>내주는 것</th></tr>
+</thead>
+<tbody>
+<tr><td>형식</td><td>plain, json, parquet 가운데 선택, Parquet는 Athena 스캔 규모 감소</td><td>Parquet 변환 요금, Parquet의 컬럼이 모두 문자열</td></tr>
+<tr><td>받는 곳</td><td>전송 6개, 다른 리전의 버킷, SSE-KMS 버킷</td><td>전송 수만큼 늘어나는 저장 용량</td></tr>
+<tr><td>도착 시간</td><td>없음</td><td>ALB 객체가 4분쯤 늦게 도착</td></tr>
+<tr><td>필드</td><td>NLB의 필드 선택</td><td>ALB의 HTTP/2 오류 코드 필드 2개</td></tr>
+<tr><td>운영</td><td>로드 밸런서 속성과 분리된 설정, 운영 중 경로 변경</td><td>늘어나는 버킷 정책 문장, 바꿀 수 없는 형식, 로드 밸런서 삭제 뒤 남는 리소스</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 5.</b> CloudWatch Logs 방식으로 전환할 때의 트레이드 오프. S3로 보내는 경우이고 이번 테스트에서 확인한 항목</p>
+<p>CloudWatch Logs 방식으로 S3에 보내는 것이 맞는 사례를 표 6에 정리했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>사례</th><th>CloudWatch Logs 방식으로 하는 일</th><th>조건</th></tr>
+</thead>
+<tbody>
+<tr><td>Athena로 특정 컬럼을 자주 집계하는 로그</td><td>Parquet 형식의 전송으로 받기</td><td>컬럼이 모두 문자열이라 <code>CAST</code> 필요, Parquet 변환 요금</td></tr>
+<tr><td>로그를 모으는 버킷이 다른 리전에 있는 경우</td><td>그 버킷을 전송 대상으로 지정</td><td>버킷 정책에 <code>delivery.logs.amazonaws.com</code> 허용</td></tr>
+<tr><td>SSE-KMS 암호화가 의무인 버킷에 ALB 로그를 두는 경우</td><td>SSE-KMS 버킷을 전송 대상으로 지정</td><td>고객 관리형 키의 키 정책에 같은 서비스 주체 허용</td></tr>
+<tr><td>보관용 텍스트와 분석용 Parquet를 함께 두는 경우</td><td>형식이 다른 전송을 둘 만들기</td><td>전송 소스 하나에 S3 전송 6개까지, 저장 용량은 전송 수만큼</td></tr>
+<tr><td>Hive 방식 파티션이나 시간 단위 경로가 필요한 경우</td><td><code>enableHiveCompatiblePath</code>와 <code>suffixPath</code> 지정</td><td>경로를 바꾸면 다음 주기부터 반영</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 6.</b> CloudWatch Logs 방식의 S3 전송이 맞는 사례. 이번 테스트에서 확인한 것만 정리</p>
+<p>맞지 않는 용도도 있습니다. ALB 로그를 되도록 빨리 받아야 하는 분석에는 legacy가 낫습니다. <code>target_error_code</code>와 <code>elb_error_code</code>를 쓰는 분석은 legacy에 남겨야 합니다. NLB의 TCP 리스너 연결은 어느 방식으로도 기록되지 않습니다.</p>
+<p>전환한다면 새 방식의 전송을 먼저 만들어 두 방식을 함께 활성화한 채로 테이블 정의와 쿼리를 34개 필드에 맞게 수정하고 조회 대상을 옮긴 뒤에 legacy 속성을 비활성화하는 순서가 안전합니다. 함께 활성화한 기간에는 저장 요금이 두 번 듭니다.</p>
+<p>이번 결과는 서울 리전에서 구성마다 한 번 실행한 값입니다. CloudWatch Logs와 Firehose로 보내는 전송, 다른 계정의 버킷, 여러 로드 밸런서에 규칙으로 로깅을 활성화하는 기능은 테스트하지 않았습니다.</p>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>What is left to decide when the logs only go to S3</h2></header><div class="prose">
+<p>Access logs of the Application Load Balancer (ALB) and the Network Load Balancer (NLB) have been enabled by writing an S3 bucket name into the load balancer attributes. A method that goes through Amazon CloudWatch Logs was added for the NLB in November 2025 and for the ALB in July 2026, and the documentation now calls the attribute-based method legacy.</p>
+<p>The new method uses vended logs of CloudWatch Logs. Vended logs are logs that an AWS service publishes on behalf of the user. You register the load balancer as a delivery source, create a delivery destination for the place that receives the logs, and connect the two with a delivery. The destination is Amazon S3, a CloudWatch Logs log group or Amazon Data Firehose, and for S3 each delivery sets its own file format and path. What the feature means is that where the logs go and in which format is decided and changed separately from the load balancer attributes.</p>
+<p>When the logs only go to S3, both methods left the same records. The differences were not only in the file format. They were also in the Region and the encryption of the bucket, the object path, the number of places one log can go to, and the time an object takes to arrive.</p>
+<p>I added an internal ALB and an internal NLB to an existing VPC in the Seoul Region, enabled both methods on each, and tested it myself. Every request carried a serial number, and I downloaded the objects that both methods left in S3 and matched them by that number.</p>
+<figure class="fig"><div class="canvas wide"><img src="alb-nlb-access-logs-legacy-vs-cloudwatch-logs-assets/fig01-setup-en.png" alt="Test setup. A client, an internal ALB, an internal NLB and 2 targets in the private subnets of an existing VPC, with the legacy attributes and CloudWatch Logs deliveries enabled together on each load balancer. A 20-minute steady run and a 1-minute burst were sent, and the methods were compared by serial number, arrival time, Athena scan size and by removing the write permission from the bucket policy" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Test setup. Both methods enabled on the same load balancers, recording the same requests</figcaption></figure>
+<p>The remaining question is whether logs that already land in S3 through the legacy method without trouble need to move, and what is gained and given up if they do.</p>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><h2>1. Load balancer attributes and delivery resources</h2><p class="lede">Legacy writes one bucket into the load balancer attributes, and the CloudWatch Logs method connects delivery resources created outside the load balancer.</p></header><div class="prose">
+<p>Figure 2 is the path of one request until it becomes an S3 object in each method. The blue lines are the request, the gray lines are the log path of the legacy method and the orange lines are the log path of the CloudWatch Logs method.</p>
+<figure class="fig"><div class="canvas wide"><img src="alb-nlb-access-logs-legacy-vs-cloudwatch-logs-assets/fig02-detail-architecture-en.png" alt="Detailed architecture of the two logging methods. A request from the client goes through the ALB and the NLB to the targets. The legacy method writes gzip text to the one bucket named in three load balancer attributes. The CloudWatch Logs method goes through a delivery source, a delivery and a delivery destination and writes to a bucket with a prefix per format, an SSE-KMS bucket and a bucket in the Tokyo Region. The panels below list the configurations the legacy attributes rejected, the limits of the CloudWatch Logs method, and the record content and charges" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Detailed architecture of the two logging methods. The configuration tested in the Seoul Region on 2026-12-08. The charges were not checked on a bill</figcaption></figure>
+<p>The legacy method is configured by the attributes <code>access_logs.s3.enabled</code>, <code>access_logs.s3.bucket</code> and <code>access_logs.s3.prefix</code> and nothing else. They hold one bucket and one prefix, and the only format is gzip-compressed text. When logging is enabled, Elastic Load Balancing writes a test file to the bucket to check the permission.</p>
+<p>With the CloudWatch Logs method the load balancer attributes do not change. A delivery source is created for each combination of load balancer and log type, the format goes into the delivery destination, and the path and the fields go into the delivery. According to the <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-cloudwatch-logs.html" target="_blank" rel="noopener">documentation</a>, legacy is on the Attributes tab of the console and the new method is on the Integrations tab.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Legacy method</th><th>CloudWatch Logs method</th></tr>
+</thead>
+<tbody>
+<tr><td>Where it is configured</td><td>Load balancer attributes</td><td>Delivery source, delivery destination and delivery in CloudWatch Logs</td></tr>
+<tr><td>Destinations</td><td>S3</td><td>S3, CloudWatch Logs, Firehose (only S3 tested)</td></tr>
+<tr><td>S3 file format</td><td>gzip text</td><td>plain, w3c, json, parquet</td></tr>
+<tr><td>S3 locations for one log</td><td>1 bucket and 1 prefix</td><td>Up to 6 deliveries per delivery source</td></tr>
+<tr><td>Service principal that writes to the bucket</td><td><code>logdelivery.elasticloadbalancing.amazonaws.com</code> for the ALB, <code>delivery.logs.amazonaws.com</code> for the NLB</td><td><code>delivery.logs.amazonaws.com</code></td></tr>
+<tr><td>ALB log types</td><td>Access, connection and health check logs, each with its own attributes</td><td>The same three types, each with its own delivery source</td></tr>
+<tr><td>Connections logged on the NLB</td><td>Connections of TLS listeners</td><td>Connections of TLS listeners</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> Configuration of the two methods. Checked against the documentation and by test on 2026-12-08</p>
+<p>Both methods could be enabled on the same load balancer and did not affect each other. This test used that to record the same requests on both sides. While both are on, each record is stored twice.</p>
+<details class="more"><summary><span>Commands and output: enabling the legacy attributes</span></summary><div class="more-body prose">
+<p>The command that enabled the legacy access logs of the ALB and its output. The NLB uses the same attribute names.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>aws elbv2 modify-load-balancer-attributes --load-balancer-arn "$ALB_ARN" \
+  --attributes Key=access_logs.s3.enabled,Value=true \
+               Key=access_logs.s3.bucket,Value=&lt;legacy-bucket&gt; \
+               Key=access_logs.s3.prefix,Value=alb \
+  --query 'Attributes[?starts_with(Key,`access_logs`)]' --output table
+
++-------------------------+--------------------+
+|           Key           |       Value        |
++-------------------------+--------------------+
+|  access_logs.s3.enabled |  true              |
+|  access_logs.s3.bucket  |  &lt;legacy-bucket&gt;   |
+|  access_logs.s3.prefix  |  alb               |
++-------------------------+--------------------+
+
+# Object in the bucket right after enabling (time, size, key)
+2026-12-08T03:02:01+00:00   90  alb/AWSLogs/&lt;account-id&gt;/ELBAccessLogTestFile</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Commands and output: creating a delivery source, a delivery destination and a delivery</span></summary><div class="more-body prose">
+<p>The commands that created one delivery of ALB access logs in Parquet, with the output of the last one. Deliveries in other formats repeat steps 2 and 3.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># 1. Delivery source: the load balancer and the log type
+aws logs put-delivery-source --name elb-log-lab-alb-access \
+  --resource-arn "$ALB_ARN" --log-type ALB_ACCESS_LOGS
+
+# 2. Delivery destination: where the logs go and the format
+aws logs put-delivery-destination --name elb-log-lab-alb-parquet --output-format parquet \
+  --delivery-destination-configuration destinationResourceArn=arn:aws:s3:::&lt;vended-bucket&gt;/alb-parquet
+
+# 3. Delivery: connects the source to the destination
+aws logs create-delivery --delivery-source-name elb-log-lab-alb-access \
+  --delivery-destination-arn arn:aws:logs:ap-northeast-2:&lt;account-id&gt;:delivery-destination:elb-log-lab-alb-parquet
+
+{
+    "delivery": {
+        "id": "&lt;delivery-id&gt;",
+        "arn": "arn:aws:logs:ap-northeast-2:&lt;account-id&gt;:delivery:&lt;delivery-id&gt;",
+        "deliverySourceName": "elb-log-lab-alb-access",
+        "deliveryDestinationArn": "arn:aws:logs:ap-northeast-2:&lt;account-id&gt;:delivery-destination:elb-log-lab-alb-parquet",
+        "deliveryDestinationType": "S3",
+        "recordFields": [
+            "type",
+            "time",
+            "elb",
+            ...
+        ],
+        "s3DeliveryConfiguration": {
+            "suffixPath": "{region}/{yyyy}/{MM}/{dd}/",
+            "enableHiveCompatiblePath": false
+        }
+    }
+}</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><h2>2. Options for S3 delivery beyond the format</h2><p class="lede">The new method delivered to a bucket in another Region and to an SSE-KMS bucket, both rejected by the legacy attributes, and split one log across 6 deliveries in different formats.</p></header><div class="prose">
+<p>I tried what changes for S3 delivery besides the choice of format, under the same conditions as the legacy attributes. In Table 2 the legacy side is the response to the command that changes the attributes, and the new side was confirmed by the objects that arrived in the bucket.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Option</th><th>Legacy attributes</th><th>CloudWatch Logs method</th></tr>
+</thead>
+<tbody>
+<tr><td>The same log to several places</td><td>Only one bucket and one prefix can be set</td><td>6 deliveries each stored the same records, a 7th returned <code>ConflictException</code></td></tr>
+<tr><td>A bucket in another Region</td><td>Error <code>is not located in the same region with ELB</code></td><td>Objects arrived in a bucket in the Tokyo Region</td></tr>
+<tr><td>A bucket encrypted with SSE-KMS</td><td>Error <code>Access Denied for bucket</code></td><td>Objects arrived, encryption <code>aws:kms</code></td></tr>
+<tr><td>Hive-compatible path (partitions as key=value)</td><td>None</td><td><code>aws-account-id=…/region=…/year=…/month=…/day=…</code></td></tr>
+<tr><td>Hourly path</td><td>None, daily at most</td><td><code>{HH}</code> added to <code>suffixPath</code></td></tr>
+<tr><td>Field delimiter</td><td>Space</td><td>Space, tab, comma</td></tr>
+<tr><td>Field selection</td><td>None</td><td>NLB: 22 of the 26 fields can be selected. ALB: all 34 are mandatory</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Results per option for S3 delivery. The bucket in another Region and the SSE-KMS bucket were tried with the connection logs and the health check logs of the ALB</p>
+<p>The bucket in another Region and the SSE-KMS bucket were tried with the connection logs and the health check logs of the ALB, because the access logs had already used their 6 deliveries. The <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/application/enable-access-logging.html" target="_blank" rel="noopener">documentation</a> says the bucket for legacy ALB logs must be in the same Region as the load balancer and supports only SSE-S3, so I expect the same result for access logs. SSE-S3 encrypts objects with keys managed by S3, and SSE-KMS with a key in AWS KMS. Legacy NLB logs support SSE-KMS buckets according to the documentation, so the encryption difference applies to the ALB only.</p>
+<p>Delivering to the SSE-KMS bucket required a statement in the key policy of the customer managed key that lets <code>delivery.logs.amazonaws.com</code> use the key. On the legacy side the same error came back even after the service principal of Elastic Load Balancing was added to the key policy.</p>
+<p>The format is fixed when the delivery destination is created and could not be changed afterwards. Changing it means creating a new delivery destination. The path could be changed while the delivery was running: the objects of the first cycle after the change still went to the old path, and from the next cycle they went to the new one.</p>
+<p>Field selection was not what the documentation led me to expect. All 34 fields of the ALB access log are mandatory, so a delivery with a subset was rejected with <code>Mandatory record fields are missing</code>. For the NLB a delivery with 22 fields, without the 4 certificate fields of mutual TLS (mTLS), was created.</p>
+<details class="more"><summary><span>Commands and output: a 7th delivery, a bucket in another Region, an SSE-KMS bucket</span></summary><div class="more-body prose">
+<p>The two buckets the legacy attributes rejected, and the objects the CloudWatch Logs method delivered to the same buckets. The bucket in the Tokyo Region uses SSE-S3 as its default encryption, hence <code>AES256</code>.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># A 7th S3 delivery on one delivery source
+aws logs create-delivery --delivery-source-name elb-log-lab-alb-access \
+  --delivery-destination-arn arn:aws:logs:ap-northeast-2:&lt;account-id&gt;:delivery-destination:elb-log-lab-alb-tokyo
+
+An error occurred (ConflictException) when calling the CreateDelivery operation: Maximum number of deliveries (6) for destination type S3 has been reached.
+
+# A bucket in the Tokyo Region in the legacy attributes (tried with the connection log attributes)
+aws elbv2 modify-load-balancer-attributes --load-balancer-arn "$ALB_ARN" \
+  --attributes Key=connection_logs.s3.enabled,Value=true \
+               Key=connection_logs.s3.bucket,Value=&lt;tokyo-bucket&gt; \
+               Key=connection_logs.s3.prefix,Value=legacy-conn
+
+An error occurred (InvalidConfigurationRequest) when calling the ModifyLoadBalancerAttributes operation: S3Bucket: &lt;tokyo-bucket&gt; is not located in the same region with ELB: app/&lt;alb-name&gt;/&lt;alb-id&gt;
+
+# An SSE-KMS bucket in the legacy attributes (tried with the health check log attributes)
+aws elbv2 modify-load-balancer-attributes --load-balancer-arn "$ALB_ARN" \
+  --attributes Key=health_check_logs.s3.enabled,Value=true \
+               Key=health_check_logs.s3.bucket,Value=&lt;kms-bucket&gt; \
+               Key=health_check_logs.s3.prefix,Value=legacy-hc
+
+An error occurred (InvalidConfigurationRequest) when calling the ModifyLoadBalancerAttributes operation: Access Denied for bucket: &lt;kms-bucket&gt;. Please check S3bucket permission
+
+# Objects the CloudWatch Logs method delivered to the same two buckets (encryption, type, size)
+aws s3api head-object --bucket &lt;kms-bucket&gt; --key "$KEY" \
+  --query '[ServerSideEncryption, ContentType, ContentLength]' --output text
+aws:kms	application/x-gzip	640
+
+aws s3api head-object --bucket &lt;tokyo-bucket&gt; --region ap-northeast-1 --key "$KEY" \
+  --query '[ServerSideEncryption, ContentType, ContentLength]' --output text
+AES256	application/x-gzip	640</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Commands and output: format change, field selection, path change</span></summary><div class="more-body prose">
+<p>The path was changed at 03:11:46 UTC. The objects that arrived at 03:14:22 went to the old path, and from 03:19:22 they went to the new one.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Changing the format of an existing delivery destination
+aws logs put-delivery-destination --name elb-log-lab-alb-csv --output-format json \
+  --delivery-destination-configuration destinationResourceArn=arn:aws:s3:::&lt;vended-bucket&gt;/alb-csv
+
+An error occurred (ValidationException) when calling the PutDeliveryDestination operation: Update to existing Delivery Destination with new Output Format is not allowed. Please create a new Delivery Destination instead.
+
+# A delivery with only 7 fields of the ALB access log
+aws logs create-delivery --delivery-source-name elb-log-lab-alb-access \
+  --delivery-destination-arn arn:aws:logs:ap-northeast-2:&lt;account-id&gt;:delivery-destination:elb-log-lab-alb-sub \
+  --record-fields type time elb client_port target_port elb_status_code request_line
+
+An error occurred (ValidationException) when calling the CreateDelivery operation: Mandatory record fields are missing
+
+# A delivery with only the 22 mandatory fields of the NLB access log
+aws logs create-delivery --delivery-source-name elb-log-lab-nlb-access \
+  --delivery-destination-arn arn:aws:logs:ap-northeast-2:&lt;account-id&gt;:delivery-destination:elb-log-lab-nlb-min \
+  --record-fields type version time elb listener client_port destination_port connection_time \
+    tls_handshake_time received_bytes sent_bytes incoming_tls_alert chosen_cert_arn chosen_cert_serial \
+    tls_cipher tls_protocol_version tls_keyexchange domain_name alpn_fe_protocol alpn_be_protocol \
+    alpn_client_preference_list tls_connection_creation_time \
+  --query 'delivery.{id:id,s3:s3DeliveryConfiguration,nFields:length(recordFields)}'
+{
+    "id": "&lt;delivery-id&gt;",
+    "s3": {
+        "suffixPath": "{region}/{yyyy}/{MM}/{dd}/",
+        "enableHiveCompatiblePath": false
+    },
+    "nFields": 22
+}
+
+# Changing the path of a running delivery (03:11:46 UTC)
+aws logs update-delivery-configuration --id &lt;delivery-id&gt; \
+  --s3-delivery-configuration '{"suffixPath":"hourly/{yyyy}/{MM}/{dd}/{HH}/","enableHiveCompatiblePath":false}'</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Object paths created in the buckets</span></summary><div class="more-body prose">
+<p>File names follow the same rule in both methods and differ only in the random string at the end and the extension. Parquet objects end in <code>.log.parquet</code>.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Legacy method
+&lt;legacy-bucket&gt;/alb/AWSLogs/&lt;account-id&gt;/elasticloadbalancing/ap-northeast-2/2026/12/08/
+  &lt;account-id&gt;_elasticloadbalancing_ap-northeast-2_app.&lt;alb-name&gt;.&lt;alb-id&gt;_20261208T0330Z_&lt;node-ip&gt;_v59caf1l.log.gz
+
+# CloudWatch Logs method, default path
+&lt;vended-bucket&gt;/alb-json/AWSLogs/&lt;account-id&gt;/elasticloadbalancing/ap-northeast-2/2026/12/08/
+  &lt;account-id&gt;_elasticloadbalancing_ap-northeast-2_app.&lt;alb-name&gt;.&lt;alb-id&gt;_20261208T0330Z_&lt;node-ip&gt;_38fe023c.log.gz
+&lt;vended-bucket&gt;/alb-parquet/AWSLogs/&lt;account-id&gt;/elasticloadbalancing/ap-northeast-2/2026/12/08/
+  &lt;account-id&gt;_elasticloadbalancing_ap-northeast-2_app.&lt;alb-name&gt;.&lt;alb-id&gt;_20261208T0305Z_&lt;node-ip&gt;_9b9a545c.log.parquet
+
+# enableHiveCompatiblePath=true
+&lt;vended-bucket&gt;/alb-hive/AWSLogs/aws-account-id=&lt;account-id&gt;/elasticloadbalancing/region=ap-northeast-2/year=2026/month=12/day=08/
+
+# enableHiveCompatiblePath=true with {HH} in suffixPath (health check logs)
+&lt;vended-bucket&gt;/alb-hour/AWSLogs/aws-account-id=&lt;account-id&gt;/elasticloadbalancing/region=ap-northeast-2/year=2026/month=12/day=08/hour=03/
+
+# After suffixPath was changed to hourly/{yyyy}/{MM}/{dd}/{HH}/
+&lt;vended-bucket&gt;/alb-csv/AWSLogs/&lt;account-id&gt;/elasticloadbalancing/hourly/2026/12/08/03/</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><h2>3. File size and Athena scan size per format</h2><p class="lede">Record counts and field values matched between the methods, and a one-column query scanned 36.4 MB on legacy and 30.5 KB on the Parquet delivery.</p></header><div class="prose">
+<p>I sent 390,400 requests to the ALB and 26,100 connections to the TLS listener of the NLB, and legacy and every format of the new method held the same number of records. Matching by serial number found no missing and no duplicate record, and comparing the field values of the same request between legacy, JSON and Parquet found no difference.</p>
+<p>What differs is the number of fields. A legacy ALB log line has 36 fields and the new method has 34. The two that the new method lacks are <code>target_error_code</code> and <code>elb_error_code</code> at the end of the line, the error codes of an HTTP/2 stream that ended with <code>RST_STREAM</code>. The NLB had 26 fields in both methods.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Format</th><th>Fields</th><th>Stored size</th><th>Per record</th><th>1-column query</th><th>2-column query</th><th>All-column query</th></tr>
+</thead>
+<tbody>
+<tr><td>legacy gzip text</td><td class="num">36</td><td class="num">36.4 MB</td><td class="num">93.3 bytes</td><td class="num">36.4 MB</td><td class="num">36.4 MB</td><td class="num">36.4 MB</td></tr>
+<tr><td>plain, w3c</td><td class="num">34</td><td class="num">24.9 MB</td><td class="num">63.9 bytes</td><td class="num">-</td><td class="num">-</td><td class="num">-</td></tr>
+<tr><td>json</td><td class="num">34</td><td class="num">28.5 MB</td><td class="num">73.0 bytes</td><td class="num">28.5 MB</td><td class="num">28.5 MB</td><td class="num">28.5 MB</td></tr>
+<tr><td>parquet</td><td class="num">34</td><td class="num">18.7 MB</td><td class="num">47.9 bytes</td><td class="num">30.5 KB</td><td class="num">9.3 MB</td><td class="num">17.2 MB</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> Stored size per format and Amazon Athena scan size for 390,400 ALB records. Engine version 3, 3 runs per query, plain and w3c not queried</p>
+<p>The scan size is the amount of data a query reads to produce its result. gzip text and JSON were read in full by every query, and Parquet was read only for the columns the query uses. Athena charges for that amount, so the gap grows with the share of queries that aggregate a few columns. The run time was 5.3 to 6.4 seconds on the legacy table and 0.6 to 1.0 seconds on the Parquet table, but with tens of megabytes of data these times do not carry over to a large data set.</p>
+<p>The objects of the plain and w3c deliveries were identical byte for byte. The gzip files of the new method were about 30% smaller than legacy for almost the same text, which I attribute to a difference in compression settings. All 34 Parquet columns are strings and the compression is GZIP. Calculations on processing times or byte counts need a <code>CAST</code> in the query.</p>
+<details class="more"><summary><span>The same request in the legacy file and in the files of the CloudWatch Logs method</span></summary><div class="more-body prose">
+<p>One request with the same serial number, found in three files. Addresses and identifiers are masked.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Legacy: 36 fields, the last two are target_error_code and elb_error_code
+http 2026-12-08T03:25:08.058966Z app/&lt;alb-name&gt;/&lt;alb-id&gt; &lt;client-ip&gt;:40240 &lt;target-ip&gt;:80 0.000 0.001 0.000 200 200 217 164 "GET http://&lt;alb-dns&gt;:80/r/b1/0123456/api/v1/cart/423606?session=...&amp;page=13&amp;lang=ko HTTP/1.1" "curl/8.11.1" - - arn:aws:elasticloadbalancing:ap-northeast-2:&lt;account-id&gt;:targetgroup/&lt;tg-name&gt;/&lt;tg-id&gt; "Root=1-6b177894-..." "-" "-" 0 2026-12-08T03:25:08.057000Z "forward" "-" "-" "&lt;target-ip&gt;:80" "200" "-" "-" TID_... "-" "-" "-" &lt;node-ip&gt; "-" "-"
+
+# CloudWatch Logs method, plain: 34 fields, ends at ip_address
+http 2026-12-08T03:25:08.058966Z app/&lt;alb-name&gt;/&lt;alb-id&gt; &lt;client-ip&gt;:40240 &lt;target-ip&gt;:80 0.000 0.001 0.000 200 200 217 164 "GET http://&lt;alb-dns&gt;:80/r/b1/0123456/api/v1/cart/423606?session=...&amp;page=13&amp;lang=ko HTTP/1.1" "curl/8.11.1" - - arn:aws:elasticloadbalancing:ap-northeast-2:&lt;account-id&gt;:targetgroup/&lt;tg-name&gt;/&lt;tg-id&gt; "Root=1-6b177894-..." "-" "-" 0 2026-12-08T03:25:08.057000Z "forward" "-" "-" "&lt;target-ip&gt;:80" "200" "-" "-" TID_... "-" "-" "-" &lt;node-ip&gt;
+
+# CloudWatch Logs method, json: the same 34 fields as keys with string values
+{"request_line":"GET http://&lt;alb-dns&gt;:80/r/b1/0123456/api/v1/cart/423606?session=...&amp;page=13&amp;lang=ko HTTP/1.1","user_agent":"curl/8.11.1","trace_id":"Root=1-6b177894-...","domain_name":"-","chosen_cert_arn":"-","actions_executed":"forward","redirect_url":"-","error_reason":"-","target_port_list":"&lt;target-ip&gt;:80","target_status_code_list":"200","classification":"-","classification_reason":"-","transformed_host":"-","transformed_uri":"-","request_transform_status":"-","type":"http","time":"2026-12-08T03:25:08.058966Z","elb":"app/&lt;alb-name&gt;/&lt;alb-id&gt;","client_port":"&lt;client-ip&gt;:40240","target_port":"&lt;target-ip&gt;:80","request_processing_time":"0.000","target_processing_time":"0.001","response_processing_time":"0.000","elb_status_code":"200","target_status_code":"200","received_bytes":"217","sent_bytes":"164","ssl_cipher":"-","ssl_protocol":"-","target_group_arn":"arn:aws:elasticloadbalancing:ap-northeast-2:&lt;account-id&gt;:targetgroup/&lt;tg-name&gt;/&lt;tg-id&gt;","matched_rule_priority":"0","request_creation_time":"2026-12-08T03:25:08.057000Z","conn_trace_id":"TID_...","ip_address":"&lt;node-ip&gt;"}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Athena table definition and queries</span></summary><div class="more-body prose">
+<p>The legacy table uses the regex SerDe and the JSON table uses the JSON SerDe. The queries ran with only the table name changed.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>-- Table over the Parquet delivery. All 34 columns are string
+CREATE EXTERNAL TABLE IF NOT EXISTS alb_parquet (
+  type string, time string, elb string, client_port string, target_port string,
+  request_processing_time string, target_processing_time string, response_processing_time string,
+  elb_status_code string, target_status_code string, received_bytes string, sent_bytes string,
+  request_line string, user_agent string, ssl_cipher string, ssl_protocol string,
+  target_group_arn string, trace_id string, domain_name string, chosen_cert_arn string,
+  matched_rule_priority string, request_creation_time string, actions_executed string,
+  redirect_url string, error_reason string, target_port_list string, target_status_code_list string,
+  classification string, classification_reason string, conn_trace_id string, transformed_host string,
+  transformed_uri string, request_transform_status string, ip_address string)
+STORED AS PARQUET
+LOCATION 's3://&lt;vended-bucket&gt;/alb-parquet/AWSLogs/&lt;account-id&gt;/elasticloadbalancing/ap-northeast-2/';
+
+-- q1: requests per status code (1 column)
+SELECT elb_status_code, count(*) AS c FROM alb_parquet GROUP BY 1 ORDER BY 1;
+
+-- q2: requests and p99 processing time per API (2 columns)
+SELECT regexp_extract(request_line, '/api/v1/([a-z]+)/', 1) AS api, count(*) AS c,
+       approx_percentile(CAST(target_processing_time AS double), 0.99) AS p99
+FROM alb_parquet WHERE elb_status_code = '200' GROUP BY 1 ORDER BY 1;
+
+-- q3: finding one request (all columns)
+SELECT * FROM alb_parquet WHERE request_line LIKE '%/r/b1/0123456/%';</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Scan size and run time of every query</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Query</th><th>Table</th><th>Scanned (bytes)</th><th>Run time</th></tr>
+</thead>
+<tbody>
+<tr><td>q1 requests per status code</td><td>legacy</td><td class="num">36,428,793</td><td class="num">about 5.3 s</td></tr>
+<tr><td>q1 requests per status code</td><td>json</td><td class="num">28,484,092</td><td class="num">about 4.2 s</td></tr>
+<tr><td>q1 requests per status code</td><td>parquet</td><td class="num">30,510</td><td class="num">about 0.6 s</td></tr>
+<tr><td>q2 p99 processing time per API</td><td>legacy</td><td class="num">36,428,793</td><td class="num">about 5.8 s</td></tr>
+<tr><td>q2 p99 processing time per API</td><td>json</td><td class="num">28,484,092</td><td class="num">about 4.6 s</td></tr>
+<tr><td>q2 p99 processing time per API</td><td>parquet</td><td class="num">9,251,667</td><td class="num">about 1.0 s</td></tr>
+<tr><td>q3 finding one request</td><td>legacy</td><td class="num">36,428,793</td><td class="num">about 6.4 s</td></tr>
+<tr><td>q3 finding one request</td><td>json</td><td class="num">28,484,092</td><td class="num">about 5.5 s</td></tr>
+<tr><td>q3 finding one request</td><td>parquet</td><td class="num">17,195,540</td><td class="num">about 0.8 s</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Three runs. The scan size was the same in all three, and the three tables returned the same rows</p>
+<p>For the 26,100 NLB records, legacy and plain were both 307,377 bytes, JSON was 406,291 bytes and Parquet was 306,971 bytes. NLB log lines are short, so the format made little difference to the size.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><h2>4. Object arrival time per method</h2><p class="lede">On the ALB the objects of the new method arrived about 4 minutes 18 seconds after the legacy objects with the same records, and on the NLB both arrived at the same time.</p></header><div class="prose">
+<p>I measured from the time written in a record to the time the object holding it appeared in the bucket. Both methods build files per 5-minute window, so a record written at the start of a window waits the longest.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Run</th><th>Legacy method</th><th>CloudWatch Logs method</th></tr>
+</thead>
+<tbody>
+<tr><td>ALB steady, 20 minutes</td><td>5.5 s to 305.3 s, median 155.3 s</td><td>261.5 s to 565 s, median 413.5 s</td></tr>
+<tr><td>ALB burst, about 1 minute</td><td>5.3 s to 71.3 s, median 38.6 s</td><td>213 s to 297 s</td></tr>
+<tr><td>NLB steady, 20 minutes</td><td>62 s to 362 s, median 213 s</td><td>Same as legacy</td></tr>
+<tr><td>NLB burst, about 1 minute</td><td>69 s to 122 s</td><td>Same as legacy</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 4.</b> Time from the record to the arrival of its object. The steady run and the burst ran once each</p>
+<p>The legacy ALB objects arrived 6 seconds after each 5-minute boundary, and the objects of the new method with the same records arrived 4 minutes 16 to 18 seconds after that. The gap was wider in the burst. Legacy wrote an object 12 seconds after the burst ended without waiting for the 5-minute boundary, and the new method arrived on its usual cycle. The objects of the 6 deliveries came in one after another over 30 seconds.</p>
+<p>On the NLB the objects of both methods had the same arrival time, the same file name and, for the plain format, the same number of bytes. The bucket policy for legacy NLB logs also names <code>delivery.logs.amazonaws.com</code> as the service principal, so I assume legacy already uses the same delivery path. On the NLB, moving to the new method changes only the options for S3 delivery.</p>
+<p>The 2,000 connections sent to the TCP listener of the NLB left no record in either method. This matches the documentation, which says NLB access logs record only connections of TLS listeners, and the new method does not change it.</p>
+<details class="more"><summary><span>Arrival times of the ALB objects</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>5-minute window of the records (UTC)</th><th>Legacy object</th><th>CloudWatch Logs object (json)</th></tr>
+</thead>
+<tbody>
+<tr><td>03:00 to 03:05</td><td>03:05:06</td><td>03:09:22</td></tr>
+<tr><td>03:05 to 03:10</td><td>03:10:06</td><td>03:14:23</td></tr>
+<tr><td>03:10 to 03:15</td><td>03:15:06</td><td>03:19:23</td></tr>
+<tr><td>03:15 to 03:20</td><td>03:20:06</td><td>03:24:24</td></tr>
+<tr><td>03:20 to 03:25</td><td>03:25:06</td><td>03:29:27</td></tr>
+<tr><td>03:25 to 03:26, burst</td><td>03:26:12</td><td>03:29:57</td></tr>
+</tbody>
+</table></div>
+<p class="cap">2026-12-08. The burst was sent from 03:24:57 to 03:26:00</p>
+<p>The new method put a record into the file of the next window once its time crossed a 5-minute boundary, and legacy put everything up to the moment it wrote the object into one file. So each cycle of the new method produced one more small object holding the few records right after the boundary.</p>
+</div></details>
+<details class="more"><summary><span>How it was measured</span></summary><div class="more-body prose">
+<ul>
+<li>The client put the run name and a serial number into the path for the ALB and into the TLS server name (SNI) for the NLB.</li>
+<li>I downloaded the buckets of both methods, extracted the serial number of every record, and counted the requests sent, the records logged and the duplicates per run.</li>
+<li>The time to arrival is the <code>LastModified</code> of the object minus the <code>time</code> field of the record.</li>
+<li>The ALB traffic came from one client and entered through a single ALB node. The number of files with several nodes was not checked.</li>
+</ul>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><h2>5. Charges and operations</h2><p class="lede">According to the announcements neither method charges for delivery to S3, and records from a period without write permission on the bucket were not filled in later by either method.</p></header><div class="prose">
+<p>For the legacy method the <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-access-logs.html" target="_blank" rel="noopener">documentation</a> says you pay the S3 storage cost and nothing for sending the log files to S3. For the new method the <a href="https://aws.amazon.com/about-aws/whats-new/2026/07/amazon-cloudwatch-logs/" target="_blank" rel="noopener">announcement</a> says delivery to S3 is free and Parquet conversion is charged. The conversion price for the Seoul Region in the AWS Price List API on 2026-12-08 was 0.046 USD per GB.</p>
+<p>One thing I could not confirm. The general description in the CloudWatch Logs documentation and the Price List carry a separate price for delivering vended logs to S3, and this test stayed under 1 GB, so the bill could not show which applies. Before enabling it on a load balancer with heavy traffic, check one day of usage by usage type in Cost Explorer.</p>
+<p>In operations the differences were the limits, the bucket policy, the resources left behind and the behavior when the permission is missing.</p>
+<ul>
+<li>One delivery source took up to 6 S3 deliveries, and changing the format required a new delivery destination.</li>
+<li>Each time a delivery was created, CloudWatch Logs appended a statement to the bucket policy, 13 statements for 13 deliveries. It appended nothing when a statement with a wider prefix was already there.</li>
+<li>The delivery source and the delivery remained after the load balancer was deleted. The legacy attributes disappear with the load balancer.</li>
+<li>When the write permission was removed from the bucket policy for 10 minutes 32 seconds, the legacy attribute stayed enabled and the description of the delivery showed no error. 5,852 records of that period were missing in legacy and 2,852 in the delivery that lost its permission, and they were not filled in after the permission was restored.</li>
+</ul>
+<p>The last item is the same for both methods. With either one, noticing that logging has stopped takes a separate check that objects keep appearing in the bucket on time. Deliveries to other prefixes of the same bucket were not affected.</p>
+<details class="more"><summary><span>Prices and items not confirmed</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Value</th><th>Source</th></tr>
+</thead>
+<tbody>
+<tr><td>Legacy log delivery</td><td>No delivery charge, S3 storage cost</td><td>ELB documentation</td></tr>
+<tr><td>S3 delivery of the new method</td><td>Free</td><td>Announcements of November 2025 and July 2026</td></tr>
+<tr><td>Parquet conversion, N. Virginia</td><td>0.035 USD per GB</td><td>Announcements</td></tr>
+<tr><td>Parquet conversion, N. Virginia</td><td>0.03 USD per GB</td><td>AWS Price List API</td></tr>
+<tr><td>Parquet conversion, Seoul</td><td>0.046 USD per GB</td><td>AWS Price List API</td></tr>
+<tr><td>S3 delivery of vended logs, Seoul</td><td>From 0.38 USD per GB, tiered</td><td>AWS Price List API</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Looked up on 2026-12-08. No value was confirmed on a bill</p>
+<p>The Parquet conversion price for N. Virginia differed between the announcements and the Price List API. An ALB record in this test was about 717 bytes before compression. If the conversion charge applies to the uncompressed size, 100 million records cost around 3 USD, and that assumption was not confirmed on a bill either.</p>
+</div></details>
+<details class="more"><summary><span>Timeline of the write-permission test</span></summary><div class="more-body prose">
+<p>While the ALB received 10 requests per second, I removed from the bucket policies the statement that lets the legacy logs be written and the statement used by one delivery of the new method (json with the Hive path), and then put them back.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Time (UTC)</th><th>Action and observation</th></tr>
+</thead>
+<tbody>
+<tr><td>03:35:15</td><td>Requests to the ALB start at 10 per second. 13,200 requests until 03:57:15</td></tr>
+<tr><td>03:35:24</td><td>The write statements are removed from both bucket policies</td></tr>
+<tr><td>03:40:06</td><td>No legacy object. <code>access_logs.s3.enabled</code> is still <code>true</code></td></tr>
+<tr><td>03:44:22</td><td>No object from the delivery without permission. The other delivery to the same bucket arrives</td></tr>
+<tr><td>03:45:06</td><td>No legacy object</td></tr>
+<tr><td>03:45:56</td><td>The bucket policies are restored</td></tr>
+<tr><td>03:49:23</td><td>An object from the delivery that had lost its permission arrives. Records of 03:40 to 03:45</td></tr>
+<tr><td>03:50:06</td><td>A legacy object arrives. Records of 03:45 to 03:50</td></tr>
+<tr><td>04:04:22</td><td>The last object arrives. The objects of the missing period never came</td></tr>
+</tbody>
+</table></div>
+<p class="cap">2026-12-08. Arrival times are from the object listing of the buckets</p>
+<p>All 13,200 requests were in the delivery that kept its permission. Legacy kept 7,348 and lacked the records from 03:35:15 to 03:45:00, and the delivery without permission kept 10,348 and lacked the records from 03:35:15 to 03:40:00. The new method writes its objects later, so it wrote the records of 03:40 to 03:45 after the restore and lost one window fewer. Neither the load balancer attributes nor the description of the delivery showed a value that signals the failure, and I found no metric for failed deliveries in the <code>AWS/Logs</code> namespace.</p>
+</div></details>
+<details class="more"><summary><span>Commands and output: the delivery source and the delivery left after deleting a load balancer</span></summary><div class="more-body prose">
+<p>Both resources could still be read after the load balancer they point to was gone. Removing them means deleting the delivery, the delivery destination and the delivery source yourself, in that order.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Deleting a second ALB (03:13:55 UTC)
+aws elbv2 delete-load-balancer --load-balancer-arn "$ALB2_ARN"
+
+# The delivery source and the delivery that remain after the deletion
+aws logs get-delivery-source --name elb-log-lab-alb2-access \
+  --query 'deliverySource.[name,logType,resourceArns[0]]' --output text
+elb-log-lab-alb2-access	ALB_ACCESS_LOGS	arn:aws:elasticloadbalancing:ap-northeast-2:&lt;account-id&gt;:loadbalancer/app/&lt;alb2-name&gt;/&lt;alb2-id&gt;
+
+aws logs describe-deliveries \
+  --query "deliveries[?deliverySourceName=='elb-log-lab-alb2-access'].[id,deliverySourceName,deliveryDestinationType]" --output text
+&lt;delivery-id&gt;	elb-log-lab-alb2-access	S3</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s7"><header class="sec-head"><h2>6. When to keep legacy and when to move</h2><p class="lede">With gzip text in one SSE-S3 bucket in the same Region, keeping legacy made no difference to the records, and the reasons to move come from the conditions in the table below.</p></header><div class="prose">
+<p>The documentation says legacy logs remain available, and no end date had been announced as of 2026-12-08. The record counts and field values matched, so I found no reason to hurry if the current bucket and analysis tools cause no trouble. Legacy also has 2 more fields for HTTP/2 error codes, and its ALB objects arrive earlier.</p>
+<p>Moving has trade-offs. Table 5 splits what moving to the CloudWatch Logs method gains and what it gives up, item by item.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Gained</th><th>Given up</th></tr>
+</thead>
+<tbody>
+<tr><td>Format</td><td>A choice of plain, json and parquet. Parquet lowers the Athena scan size</td><td>Parquet conversion charge. All Parquet columns are strings</td></tr>
+<tr><td>Destinations</td><td>6 deliveries, a bucket in another Region, an SSE-KMS bucket</td><td>Storage that grows with the number of deliveries</td></tr>
+<tr><td>Arrival time</td><td>Nothing</td><td>ALB objects arrive about 4 minutes later</td></tr>
+<tr><td>Fields</td><td>Field selection for the NLB</td><td>The 2 HTTP/2 error code fields of the ALB</td></tr>
+<tr><td>Operations</td><td>Configuration separate from the load balancer attributes, path changes while running</td><td>More bucket policy statements, a format that cannot be changed, resources left after the load balancer is deleted</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 5.</b> Trade-offs of moving to the CloudWatch Logs method. For delivery to S3, items confirmed in this test</p>
+<p>Table 6 lists the cases where sending to S3 through the CloudWatch Logs method fits.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Use case</th><th>What the CloudWatch Logs method does</th><th>Conditions</th></tr>
+</thead>
+<tbody>
+<tr><td>Logs that Athena often aggregates by a few columns</td><td>Receive them through a delivery in Parquet</td><td>All columns are strings, so <code>CAST</code> is needed. Parquet conversion charge</td></tr>
+<tr><td>The bucket that collects logs is in another Region</td><td>Set that bucket as the delivery destination</td><td>The bucket policy allows <code>delivery.logs.amazonaws.com</code></td></tr>
+<tr><td>ALB logs must go to a bucket where SSE-KMS is required</td><td>Set the SSE-KMS bucket as the delivery destination</td><td>The key policy of the customer managed key allows the same service principal</td></tr>
+<tr><td>Text for retention and Parquet for analysis side by side</td><td>Create two deliveries in different formats</td><td>Up to 6 S3 deliveries per delivery source. Storage grows with the number of deliveries</td></tr>
+<tr><td>Hive-style partitions or an hourly path are needed</td><td>Set <code>enableHiveCompatiblePath</code> and <code>suffixPath</code></td><td>A path change takes effect from the next cycle</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 6.</b> Use cases that fit S3 delivery through the CloudWatch Logs method. Only what this test confirmed</p>
+<p>Some uses do not fit. For analysis that needs ALB logs as early as possible, legacy is the better fit. Analysis that uses <code>target_error_code</code> and <code>elb_error_code</code> has to stay on legacy. Connections of NLB TCP listeners are logged by neither method.</p>
+<p>If you move, the safe order is to create the deliveries of the new method first, keep both methods on while you change the table definitions and queries to the 34 fields, move the queries over, and then turn off the legacy attributes. While both are on, storage is paid twice.</p>
+<p>These results are from one run per configuration in the Seoul Region. Delivery to CloudWatch Logs and Firehose, a bucket in another account and the rules that enable logging across load balancers were not tested.</p>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-cloudwatch-logs.html" target="_blank" rel="noopener">CloudWatch Logs for your Application Load Balancer</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-08</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/load-balancer-cloudwatch-logs.html" target="_blank" rel="noopener">CloudWatch logs for your Network Load Balancer</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-08</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://aws.amazon.com/about-aws/whats-new/2026/07/amazon-cloudwatch-logs/" target="_blank" rel="noopener">Amazon CloudWatch Logs now supports Application Load Balancer logs</a></td><td class="nowrap"><span class="l-ko">What's New</span><span class="l-en">What's New</span></td><td class="nowrap num">2026-12-08</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://aws.amazon.com/about-aws/whats-new/2025/11/amazon-cloudwatch-supports-logs-network-load-balancer-access-logs/" target="_blank" rel="noopener">Amazon CloudWatch Logs now supports Network Load Balancer access logs</a></td><td class="nowrap"><span class="l-ko">What's New</span><span class="l-en">What's New</span></td><td class="nowrap num">2026-12-08</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-access-logs.html" target="_blank" rel="noopener">Access logs for your Application Load Balancer</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-08</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/application/enable-access-logging.html" target="_blank" rel="noopener">Enable access logs for your Application Load Balancer</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-08</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/load-balancer-access-logs.html" target="_blank" rel="noopener">Access logs for your Network Load Balancer</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-08</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/AWS-logs-infrastructure-V2-S3.html" target="_blank" rel="noopener">Logs sent to Amazon S3 (Amazon CloudWatch Logs)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-08</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/AWS-logs-and-resource-policy.html" target="_blank" rel="noopener">Enable logging from AWS services (Amazon CloudWatch Logs)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-08</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://aws.amazon.com/cloudwatch/pricing/" target="_blank" rel="noopener">Amazon CloudWatch Pricing</a></td><td class="nowrap"><span class="l-ko">요금 페이지</span><span class="l-en">Pricing page</span></td><td class="nowrap num">2026-12-08</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">2026년 12월 8일 서울 리전(ap-northeast-2)의 기존 VPC에 내부용 ALB와 NLB, 대상 2대, 클라이언트 1대를 추가해서 확인했습니다. 스테디 20분과 버스트 약 1분의 트래픽을 한 번씩 보냈고 Amazon Athena 쿼리는 엔진 버전 3에서 세 번씩 실행했습니다.</span><span class="l-en">Checked on December 8, 2026 in the Seoul Region (ap-northeast-2) with an internal ALB, an internal NLB, 2 targets and 1 client added to an existing VPC. A 20-minute steady run and a burst of about 1 minute were each sent once, and the Amazon Athena queries ran three times each on engine version 3.</span></p>
+<p><span class="l-ko">모든 구성은 한 번씩 실행했습니다. ALB 트래픽은 클라이언트 한 대에서 보내 ALB 노드 하나로 들어갔고 도착 시간은 그 조건에서 얻은 값입니다. 다른 리전의 버킷과 SSE-KMS 버킷은 ALB의 연결 로그와 상태 확인 로그로 시도했습니다.</span><span class="l-en">Every configuration ran once. The ALB traffic came from a single client and entered through one ALB node, so the arrival times are for that condition. The bucket in another Region and the SSE-KMS bucket were tried with the connection logs and the health check logs of the ALB.</span></p>
+<p><span class="l-ko">요금은 발표문과 2026년 12월 8일에 AWS Price List API에서 조회한 단가이고 청구서로 확인하지 않았습니다. CloudWatch Logs와 Firehose로 보내는 전송, 다른 계정의 버킷, 여러 로드 밸런서에 규칙으로 로깅을 활성화하는 기능은 테스트하지 않았습니다. 문서의 내용은 2026년 12월 8일에 확인했습니다.</span><span class="l-en">The charges are from the announcements and from the AWS Price List API on December 8, 2026, and were not checked on a bill. Delivery to CloudWatch Logs and Firehose, a bucket in another account and the rules that enable logging across load balancers were not tested. The documentation was checked on December 8, 2026.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  /* 접는 상자: 인쇄할 때는 모두 펼친다 */
+  window.addEventListener('beforeprint',function(){var ds=document.querySelectorAll('details.more');for(var i=0;i<ds.length;i++){ds[i].setAttribute('open','')}});
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
