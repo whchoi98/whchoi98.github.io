@@ -34,7 +34,7 @@ docs/reference/   - 구현 레퍼런스 문서 (빌드 제외)
 index.md          - 홈 (home 레이아웃)
 tags.md, about.md - 태그 필터 / 소개 페이지
 .claude/          - settings.json, hooks/, skills/, commands/, agents/
-scripts/          - setup.sh, install-hooks.sh (빌드 제외)
+scripts/          - setup.sh, install-hooks.sh, fetch_popular.py(홈의 인기 글 순위) (빌드 제외)
 tests/            - 구조/훅 테스트 (빌드 제외)
 tools/prompts/    - 프롬프트 자산 (빌드 제외)
 ccw-hands-on-lab/ - Claude Code Workshop 핸즈온 랩 (자립형 HTML 아카이브)
@@ -68,6 +68,7 @@ ccw-hands-on-lab/ - Claude Code Workshop 핸즈온 랩 (자립형 HTML 아카이
 - **`git add -A` 금지** - 항상 파일을 명시적으로 지정해 스테이징한다
 - 커밋 메시지는 Conventional Commits (feat:, fix:, docs:)
 - main 브랜치 push가 곧 배포다 (GitHub Actions → Pages). push 전 로컬 빌드 검증 필수
+- 배포 워크플로는 매일 03:20(KST)에도 실행되어 main을 다시 빌드한다 (홈의 인기 글 순위 갱신). 새 내용은 push로만 게시된다
 
 ## Key Commands
 
@@ -86,6 +87,9 @@ python3 "$TECHBLOGS/scripts/check_post.py" docs/techblog/<카테고리>/<slug>-r
 
 # 랩 오프라인 ZIP 생성 (배포 워크플로가 jekyll build 전에 실행; 로컬 빌드 검증 전에도 실행, 산출물은 gitignore)
 bash scripts/build-lab-zip.sh
+
+# 홈의 인기 글 순위 생성 (배포 워크플로가 jekyll build 전에 실행; 산출물 _data/popular.json은 gitignore, 없으면 홈이 인기 글 영역을 숨김)
+python3 scripts/fetch_popular.py
 
 # 하네스 테스트
 bash tests/run-all.sh

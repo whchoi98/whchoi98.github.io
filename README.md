@@ -26,6 +26,7 @@ The site covers AWS, AIML, containers, networking, and Claude Code engineering, 
 - **Report design** — One column up to 1440px, NanumSquare and D2Coding served from `assets/fonts/`, light and dark themes, a horizontal section menu, tables and figures in white boxes, and code boxes with a language label and a copy button.
 - **Republished posts** — Posts first published on the AWS Tech Blog keep the original publication date, link to the original at the top and the bottom, and point their canonical link at it.
 - **Five at a time** — Post lists (home, category, tags) show the newest five posts and a "show more" button reveals five more.
+- **Popular posts** — The home page lists the five most viewed posts between the newest posts and the full list. The deploy workflow reads the GoatCounter view counts before each build and runs once a day, so the ranking follows the counts without a push.
 - **Readability charter** — One claim per paragraph, short sentences, numbers in comparison blocks, hedged claims for n=1 data; facts are preserved over rhetoric.
 
 ## Architecture
@@ -85,7 +86,7 @@ whchoi98.github.io/
   index.md           # Home page
   tags.md, about.md  # Tag filter and about pages
   .claude/           # Claude Code settings, hooks, skills, commands, agents
-  scripts/           # setup.sh, install-hooks.sh
+  scripts/           # setup.sh, install-hooks.sh, fetch_popular.py
   tests/             # Harness test suite (hooks, structure)
 ```
 
@@ -140,6 +141,7 @@ AWS, AIML, 컨테이너, 네트워킹, Claude Code 엔지니어링을 한국어�
 - **리포트 디자인** — 최대 1440px 한 컬럼, `assets/fonts/`에서 받는 나눔스퀘어와 D2Coding, 라이트와 다크 테마, 가로 이동 메뉴, 흰 상자의 표와 그림, 언어 이름과 복사 버튼이 있는 코드 상자를 사용합니다.
 - **옮겨 실은 글** — AWS 기술 블로그에 먼저 게시한 글은 원문 게시일을 유지하고, 머리와 끝에 원문 링크를 두며, canonical 링크가 원문을 가리킵니다.
 - **5개씩 보기** — 글 목록(홈, 카테고리, 태그)은 최신 글 5편을 보여 주고 "더 보기"로 5편씩 펼칩니다.
+- **인기 글** — 홈 화면은 최신 글 묶음과 전체 목록 사이에 조회수 상위 5편을 보여 줍니다. 배포 워크플로가 빌드 전에 GoatCounter 조회수를 읽고 하루 한 번 실행되므로 push가 없어도 순위가 갱신됩니다.
 - **가독성 헌장** — 한 문단 하나의 주장, 짧은 문장, 수치는 비교 블록으로, n=1 데이터는 헤지 표현으로. 수사보다 사실 보존이 우선입니다.
 
 ## 아키텍처
@@ -199,7 +201,7 @@ whchoi98.github.io/
   index.md           # 홈 페이지
   tags.md, about.md  # 태그 필터, 소개 페이지
   .claude/           # Claude Code 설정, 훅, 스킬, 커맨드, 에이전트
-  scripts/           # setup.sh, install-hooks.sh
+  scripts/           # setup.sh, install-hooks.sh, fetch_popular.py
   tests/             # 하네스 테스트 스위트 (훅, 구조)
 ```
 

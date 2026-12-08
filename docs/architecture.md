@@ -32,7 +32,7 @@ The primary flow: author writes a report HTML, QA validates it, a push to main t
 
 ### Build & Deploy Layer
 - **_config.yml** -- Site metadata, category registry (`blog_categories`), path-based layout defaults, and the exclude list that keeps internal docs out of the public site.
-- **.github/workflows/pages-deploy.yml** -- On push to main: checkout, Ruby 3.3 setup with bundler cache, `bash scripts/build-lab-zip.sh` (generates `ccw-hands-on-lab/ClaudeCode_Workshop_HandsOnLab.zip`, force-included via `_config.yml` `include`), `bundle exec jekyll build`, upload artifact, deploy to GitHub Pages.
+- **.github/workflows/pages-deploy.yml** -- On push to main and once a day on a schedule (03:20 KST): checkout, Ruby 3.3 setup with bundler cache, `bash scripts/build-lab-zip.sh` (generates `ccw-hands-on-lab/ClaudeCode_Workshop_HandsOnLab.zip`, force-included via `_config.yml` `include`), `python3 scripts/fetch_popular.py` (reads the GoatCounter view count of every post and writes `_data/popular.json` for the home page; the step never fails the run), `bundle exec jekyll build`, upload artifact, deploy to GitHub Pages.
 - **Local build** -- `PATH="$HOME/.local/share/gem/ruby/3.2.0/bin:$PATH" bundle exec jekyll build -d _site` for pre-push verification.
 
 ### Authoring Pipeline Layer
@@ -103,6 +103,7 @@ flowchart LR
 - **Dual-language mechanism** -- Site chrome switches KO/EN by toggling `html.lang-en` and showing `.l-ko`/`.l-en` span pairs (no page reload, no duplicate routes); report documents embed both language pages internally. This trades some payload size for zero routing complexity and a single canonical URL per post.
 - **Canonical URLs** -- Each report HTML declares `<link rel="canonical">` pointing to the post's pretty URL (`/docs/techblog/<category>/<slug>/`), so search engines index the framed post page, not the raw report file that is also directly reachable.
 - **site.pages over _posts collection** -- Posts are ordinary pages sorted by `date` front matter, keeping category directories as plain folders and permalinks fully path-derived.
+- **Popular posts ranked at build time** -- The five most viewed posts on the home page come from `_data/popular.json`, which `scripts/fetch_popular.py` writes before each Jekyll build from the GoatCounter public counter (one request per post). Ranking in the browser would cost every home visit one request per post, and a hand-kept list would not follow the counts. The file is generated and never committed, and the workflow runs once a day, so the ranking is at most a day old. When any count cannot be read the file is not written and the home page hides the section instead of showing a wrong ranking. The public counter only gives total views; a ranking over a period would need the GoatCounter API and a token.
 
 ## Operations
 - Deployment: verified local build, then push to main (see `.claude/commands/deploy.md`)
@@ -137,7 +138,7 @@ whchoi98.github.io는 완전 커스텀 테마의 Jekyll 4.3 정적 블로그이�
 
 ### Build & Deploy Layer
 - **_config.yml** -- 사이트 메타데이터, 카테고리 레지스트리(`blog_categories`), 경로 기반 레이아웃 defaults, 내부 문서를 공개 사이트에서 배제하는 exclude 목록.
-- **.github/workflows/pages-deploy.yml** -- main push 시: checkout, Ruby 3.3 + bundler 캐시, `bundle exec jekyll build`, 아티팩트 업로드, GitHub Pages 배포.
+- **.github/workflows/pages-deploy.yml** -- main push 시와 하루 한 번 예약 실행(03:20 KST): checkout, Ruby 3.3 + bundler 캐시, `python3 scripts/fetch_popular.py`(글마다 GoatCounter 조회수를 읽어 홈 화면용 `_data/popular.json` 생성. 이 단계는 실패해도 실행을 멈추지 않음), `bundle exec jekyll build`, 아티팩트 업로드, GitHub Pages 배포.
 - **로컬 빌드** -- push 전 검증용: `PATH="$HOME/.local/share/gem/ruby/3.2.0/bin:$PATH" bundle exec jekyll build -d _site`
 
 ### Authoring Pipeline Layer
@@ -208,6 +209,7 @@ flowchart LR
 - **이중 언어 메커니즘** -- 사이트 크롬은 `html.lang-en` 클래스 토글과 `.l-ko`/`.l-en` 스팬 쌍으로 KO/EN을 전환합니다 (페이지 리로드 없음, 중복 라우트 없음). 리포트 문서는 내부에 양 언어 페이지를 내장합니다. 페이로드가 다소 커지는 대신 라우팅 복잡도가 0이고 게시물당 canonical URL이 하나로 유지됩니다.
 - **Canonical URL** -- 각 리포트 HTML은 `<link rel="canonical">`로 게시물의 pretty URL(`/docs/techblog/<카테고리>/<slug>/`)을 선언합니다. 직접 접근 가능한 리포트 원본 파일이 아니라 프레임된 게시물 페이지가 검색엔진에 색인되도록 하기 위함입니다.
 - **_posts 컬렉션 대신 site.pages** -- 게시물은 `date` front matter로 정렬되는 일반 페이지입니다. 카테고리 디렉토리를 평범한 폴더로 유지하고 permalink를 경로에서 그대로 도출합니다.
+- **인기 글 순위는 빌드 시점에 결정** -- 홈 화면의 조회수 상위 5편은 `_data/popular.json`에서 나옵니다. `scripts/fetch_popular.py`가 Jekyll 빌드 전에 GoatCounter 공개 카운터를 글마다 한 번씩 호출해 이 파일을 만듭니다. 브라우저에서 순위를 내면 홈을 열 때마다 글 수만큼 요청이 나가고, 손으로 관리하는 목록은 조회수를 반영하지 못합니다. 파일은 생성물이라 커밋하지 않고, 워크플로가 하루 한 번 실행되므로 순위는 최대 하루 늦습니다. 조회수를 한 건이라도 읽지 못하면 파일을 만들지 않아 홈 화면이 틀린 순위 대신 영역을 숨깁니다. 공개 카운터는 누적 조회수만 제공하므로 기간별 순위에는 GoatCounter API와 토큰이 필요합니다.
 
 ## 운영
 - 배포: 로컬 빌드 검증 후 main push (`.claude/commands/deploy.md` 참조)

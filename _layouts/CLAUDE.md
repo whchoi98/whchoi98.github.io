@@ -10,7 +10,7 @@ Jekyll Liquid 레이아웃. 모든 페이지의 HTML 골격과 사이트 크롬(
 | 파일 | 역할 |
 |------|------|
 | `default.html` | 최상위 골격. head(SEO, 폰트, 첫 페인트 전 테마/언어 확정 스크립트), footer, main.js 로드. 다른 모든 레이아웃의 부모 |
-| `home.html` | 홈. 히어로, 카테고리 카드 그리드, 검색 입력, 최신 글 목록 |
+| `home.html` | 홈. 히어로, 카테고리 카드 그리드, 검색 입력, 최신 글 목록, 인기 글(조회수 상위 5편) |
 | `post.html` | 마크다운 본문 게시물. 목차, 이전/다음 글 네비게이션 |
 | `report.html` | **게시물 표준 레이아웃.** front matter의 `report_src` 자립형 HTML을 iframe으로 격리 렌더링. 브레드크럼, 인쇄 버튼, 문서만 보기 링크, 이전/다음 글 |
 | `tags.html` | 태그 필터 페이지 (`?tag=` 쿼리 지원) |
@@ -30,3 +30,5 @@ Jekyll Liquid 레이아웃. 모든 페이지의 HTML 골격과 사이트 크롬(
 
 - `default.html`이 `site.goatcounter` 설정 시 추적 스크립트(gc.zgo.at/count.js)를 로드한다 (localhost 자동 제외)
 - `report.html`(브레드크럼)과 `post.html`(메타 라인)에 `[data-views]` 요소가 있고, `assets/js/main.js`가 public counter JSON을 조회해 채운다. 계정 미생성/비공개/실패 시 hidden 유지
+- 홈의 인기 글 순위는 빌드 시점에 정한다. 배포 워크플로가 `jekyll build` 전에 `python3 scripts/fetch_popular.py`를 실행해 `_data/popular.json`(생성 파일, gitignore)을 만들고 `home.html`이 `site.data.popular`를 읽는다. 파일이 없거나 주소가 맞는 글이 없으면 영역을 내보내지 않는다
+- 인기 글 목록에는 `post-list` 클래스를 붙이지 않는다 (`main.js` setupPager가 모든 `.post-list`에 "더 보기"를 붙인다)

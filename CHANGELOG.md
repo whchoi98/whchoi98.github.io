@@ -64,6 +64,7 @@ No version tags exist yet; all changes accumulate under Unreleased.
 - Show post lists (home, category, tags) five at a time, newest first, with a "show more" button (`assets/js/main.js` `setupPager`)
 - Add posts: MCP Tool Forge deep-dive, Claude Code advisor cost analysis, Gemma-4-31B vLLM serving benchmark, conntrack idle timeout Nitro v6 impact, project-init and harness-eval plugin deep-dives, model monitoring, seven project deep-dive posts, and the Claude Sonnet 5 Hangul output integrity investigation (1,200-run controlled experiment)
 - Add a link to AWS News (awsnews.whchoi.net) to the top menu on every page, between "Workshop" and "Code Pulse" (Home, Tags, Workshop, AWS News, Code Pulse, LLM Monitor, About); to keep seven links on one row the gaps in the top bar shrink from 22px and 20px to 16px, the menu moves to its own row at 1120px and narrower (was 1100px), and the empty search box no longer reserves room for its clear button
+- Add a "Popular posts" section to the home page, between the newest posts and the full list: the five posts with the most views, each with its rank, date and view count, in one card. `scripts/fetch_popular.py` reads the GoatCounter public counter for every post before the Jekyll build and writes `_data/popular.json` (generated, not committed), and the deploy workflow also runs once a day (03:20 KST) so the ranking follows the counts. When a count cannot be read the file is not written and the home page hides the section
 
 ### Changed
 - Post "Stateful pods on Amazon EKS with EBS Multi-AZ Volumes": the Korean text says "AZ 페어" for "AZ 쌍", "계획한 마이그레이션" for "계획한 이동" and "이동하다" for "옮겨 가다" in the body, the summary and the Korean figures 1 and 2. The timeline of the node that does not respond is a numbered list in both languages; seven other paragraphs were numbered lists for a few hours on 2026-12-08 and are sentences again. Facts and numbers are unchanged
@@ -198,6 +199,7 @@ No version tags exist yet; all changes accumulate under Unreleased.
 - 글 목록(홈, 카테고리, 태그)을 최신순으로 5개씩 보여 주고 "더 보기"로 펼치도록 변경 (`assets/js/main.js` `setupPager`)
 - 게시물 추가: MCP Tool Forge 심층 분석, Claude Code advisor 비용 분석, Gemma-4-31B vLLM 서빙 벤치마크, conntrack 유휴 타임아웃 Nitro v6 영향 분석, project-init 및 harness-eval 플러그인 심층 분석, 모델 모니터링, 프로젝트 심층 분석 7편, Claude Sonnet 5 한글 출력 무결성 조사(1,200런 통제 실험)
 - 모든 페이지의 상단 메뉴에서 "Workshop"과 "Code Pulse" 사이에 AWS News(awsnews.whchoi.net) 링크 추가 (Home, Tags, Workshop, AWS News, Code Pulse, LLM Monitor, About 순서). 링크 일곱 개가 한 줄에 들어가도록 상단 막대의 간격을 22px와 20px에서 16px로 줄임. 메뉴가 둘째 줄로 내려가는 기준 폭은 1100px에서 1120px로 올림. 비어 있는 검색 입력은 지우기 버튼 자리를 차지하지 않음
+- 홈 화면의 최신 글 묶음과 "모든 글" 사이에 "인기 글" 영역 추가: 조회수 상위 5편을 순위, 게시일, 조회수와 함께 카드 한 장에 표시. `scripts/fetch_popular.py`가 Jekyll 빌드 전에 글마다 GoatCounter 공개 카운터를 읽어 `_data/popular.json`을 만듦 (생성 파일, 커밋하지 않음). 배포 워크플로는 순위 갱신을 위해 매일 03:20(KST)에도 실행. 조회수를 읽지 못하면 파일을 만들지 않고 홈 화면은 이 영역을 숨김
 
 ### Changed
 - 게시물 "Amazon EKS의 Stateful 파드와 EBS Multi-AZ Volumes": 한국어 본문과 요약, 그림 1과 2(한국어판)에서 "AZ 쌍"을 "AZ 페어"로, "계획한 이동"을 "계획한 마이그레이션"으로, "옮겨 가다"를 "이동하다"로 수정. 노드 무응답의 경과를 번호 목록으로 수정(영어 본문에도 같은 자리에 목록). 2026-12-08에 몇 시간 동안 번호 목록이었던 다른 문단 7개는 다시 문장으로 되돌림. 사실과 수치는 그대로임
