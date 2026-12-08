@@ -236,12 +236,7 @@ html[data-lang="en"] .l-ko{display:none!important}
 <p>StorageClass에 <code>configurationType: multi-az-1</code>을 넣으면 드라이버가 Multi-AZ 볼륨을 만듭니다. 나머지는 기존 EBS StorageClass와 같습니다.</p>
 <p>파드가 2a 노드에 배정되자 드라이버는 활성 AZ가 2a이고 대기 AZ가 2d인 볼륨을 만들었습니다. PV의 노드 어피니티에는 두 AZ가 함께 기록됐습니다.</p>
 <p>드라이버의 <a href="https://github.com/kubernetes-sigs/aws-ebs-csi-driver/blob/v1.69.0/docs/parameters.md" target="_blank" rel="noopener">파라미터 문서</a>에 따르면 대기 AZ는 볼륨을 만들 수 있는 AZ 가운데 활성 AZ에서 네트워크 지연이 가장 낮은 곳입니다. 드라이버가 사용하는 <code>GetAwsNetworkPerformanceData</code>를 같은 조건으로 호출해 보니 드라이버가 고른 2d가 가장 낮았습니다.</p>
-<p>AZ 페어를 직접 정하려면 StorageClass의 <code>allowedTopologies</code>에 두 AZ만 적습니다. 2b와 2c만 허용한 StorageClass에서는 드라이버가 활성 2b, 대기 2c인 볼륨을 만들었습니다. 볼륨의 두 AZ 밖으로는 파드가 가지 못합니다.</p>
-<ol>
-<li>2a와 2d 노드를 모두 막고 파드를 삭제</li>
-<li>2b와 2c 노드가 남아 있는데도 파드는 Pending에 머묾</li>
-<li>스케줄러가 남긴 이벤트는 <code>2 node(s) didn't match PersistentVolume's node affinity</code></li>
-</ol>
+<p>AZ 페어를 직접 정하려면 StorageClass의 <code>allowedTopologies</code>에 두 AZ만 적습니다. 2b와 2c만 허용한 StorageClass에서는 드라이버가 활성 2b, 대기 2c인 볼륨을 만들었습니다. 볼륨의 두 AZ 밖으로는 파드가 가지 못합니다. 2a와 2d 노드를 모두 막고 파드를 지우자 2b와 2c 노드가 남아 있는데도 파드는 Pending에 머물렀습니다. 스케줄러가 남긴 이벤트는 <code>2 node(s) didn't match PersistentVolume's node affinity</code>였습니다.</p>
 <details class="more"><summary><span>설정과 출력: StorageClass, PV의 노드 어피니티, AZ별 지연</span></summary><div class="more-body prose">
 <p>Multi-AZ 볼륨을 만든 StorageClass입니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: storage.k8s.io/v1
@@ -276,11 +271,7 @@ $ aws ec2 describe-volumes --volume-ids vol-0aaaaaaaaaaaaaaaa \
 </div></details>
 <h3>관리형 정책에 없는 권한</h3>
 <p>애드온이 권장하는 관리형 정책 <code>AmazonEBSCSIDriverPolicyV2</code>에는 Multi-AZ 볼륨에 필요한 권한 두 가지가 없었습니다. 드라이버의 <a href="https://github.com/kubernetes-sigs/aws-ebs-csi-driver/blob/v1.69.0/docs/install.md" target="_blank" rel="noopener">설치 문서</a>는 관리형 정책에 추가되기 전까지 두 권한을 별도 정책으로 넣으라고 안내합니다. <code>ec2:GetAwsNetworkPerformanceData</code>는 대기 AZ를 고를 때, <code>ec2:FailoverVolumes</code>는 볼륨을 페일오버할 때 사용합니다.</p>
-<p>추가 정책 없이 먼저 배포해 보았습니다.</p>
-<ol>
-<li>PVC는 Pending에 머물렀고 이벤트에 원인이 나옴</li>
-<li>정책을 넣자 프로비저너가 다음 재시도에서 볼륨을 생성</li>
-</ol>
+<p>추가 정책 없이 먼저 배포해 보았습니다. PVC는 Pending에 머물렀고 이벤트에 원인이 나왔습니다. 정책을 넣자 프로비저너가 다음 재시도에서 볼륨을 만들었습니다.</p>
 <details class="more"><summary><span>명령과 출력: 드라이버 역할과 추가 정책, 권한이 없을 때의 PVC 이벤트</span></summary><div class="more-body prose">
 <p>드라이버용 역할을 만들고 권한 두 가지를 별도 정책으로 넣은 뒤 애드온을 설치한 명령입니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 드라이버용 역할 (EKS Pod Identity)
@@ -316,13 +307,7 @@ Warning  ProvisioningFailed  ebs.csi.aws.com_ebs-csi-controller-...
 </div></section>
 
 <section class="sec" id="ko-s3"><header class="sec-head"><h2>2. 계획한 마이그레이션: 연결 전에 드라이버가 호출하는 페일오버</h2><p class="lede">계획한 마이그레이션의 쓰기 중단은 중앙값 15.5초였고 같은 AZ 안의 이동에 더해진 단계는 1초가 안 되는 페일오버 하나였습니다.</p></header><div class="prose">
-<p>노드 교체처럼 미리 계획한 마이그레이션을 먼저 확인했습니다.</p>
-<ol>
-<li>파드가 있는 노드에 새 파드가 배정되지 않게 막음(cordon)</li>
-<li>파드를 삭제</li>
-<li>새 파드는 대기 AZ의 노드에 배정</li>
-<li>드라이버 컨트롤러의 로그에 연결하기 전에 페일오버를 호출한 기록이 남음</li>
-</ol>
+<p>노드 교체처럼 미리 계획한 마이그레이션을 먼저 확인했습니다. 파드가 있는 노드에 새 파드가 배정되지 않게 막고(cordon) 파드를 지웠습니다. 새 파드는 대기 AZ의 노드에 배정됐고 드라이버 컨트롤러의 로그에는 연결하기 전에 페일오버를 호출한 기록이 남았습니다.</p>
 <figure class="fig"><div class="canvas wide"><img src="amazon-eks-stateful-pod-ebs-multi-az-volumes-assets/fig02-sequence.png" alt="이전 파드가 사라지는 세 가지 경우(계획한 마이그레이션, 인스턴스 종료, 노드 무응답)와 다음 단계가 자동으로 진행되는지 여부, 새 파드가 대기 AZ에서 뜨는 여섯 단계와 단계별 담당 구성 요소, 드라이버가 하는 일과 운영자가 정할 일을 그린 그림" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 파드가 대기 AZ로 이동할 때의 순서와 단계별 담당 구성 요소</figcaption></figure>
 <p>2a와 2d 사이를 일곱 번 오갔고 쓰기 중단은 11.8초에서 22.7초, 중앙값은 15.5초였습니다. 단계별 시각을 기록한 여섯 번을 구간으로 나누면 페일오버는 매번 0.8초대였고 시간은 이전 노드에서 볼륨을 분리하는 데 가장 많이 들었습니다.</p>
 <div class="scroll"><table>
@@ -375,13 +360,7 @@ I1203 05:58:13.228495 controller.go:554] "ControllerPublishVolume: attached" vol
 </div></section>
 
 <section class="sec" id="ko-s4"><header class="sec-head"><h2>3. 노드가 종료된 경우와 응답하지 않는 경우</h2><p class="lede">인스턴스를 종료한 경우에는 파드가 스스로 이동했지만 노드가 응답만 하지 않는 경우에는 운영자가 <code>out-of-service</code> taint를 넣기 전까지 이동하지 않았습니다.</p></header><div class="prose">
-<p>파드가 있는 노드의 인스턴스를 예고 없이 종료했습니다.</p>
-<ol>
-<li>Karpenter가 <a href="https://karpenter.sh/docs/concepts/disruption/" target="_blank" rel="noopener">종료 이벤트</a>를 받아 노드를 비움</li>
-<li>새 파드는 약 2초 뒤에 대기 AZ의 노드에 배정</li>
-<li>종료 중인 인스턴스에서 볼륨이 분리될 때까지 약 55초를 대기</li>
-<li>쓰기 중단은 두 번 모두 1분을 조금 넘음</li>
-</ol>
+<p>파드가 있는 노드의 인스턴스를 예고 없이 종료했습니다. Karpenter가 <a href="https://karpenter.sh/docs/concepts/disruption/" target="_blank" rel="noopener">종료 이벤트</a>를 받아 노드를 비웠고 새 파드는 약 2초 뒤에 대기 AZ의 노드에 배정됐습니다. 하지만 종료 중인 인스턴스에서 볼륨이 분리될 때까지 약 55초를 기다렸고 쓰기 중단은 두 번 모두 1분을 조금 넘었습니다.</p>
 <p>AZ 장애에서는 종료 이벤트가 오지 않고 노드가 응답만 하지 않습니다. 이 상황은 노드의 kubelet을 멈춰서 만들었고 인스턴스와 PostgreSQL 컨테이너는 계속 실행됩니다.</p>
 <ol>
 <li>48초쯤 뒤에 노드가 NotReady가 되면서 쓰기가 실패하기 시작</li>
@@ -389,12 +368,7 @@ I1203 05:58:13.228495 controller.go:554] "ControllerPublishVolume: attached" vol
 <li>8분 17초가 지날 때까지 파드는 Terminating에 머물렀고 StatefulSet은 새 파드를 만들지 않음</li>
 </ol>
 <p>Kubernetes 문서의 <a href="https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/#non-graceful-node-shutdown" target="_blank" rel="noopener">비정상 노드 종료 처리</a>가 설명하는 동작과 같습니다.</p>
-<p>문서는 노드에 <code>out-of-service</code> taint를 넣어 그 노드를 포기한다고 알리라고 안내합니다. taint를 넣자 다음 순서로 진행됐습니다.</p>
-<ol>
-<li>이전 파드가 강제로 삭제</li>
-<li>볼륨이 분리</li>
-<li>새 파드가 대기 AZ에서 뜸</li>
-</ol>
+<p>문서는 노드에 <code>out-of-service</code> taint를 넣어 그 노드를 포기한다고 알리라고 안내합니다. taint를 넣자 이전 파드가 강제로 삭제되고 볼륨이 분리된 뒤 새 파드가 대기 AZ에서 떴습니다.</p>
 <div class="scroll"><table>
 <thead>
 <tr><th>경우</th><th class="num">횟수</th><th>쓰기 중단</th><th>사람이 한 일</th><th>가장 오래 걸린 구간</th></tr>
@@ -440,19 +414,8 @@ $ dmesg | tail -4
 </div></section>
 
 <section class="sec" id="ko-s5"><header class="sec-head"><h2>4. 페일오버 권한이 빠지면 파드 이벤트에 나오지 않는 원인</h2><p class="lede">페일오버 권한을 87초 만에 되돌렸는데도 쓰기 중단은 286초였고 이 누락은 볼륨을 만들 때는 드러나지 않다가 첫 AZ 이동에서 처음 나타날 수 있습니다.</p></header><div class="prose">
-<p><code>ec2:FailoverVolumes</code> 권한을 뺀 상태에서 계획한 마이그레이션을 실행했습니다.</p>
-<ol>
-<li>연결은 실패했고 파드는 ContainerCreating에 머묾</li>
-<li>원인은 드라이버 컨트롤러의 로그에만 있었음</li>
-<li>오류 메시지는 VolumeAttachment에 기록할 수 있는 1,024바이트를 넘어 저장되지 못함</li>
-<li>파드 이벤트에는 시간 초과만 나옴</li>
-</ol>
-<p>연결 재시도의 간격은 2초에서 시작해 130초까지 벌어졌습니다.</p>
-<ol>
-<li>87초 만에 권한을 되돌림</li>
-<li>그런데도 다음에 성공한 시도는 271초에 시작</li>
-<li>쓰기 중단은 286초</li>
-</ol>
+<p><code>ec2:FailoverVolumes</code> 권한을 뺀 상태에서 계획한 마이그레이션을 실행했습니다. 연결은 실패했고 파드는 ContainerCreating에 머물렀습니다. 원인은 드라이버 컨트롤러의 로그에만 있었습니다. 오류 메시지가 VolumeAttachment에 기록할 수 있는 1,024바이트를 넘어 저장되지 못했고 파드 이벤트에는 시간 초과만 나왔습니다.</p>
+<p>연결 재시도의 간격은 2초에서 시작해 130초까지 벌어졌습니다. 그래서 87초 만에 권한을 되돌렸는데도 다음에 성공한 시도는 271초에 시작됐고 쓰기 중단은 286초였습니다.</p>
 <p>이 권한 누락은 볼륨을 만들 때 드러나지 않을 수 있습니다. 대기 AZ 후보가 하나뿐이면 드라이버가 지연을 조회하지 않기 때문입니다. <code>allowedTopologies</code>에 두 AZ만 적은 StorageClass는 <code>GetAwsNetworkPerformanceData</code> 권한이 없어도 볼륨을 만들었습니다. 이런 구성에서는 권한 문제를 첫 AZ 이동 때 처음 만나게 됩니다.</p>
 <details class="more"><summary><span>로그와 이벤트: 드라이버 컨트롤러의 권한 오류, 저장되지 못한 오류 메시지, 파드의 시간 초과</span></summary><div class="more-body prose">
 <p>드라이버 컨트롤러의 두 컨테이너 로그와 파드 이벤트입니다.</p>
@@ -519,12 +482,7 @@ aws iam delete-role --role-name ebs-csi-multi-az</code></pre></div>
 <p>With <code>configurationType: multi-az-1</code> in the StorageClass, the driver creates a Multi-AZ volume. The rest is the same as any EBS StorageClass.</p>
 <p>When the pod was scheduled to the 2a node, the driver created a volume with 2a as the active AZ and 2d as the standby AZ. Both AZs were written to the node affinity of the PV.</p>
 <p>According to the <a href="https://github.com/kubernetes-sigs/aws-ebs-csi-driver/blob/v1.69.0/docs/parameters.md" target="_blank" rel="noopener">parameter docs</a> of the driver, the standby AZ is the one with the lowest network latency from the active AZ among the AZs where the volume can be created. When I called <code>GetAwsNetworkPerformanceData</code>, which the driver uses, with the same conditions, 2d, which the driver picked, was the lowest.</p>
-<p>To fix the pair of AZs yourself, list only two AZs in <code>allowedTopologies</code> of the StorageClass. With a StorageClass that allowed only 2b and 2c, the driver created a volume with 2b active and 2c standby. A pod cannot go outside the two AZs of its volume.</p>
-<ol>
-<li>I cordoned both the 2a and the 2d node and deleted the pod</li>
-<li>The pod stayed Pending although the 2b and 2c nodes were available</li>
-<li>The event of the scheduler was <code>2 node(s) didn't match PersistentVolume's node affinity</code></li>
-</ol>
+<p>To fix the pair of AZs yourself, list only two AZs in <code>allowedTopologies</code> of the StorageClass. With a StorageClass that allowed only 2b and 2c, the driver created a volume with 2b active and 2c standby. A pod cannot go outside the two AZs of its volume. When I cordoned both the 2a and the 2d node and deleted the pod, it stayed Pending although the 2b and 2c nodes were available. The event of the scheduler was <code>2 node(s) didn't match PersistentVolume's node affinity</code>.</p>
 <details class="more"><summary><span>Settings and output: the StorageClass, the node affinity of the PV, latency by AZ</span></summary><div class="more-body prose">
 <p>The StorageClass that created the Multi-AZ volume.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: storage.k8s.io/v1
@@ -559,11 +517,7 @@ $ aws ec2 describe-volumes --volume-ids vol-0aaaaaaaaaaaaaaaa \
 </div></details>
 <h3>Permissions the managed policy does not have</h3>
 <p>The managed policy that the add-on recommends, <code>AmazonEBSCSIDriverPolicyV2</code>, did not have the two permissions that Multi-AZ volumes need. The <a href="https://github.com/kubernetes-sigs/aws-ebs-csi-driver/blob/v1.69.0/docs/install.md" target="_blank" rel="noopener">installation docs</a> of the driver say to add them as a separate policy until the managed policies include them. <code>ec2:GetAwsNetworkPerformanceData</code> is used to pick the standby AZ, and <code>ec2:FailoverVolumes</code> to fail the volume over.</p>
-<p>I deployed without the extra policy first.</p>
-<ol>
-<li>The PVC stayed Pending and the cause was in its events</li>
-<li>Once the policy was there, the provisioner created the volume on its next retry</li>
-</ol>
+<p>I deployed without the extra policy first. The PVC stayed Pending and the cause was in its events. Once the policy was there, the provisioner created the volume on its next retry.</p>
 <details class="more"><summary><span>Commands and output: the driver role and the extra policy, the PVC event without the permissions</span></summary><div class="more-body prose">
 <p>The commands that create the role for the driver, add the two permissions as a separate policy and install the add-on.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Role for the driver (EKS Pod Identity)
@@ -599,13 +553,7 @@ Warning  ProvisioningFailed  ebs.csi.aws.com_ebs-csi-controller-...
 </div></section>
 
 <section class="sec" id="en-s3"><header class="sec-head"><h2>2. A planned move: the failover the driver calls before the attach</h2><p class="lede">The write interruption of a planned move had a median of 15.5 seconds, and the only step added to a move within one AZ was a failover of less than a second.</p></header><div class="prose">
-<p>I started with a move that is planned in advance, such as a node replacement.</p>
-<ol>
-<li>I cordoned the pod's node, so that no new pod is scheduled to it</li>
-<li>I deleted the pod</li>
-<li>The new pod was scheduled to the node in the standby AZ</li>
-<li>The log of the driver controller shows the failover call before the attach</li>
-</ol>
+<p>I started with a move that is planned in advance, such as a node replacement. I cordoned the pod's node, so that no new pod is scheduled to it, and deleted the pod. The new pod was scheduled to the node in the standby AZ, and the log of the driver controller shows the failover call before the attach.</p>
 <figure class="fig"><div class="canvas wide"><img src="amazon-eks-stateful-pod-ebs-multi-az-volumes-assets/fig02-sequence-en.png" alt="The three ways the old pod goes away (planned move, instance terminated, node not responding) and whether the next step continues by itself, the six steps that bring the new pod up in the standby AZ with the component that does each, and what the driver does and what the operator decides" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> The order of a move to the standby AZ and the component that does each step</figcaption></figure>
 <p>The pod went back and forth between 2a and 2d seven times. The write interruption was 11.8 to 22.7 seconds, with a median of 15.5 seconds. Split into parts for the six runs with step times, the failover took 0.8 seconds each time, and most of the time went to detaching the volume from the old node.</p>
 <div class="scroll"><table>
@@ -658,13 +606,7 @@ I1203 05:58:13.228495 controller.go:554] "ControllerPublishVolume: attached" vol
 </div></section>
 
 <section class="sec" id="en-s4"><header class="sec-head"><h2>3. A terminated node and a node that stops responding</h2><p class="lede">When the instance was terminated the pod moved by itself, but when the node only stopped responding it did not move until the operator added the <code>out-of-service</code> taint.</p></header><div class="prose">
-<p>I terminated the instance of the pod's node without warning.</p>
-<ol>
-<li>Karpenter received the <a href="https://karpenter.sh/docs/concepts/disruption/" target="_blank" rel="noopener">termination event</a> and drained the node</li>
-<li>The new pod was scheduled to the node in the standby AZ about 2 seconds later</li>
-<li>It waited about 55 seconds for the volume to detach from the terminating instance</li>
-<li>The write interruption was a little over a minute both times</li>
-</ol>
+<p>I terminated the instance of the pod's node without warning. Karpenter received the <a href="https://karpenter.sh/docs/concepts/disruption/" target="_blank" rel="noopener">termination event</a> and drained the node, and the new pod was scheduled to the node in the standby AZ about 2 seconds later. However, it waited about 55 seconds for the volume to detach from the terminating instance, and the write interruption was a little over a minute both times.</p>
 <p>In an AZ failure no termination event arrives; the node just stops responding. I made this state by stopping the kubelet of the node, while the instance and the PostgreSQL container keep running.</p>
 <ol>
 <li>After about 48 seconds the node became NotReady and writes started to fail</li>
@@ -672,12 +614,7 @@ I1203 05:58:13.228495 controller.go:554] "ControllerPublishVolume: attached" vol
 <li>Until 8 minutes 17 seconds had passed the pod stayed in Terminating and the StatefulSet created no new pod</li>
 </ol>
 <p>This is the behavior that <a href="https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/#non-graceful-node-shutdown" target="_blank" rel="noopener">non-graceful node shutdown handling</a> in the Kubernetes docs describes.</p>
-<p>The docs say to put the <code>out-of-service</code> taint on the node to declare that the node is given up. After the taint the following happened in order.</p>
-<ol>
-<li>The old pod was force-deleted</li>
-<li>The volume was detached</li>
-<li>The new pod came up in the standby AZ</li>
-</ol>
+<p>The docs say to put the <code>out-of-service</code> taint on the node to declare that the node is given up. After the taint the old pod was force-deleted, the volume was detached, and the new pod came up in the standby AZ.</p>
 <div class="scroll"><table>
 <thead>
 <tr><th>Case</th><th class="num">Runs</th><th>Write interruption</th><th>What a person did</th><th>Longest part</th></tr>
@@ -723,19 +660,8 @@ $ dmesg | tail -4
 </div></section>
 
 <section class="sec" id="en-s5"><header class="sec-head"><h2>4. A missing failover permission: a cause that is not in the pod events</h2><p class="lede">I restored the failover permission after 87 seconds, yet the write interruption was 286 seconds, and this gap can stay hidden when the volume is created and show for the first time at the first move to the other AZ.</p></header><div class="prose">
-<p>I ran a planned move with the <code>ec2:FailoverVolumes</code> permission removed.</p>
-<ol>
-<li>The attach failed and the pod stayed in ContainerCreating</li>
-<li>The cause was only in the log of the driver controller</li>
-<li>The error message was longer than the 1,024 bytes a VolumeAttachment can hold, so it was not saved</li>
-<li>The pod events showed only a timeout</li>
-</ol>
-<p>The interval between attach retries started at 2 seconds and grew to 130 seconds.</p>
-<ol>
-<li>I restored the permission after 87 seconds</li>
-<li>Even so, the next attempt that succeeded started at 271 seconds</li>
-<li>The write interruption was 286 seconds</li>
-</ol>
+<p>I ran a planned move with the <code>ec2:FailoverVolumes</code> permission removed. The attach failed and the pod stayed in ContainerCreating. The cause was only in the log of the driver controller. The error message was longer than the 1,024 bytes a VolumeAttachment can hold, so it was not saved, and the pod events showed only a timeout.</p>
+<p>The interval between attach retries started at 2 seconds and grew to 130 seconds. So although I restored the permission after 87 seconds, the next attempt that succeeded started at 271 seconds, and the write interruption was 286 seconds.</p>
 <p>This missing permission may not show when the volume is created, because the driver does not look up the latency when there is only one candidate for the standby AZ. A StorageClass with only two AZs in <code>allowedTopologies</code> created a volume without the <code>GetAwsNetworkPerformanceData</code> permission. In such a setup you meet the permission problem for the first time at the first move to the other AZ.</p>
 <details class="more"><summary><span>Logs and events: the permission error in the driver controller, the error message that was not saved, the timeout on the pod</span></summary><div class="more-body prose">
 <p>The logs of the two containers of the driver controller, and the pod event.</p>
