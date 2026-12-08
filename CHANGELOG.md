@@ -61,6 +61,7 @@ No version tags exist yet; all changes accumulate under Unreleased.
 - Add 18 posts (KO/EN) republished from the author's AWS Tech Blog posts (2025-09-30 to 2026-11-04), each with the original publication date, a link to the original and a canonical link to it; series parts link to each other on this site
 - Show post lists (home, category, tags) five at a time, newest first, with a "show more" button (`assets/js/main.js` `setupPager`)
 - Add posts: MCP Tool Forge deep-dive, Claude Code advisor cost analysis, Gemma-4-31B vLLM serving benchmark, conntrack idle timeout Nitro v6 impact, project-init and harness-eval plugin deep-dives, model monitoring, seven project deep-dive posts, and the Claude Sonnet 5 Hangul output integrity investigation (1,200-run controlled experiment)
+- Add a link to AWS News (awsnews.whchoi.net) to the top menu on every page, between "Workshop" and "Code Pulse" (Home, Tags, Workshop, AWS News, Code Pulse, LLM Monitor, About); to keep seven links on one row the gaps in the top bar shrink from 22px and 20px to 16px, the menu moves to its own row at 1120px and narrower (was 1100px), and the empty search box no longer reserves room for its clear button
 
 ### Changed
 - Post "Route 53 AZ-affinity routing and AZ locality on Amazon EKS": the last chapter adds one sentence on the order of adoption (with AZ-affinity records in place before the DNS query path is fixed, requests pile up in the AZs where CoreDNS runs)
@@ -190,6 +191,7 @@ No version tags exist yet; all changes accumulate under Unreleased.
 - 글쓴이의 AWS 기술 블로그 글(2025-09-30부터 2026-11-04까지)을 옮겨 실은 게시물 18편 추가 (KO/EN) - 원문 게시일 유지, 원문 링크와 원문을 가리키는 canonical 링크 포함, 연재 글끼리는 이 사이트 안의 주소로 연결
 - 글 목록(홈, 카테고리, 태그)을 최신순으로 5개씩 보여 주고 "더 보기"로 펼치도록 변경 (`assets/js/main.js` `setupPager`)
 - 게시물 추가: MCP Tool Forge 심층 분석, Claude Code advisor 비용 분석, Gemma-4-31B vLLM 서빙 벤치마크, conntrack 유휴 타임아웃 Nitro v6 영향 분석, project-init 및 harness-eval 플러그인 심층 분석, 모델 모니터링, 프로젝트 심층 분석 7편, Claude Sonnet 5 한글 출력 무결성 조사(1,200런 통제 실험)
+- 모든 페이지의 상단 메뉴에서 "Workshop"과 "Code Pulse" 사이에 AWS News(awsnews.whchoi.net) 링크 추가 (Home, Tags, Workshop, AWS News, Code Pulse, LLM Monitor, About 순서). 링크 일곱 개가 한 줄에 들어가도록 상단 막대의 간격을 22px와 20px에서 16px로 줄임. 메뉴가 둘째 줄로 내려가는 기준 폭은 1100px에서 1120px로 올림. 비어 있는 검색 입력은 지우기 버튼 자리를 차지하지 않음
 
 ### Changed
 - 게시물 "Route 53 AZ-affinity routing과 Amazon EKS의 AZ 로컬리티": 마지막 챕터에 적용 순서를 밝히는 문장 추가(DNS 질의 경로를 고치기 전에 AZ-affinity 레코드를 넣으면 CoreDNS가 있는 AZ로 요청이 몰림)
