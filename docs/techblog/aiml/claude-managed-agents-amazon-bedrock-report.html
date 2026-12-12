@@ -1,0 +1,1317 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Managed Agents for Amazon Bedrock의 구조와 세션 동작</title>
+<meta name="description" content="Amazon Bedrock이 에이전트 루프를 실행하고 도구는 내 계정의 AgentCore Runtime에서 실행하는 Claude Managed Agents 프리뷰를 서울 리전에서 직접 테스트해 보았습니다. 에이전트 서버는 필요 없지만 도구의 권한, 세션 사이의 격리, 유휴 15분 뒤에 비는 작업 폴더는 직접 설계해야 합니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/aiml/claude-managed-agents-amazon-bedrock/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+/* 고지: 게시일 줄 아래에 한 줄을 통째로 쓴다. 옮겨 싣는 글에는 없다 */
+.meta-top .notice{flex-basis:100%}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:4px 0 0;font-size:17px;line-height:1.6;color:var(--ink)}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 맥 터미널 창 모양의 상자. 제목 줄에 창 버튼 셋, 언어 이름, 복사 버튼이 있고 두 테마에서 같은 어두운 창이다 */
+.snippet{border:1px solid #404754;border-radius:10px;background:#181d25;color:#edf1f7;overflow:hidden;min-width:0;color-scheme:dark}
+.snippet-bar{display:flex;align-items:center;gap:12px;min-height:40px;padding:6px 10px 6px 14px;background:linear-gradient(#343b46,#292f39);border-bottom:1px solid #141922}
+.snippet-bar::before{content:"";flex:0 0 auto;width:11px;height:11px;margin-right:36px;border-radius:50%;background:#ff5f57;box-shadow:18px 0 0 #febc2e,36px 0 0 #28c840}
+.snippet-bar .lang{flex:1 1 auto;min-width:0;font-family:var(--f-mono);font-size:12px;color:#aab7c8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent;color:inherit}
+button.copy{flex:0 0 auto;font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid #8d99a8;border-radius:6px;background:transparent;color:#e5e9ef;cursor:pointer}
+button.copy:hover{background:#414d5c;border-color:#e5e9ef}
+button.copy:focus-visible{outline:2px solid #e5e9ef;outline-offset:2px}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:#7fd6a1;color:#7fd6a1}
+/* 접는 상자: 명령, 로그, 전체 결과처럼 따라 하거나 검증하려는 독자가 펼쳐 보는 내용 */
+details.more{border:1px solid var(--line);border-radius:10px;background:var(--surface);min-width:0}
+details.more>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;font-size:13.5px;font-weight:700;color:var(--ink);cursor:pointer;list-style:none;border-radius:10px}
+details.more>summary::-webkit-details-marker{display:none}
+details.more>summary::before{content:"";flex:none;width:6px;height:6px;margin-left:2px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s}
+details.more[open]>summary::before{transform:rotate(45deg)}
+details.more>summary::after{content:"펼치기";margin-left:auto;font-size:12px;font-weight:400;color:var(--muted);white-space:nowrap}
+details.more[open]>summary::after{content:"접기"}
+html[data-lang="en"] details.more>summary::after{content:"Show"}
+html[data-lang="en"] details.more[open]>summary::after{content:"Hide"}
+details.more>summary:hover{color:var(--accent)}
+details.more[open]>summary{background:var(--soft);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.more-body{padding:16px 16px 18px}
+.more-body>:first-child{margin-top:0}
+.prose>details.more{margin-top:20px}
+.prose>details.more+*{margin-top:20px}
+.prose>details.more+details.more{margin-top:8px}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{font-weight:700;white-space:nowrap}
+.pill.good{color:var(--good)}
+.pill.warn{color:var(--warn)}
+.pill.bad{color:var(--bad)}
+.pill.info{color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy,details.more>summary::after{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  .snippet{background:#ffffff;color:#15202b;border-color:#d9e0e7}
+  .snippet-bar{background:none;border-bottom-color:#d9e0e7}
+  .snippet-bar::before{display:none}
+  .snippet-bar .lang{color:#5a6774}
+  details.more{break-inside:auto}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-12</span><span class="l-en">Published 2026-12-12</span></span><span>AIML</span><span><span class="l-ko">읽는 시간 10분</span><span class="l-en">10 min read</span></span><span class="wide basis" data-storyline="anatomy" data-kind="feature"><span class="l-ko">직접 테스트: 서울 리전의 Managed Agents 프리뷰와 AgentCore Runtime V2, 시간 측정은 조건마다 5회, 동작 확인은 항목마다 1회</span><span class="l-en">Tested first-hand: The Managed Agents preview with AgentCore Runtime V2 in the Seoul Region; 5 runs per condition for timings, 1 run per item for behavior checks</span></span><span class="wide notice"><span class="l-ko">이 글은 AWS의 공식 입장과 무관하며 개인이 테스트한 환경과 결과입니다.</span><span class="l-en">This post does not represent the official position of AWS. It reports the environment and the results of the author's own tests.</span></span></div>
+<h1><span class="l-ko">Claude Managed Agents for Amazon Bedrock의 구조와 세션 동작</span><span class="l-en">Structure and session behavior of Claude Managed Agents for Amazon Bedrock</span></h1>
+<p class="thesis"><span class="l-ko">Claude Managed Agents for Amazon Bedrock(이하 Managed Agents)은 모델과 도구 호출을 반복하는 에이전트 루프와 대화 기록을 Amazon Bedrock이 맡고 도구는 내 계정에서 실행하는 프리뷰 기능입니다. 에이전트 서버를 만들어 운영하지 않아도 되지만 도구가 사용하는 권한, 세션 사이의 격리, 실행 환경이 교체될 때 사라지는 파일은 사용하는 쪽이 설계해야 합니다. 서울 리전에서 Amazon Bedrock AgentCore Runtime(이하 AgentCore Runtime)이 세션마다 만드는 격리 환경에서 도구를 실행하도록 구성해 직접 테스트해 보았습니다. 새 세션의 첫 턴(메시지 하나에 응답이 끝날 때까지의 실행)은 모델 요청이 시작되기 전에 약 2.4초가 더 걸렸고 16분 넘게 요청이 없던 세션은 대화가 유지된 채 작업 폴더만 비어 있었습니다. 응답 스트림이 끊겨도 턴은 끝까지 실행됐고 세션별 S3 폴더는 IAM 정책에 세션 ID 조건을 설정해 분리했습니다. 프리뷰 기간에 확인한 결과이고 AgentCore Runtime 요금은 청구서로 확인하지 못했습니다.</span><span class="l-en">Claude Managed Agents for Amazon Bedrock (Managed Agents below) is a preview feature in which Amazon Bedrock runs the agent loop, the cycle of model calls and tool calls, and keeps the conversation history, while tools run in my account. There is no agent server to build and run, but the permissions tools use, the isolation between sessions and the files lost when the execution environment is replaced are for the user of the feature to design. I tested it first-hand in the Seoul Region, with tools running in the isolated environment that Amazon Bedrock AgentCore Runtime (AgentCore Runtime below) creates per session. The first turn of a new session (a turn is one run from a message to the end of its answer) took about 2.4 seconds more before the model request started, and a session left idle for more than 16 minutes kept its conversation but had an empty workspace. A turn ran to its end after the response stream was dropped, and the per-session S3 folders were separated by a session ID condition in the IAM policy. These are results from the preview period, and the AgentCore Runtime charge was not confirmed on a bill.</span></p>
+<div class="tags"><span>#Amazon Bedrock</span><span>#Claude Managed Agents</span><span>#Amazon Bedrock AgentCore</span><span>#AgentCore Runtime</span><span>#Amazon S3</span><span>#AWS IAM</span><span>#Strands Agents</span><span>#Amazon Bedrock Managed Agents</span></div>
+<ul class="facts"><li><span class="l-ko"><b>실행 위치</b> 에이전트 루프와 세션 기록은 Amazon Bedrock에 있고 내 계정에는 도구를 실행하는 AgentCore Runtime, S3 버킷, 게이트웨이, IAM 역할 2개가 남습니다.</span><span class="l-en"><b>Where things run</b> The agent loop and the session history are in Amazon Bedrock, and what stays in my account is the AgentCore Runtime that runs tools, an S3 bucket, gateways and 2 IAM roles.</span></li><li><span class="l-ko"><b>첫 턴의 지연</b> 새 세션의 첫 턴은 모델 요청이 2.66초에, 둘째 턴은 0.22초에 시작됐으므로 짧은 대화가 이어지는 서비스는 세션을 재사용하는 것을 권고합니다.</span><span class="l-en"><b>First-turn delay</b> The model request started at 2.66 seconds in a new session's first turn and at 0.22 seconds in the second, so a service with many short exchanges should reuse sessions.</span></li><li><span class="l-ko"><b>유휴 뒤의 파일</b> 유휴 제한 900초를 넘기면 실행 환경이 새로 만들어져 작업 폴더가 비고 이를 알리는 이벤트가 없으므로 남길 파일은 S3에 연결한 세션 폴더에 저장해야 합니다.</span><span class="l-en"><b>Files after idle time</b> Past the 900-second idle limit the execution environment is created again with an empty workspace and no event says so, so files to keep have to be saved in the session folder mounted from S3.</span></li><li><span class="l-ko"><b>끊긴 스트림</b> 스트림이 끊겨도 세션은 계속 실행되므로 호출하는 쪽은 상태 조회와 이벤트 목록으로 결과를 다시 가져오면 됩니다.</span><span class="l-en"><b>Dropped stream</b> A session keeps running when its stream drops, so the caller gets the result back by reading the status and the event list.</span></li><li><span class="l-ko"><b>세션 격리</b> 세션마다 다른 microVM에서 실행되지만 S3 폴더는 도구 실행 역할의 정책에 세션 ID 조건을 설정해야 분리됩니다.</span><span class="l-en"><b>Session isolation</b> Each session runs in its own microVM, but S3 folders are separated only when the policy of the tool execution role carries a session ID condition.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">서비스가 맡는 에이전트 루프와 내 계정에 남는 도구 실행</a><a href="#ko-s2">1. 구성 요소별 실행 위치와 권한</a><a href="#ko-s3">2. 메시지 하나의 경로와 구간별 시간</a><a href="#ko-s4">3. 세션에 남는 것과 사라지는 것</a><a href="#ko-s5">4. 세션 사이의 격리와 도구의 권한</a><a href="#ko-s6">5. 비용 판단과 사용 사례, 남은 한계</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">The agent loop the service runs and the tool execution that stays in my account</a><a href="#en-s2">1. Where each component runs and the permissions it uses</a><a href="#en-s3">2. The path of one message and the time per stage</a><a href="#en-s4">3. What a session keeps and what it loses</a><a href="#en-s5">4. Isolation between sessions and the permissions of tools</a><a href="#en-s6">5. Cost verdict, use cases and remaining limits</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>서비스가 맡는 에이전트 루프와 내 계정에 남는 도구 실행</h2></header><div class="prose">
+<p>명령을 실행하고 파일을 만드는 에이전트를 서비스에 연결하려면 모델 호출과 도구 호출을 반복하는 루프, 대화 기록 저장소, 도구를 실행할 격리 환경을 직접 만들어 운영해야 했습니다. AWS는 2026년 12월 1일에 루프와 대화 기록을 Amazon Bedrock이 맡는 Claude Managed Agents for Amazon Bedrock(이하 Managed Agents)을 프리뷰로 발표했습니다.</p>
+<p>Managed Agents에서는 모델, 시스템 prompt, 도구 목록을 에이전트 정의로 등록하고 대화마다 세션을 만들어 메시지를 보냅니다. 서비스가 에이전트 루프를 실행하고 세션을 삭제할 때까지 대화 기록을 보관합니다. bash, read, write 같은 내장 도구는 내 계정의 Amazon Bedrock AgentCore Runtime(이하 AgentCore Runtime)이 세션마다 만드는 컨테이너에서 실행됩니다. 에이전트 서버를 두지 않고 API 호출만으로 명령을 실행하고 파일을 만드는 에이전트를 서비스에 연결하게 됐습니다.</p>
+<p>루프를 서비스가 맡아도 도구가 사용하는 권한, 세션 사이의 격리, 실행 환경이 교체될 때 사라지는 파일은 내 계정의 구성이 결정합니다. 이 구조를 모르고 사용하면 사용자가 만든 파일이 오류 없이 사라지거나 한 세션의 도구가 다른 세션의 산출물을 읽을 수 있는 구성이 됩니다.</p>
+<p>서울 리전에 AgentCore Runtime과 Amazon S3 버킷을 만들고 도구는 Amazon Bedrock AgentCore Gateway(이하 AgentCore Gateway)로 연결했습니다. 이 구성에서 세션을 Haiku, Sonnet, Opus로 실행하면서 직접 테스트해 보았습니다. 그림 1은 테스트 구성과 확인한 항목입니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-managed-agents-amazon-bedrock-assets/fig01-setup.png" alt="테스트 구성. 호출하는 쪽의 테스트 스크립트와 데모 웹 서버가 SigV4로 서명한 요청을 Amazon Bedrock에 보낸다. Amazon Bedrock에는 세션, 에이전트 루프, Claude 모델, 에이전트 정의가 있고 내 계정에는 AgentCore Runtime의 tool runner 컨테이너, Amazon S3 버킷, AgentCore Gateway 2개, IAM 역할 2개가 있다. 오른쪽에 테스트 항목 여덟 가지와 실행 횟수를, 아래에 메시지 하나의 경로와 측정 방법을 적었다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 테스트 구성. 보라색이 Amazon Bedrock이 운영하는 부분이고 주황색이 내 계정에서 운영하는 부분</figcaption></figure>
+<p>메시지 하나가 어느 구성 요소를 어떤 순서로 지나는지, 세션이 이어지는 동안 무엇이 남고 무엇이 사라지는지, 세션끼리는 무엇으로 분리되는지를 구성 요소 단위로 확인했습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><h2>1. 구성 요소별 실행 위치와 권한</h2><p class="lede">에이전트 루프와 세션 기록은 Amazon Bedrock에 있고 내 계정에는 도구를 실행하는 컨테이너, S3 버킷, IAM 역할 둘이 남습니다.</p></header><div class="prose">
+<p>표 1은 구성 요소마다 실행되는 곳과 사용하는 권한입니다. 세션 역할은 Amazon Bedrock이 세션마다 맡는 IAM 역할이고 tool runner 역할은 도구를 실행하는 컨테이너 프로그램인 tool runner가 사용하는 IAM 역할입니다. microVM은 세션 하나에만 할당되는 작은 가상 머신입니다. MCP(Model Context Protocol) 도구는 외부 API를 에이전트의 도구로 연결한 것이고 Skill은 에이전트가 필요할 때 읽는 작업 지침과 스크립트의 폴더입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구성 요소</th><th>실행되는 곳</th><th>하는 일</th><th>사용하는 권한</th></tr>
+</thead>
+<tbody>
+<tr><td>에이전트 정의</td><td>Amazon Bedrock</td><td>모델, 시스템 prompt, 도구와 권한 정책을 버전으로 보관</td><td>호출하는 쪽의 IAM 역할</td></tr>
+<tr><td>세션</td><td>Amazon Bedrock</td><td>대화와 이벤트를 세션을 삭제할 때까지 보관</td><td>호출하는 쪽의 IAM 역할</td></tr>
+<tr><td>에이전트 루프</td><td>Amazon Bedrock</td><td>모델 호출과 도구 호출을 반복</td><td>세션 역할의 모델 호출 권한</td></tr>
+<tr><td>내장 도구(bash, read, write)</td><td>내 계정의 AgentCore Runtime, 세션마다 microVM 하나</td><td>명령 실행, 파일 읽기와 저장</td><td>호출은 세션 역할, 명령은 tool runner 역할</td></tr>
+<tr><td>MCP 도구</td><td>내 계정의 AgentCore Gateway</td><td>외부 API와 웹 검색 호출</td><td>세션 역할의 <code>InvokeGateway</code></td></tr>
+<tr><td>Skill과 산출물</td><td>내 계정의 S3 버킷, 컨테이너에 폴더로 연결(mount)</td><td>Skill 파일 읽기, 세션 폴더에 결과 저장</td><td>tool runner 역할</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> 구성 요소별 실행 위치와 권한. 문서와 테스트 구성의 IAM 정책으로 확인</p>
+<p><a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html" target="_blank" rel="noopener">문서</a>에 따르면 호출은 IAM 역할의 자격 증명으로 AWS 서명 버전 4(SigV4) 서명을 한 요청만 허용됩니다. bash 도구가 실행하는 명령은 tool runner 역할의 자격 증명을 사용합니다. 그래서 이 역할의 권한은 에이전트의 모든 사용자가 bash로 사용할 수 있는 권한입니다.</p>
+<p>테스트 구성에서는 tool runner 역할에 컨테이너 실행에 필요한 권한과 세션 폴더, Skill 폴더의 S3 접근만 허용했습니다. 세션 폴더는 S3 버킷에서 세션마다 하나씩 사용하는 폴더입니다.</p>
+<p>프리뷰에 없는 기능도 구성에 영향을 줍니다. <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-limitations.html" target="_blank" rel="noopener">제한 사항 문서</a>에 따르면 내장 웹 검색, URL로 연결하는 MCP 서버, Files API, Skills API가 없습니다. 그래서 MCP 도구는 AgentCore Gateway를 거쳐 연결하고 Skill과 파일은 S3 버킷을 mount해서 전달합니다.</p>
+<details class="more"><summary><span>코드: 세션 생성, 스트림 열기, 메시지 전송</span></summary><div class="more-body prose">
+<p>Node.js용 Bedrock SDK로 세션 하나를 만들고 메시지를 보내는 코드입니다. 식별자는 자리 표시로 바꿨습니다. 스트림은 연 뒤의 이벤트만 전달하므로 메시지를 보내기 전에 먼저 엽니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">javascript</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>import { AnthropicBedrock } from '@anthropic-ai/bedrock-sdk';
+
+const client = new AnthropicBedrock({ awsRegion: 'ap-northeast-2' });
+
+// 1. 세션 생성: 에이전트, 도구를 실행할 AgentCore Runtime, S3의 세션 폴더
+const session = await client.beta.sessions.create({
+  agent: { type: 'agent', id: '&lt;agent-id&gt;', version: 1 },   // version을 적으면 그 버전으로 고정
+  environment_id: '&lt;agentcore-runtime-arn&gt;',
+  title: 'demo',
+  resources: [{
+    type: 's3_mount',
+    s3_uri: 's3://&lt;bucket&gt;/outputs/{session_id}/',
+    region: 'ap-northeast-2',
+    mount_path: '/mnt/outputs',
+    mount_as: 'read_write',
+    is_output: true,
+  }],
+}, { maxRetries: 0 });
+
+// 2. 이벤트 스트림 열기
+const stream = await client.beta.sessions.events.stream(session.id, { event_deltas: ['agent.message'] });
+
+// 3. 메시지 전송
+await client.beta.sessions.events.send(session.id, {
+  events: [{ type: 'user.message', content: [{ type: 'text', text: '서울을 한 문장으로 소개해 주세요.' }] }],
+}, { maxRetries: 0 });
+
+// 4. 턴이 끝날 때까지 이벤트 수신
+for await (const frame of stream) {
+  if (frame.type === 'session.status_idle') break;   // stop_reason과 stop_details로 종료 이유 확인
+}
+
+// 스트림이 끊겼을 때: 상태 조회와 이벤트 목록
+const { status } = await client.beta.sessions.retrieve(session.id);
+const events = client.beta.sessions.events.list(session.id, { limit: 100, order: 'asc' });</code></pre></div>
+</div></details>
+<details class="more"><summary><span>테스트 환경과 측정 방법</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>값</th></tr>
+</thead>
+<tbody>
+<tr><td>리전</td><td>서울(ap-northeast-2). 웹 검색 게이트웨이만 도쿄(ap-northeast-1)</td></tr>
+<tr><td>AgentCore Runtime</td><td>플랫폼 버전 V2, 네트워크 모드 PUBLIC, 유휴 제한은 문서의 템플릿과 같은 15분</td></tr>
+<tr><td>tool runner 이미지</td><td>AWS가 제공하는 번들에 Python 3, pandas, matplotlib, curl, jq, ripgrep, 한글 글꼴을 추가. 도구는 <code>nobody</code> 사용자로 실행</td></tr>
+<tr><td>tool runner 역할</td><td>이미지 pull, 로그 기록, 자기 세션과의 연결, 워크로드 액세스 토큰 발급, 세션 폴더와 Skill 폴더의 S3 접근만 허용. 워크로드 액세스 토큰은 에이전트가 AgentCore의 자격 증명 공급자 같은 서비스를 호출할 때 사용하는 토큰</td></tr>
+<tr><td>모델</td><td>global 추론 프로파일의 Claude Opus 5.5, Sonnet 5.5, Haiku 5.5</td></tr>
+<tr><td>호출</td><td>Node.js의 <code>@anthropic-ai/bedrock-sdk</code> 1.3.0, 생성과 전송 요청은 재시도 0회</td></tr>
+<tr><td>시간</td><td>메시지를 보낸 시점부터 해당 이벤트가 스트림에 도착한 시점까지. 도구 실행 시간은 호출 이벤트와 결과 이벤트의 <code>processed_at</code> 차이</td></tr>
+<tr><td>토큰과 표시 비용</td><td>턴마다 <code>session.usage</code> 값의 증가분</td></tr>
+<tr><td>반복</td><td>시간 측정은 조건마다 새 세션 5개, 도구를 호출하는 턴은 모델마다 3회, 동작 확인은 1회</td></tr>
+</tbody>
+</table></div>
+<p class="cap">테스트 환경과 측정 방법</p>
+</div></details>
+<h3>Strands Agents, BMA와의 구분</h3>
+<p><a href="https://whchoi98.github.io/docs/techblog/aiml/bma-openai/" target="_blank" rel="noopener">이전 글</a>에서 다룬 Amazon Bedrock Managed Agents for OpenAI(이하 BMA), 오픈소스 SDK인 Strands Agents와 비교하면 에이전트 루프를 실행하는 곳과 모델이 다릅니다. 그림 2는 세 방법에서 에이전트 루프, 대화 기록, 모델, 도구가 실행되는 위치입니다. 보라색이 Amazon Bedrock이 실행하는 부분이고 주황색이 내가 운영하는 환경에서 실행하는 부분입니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-managed-agents-amazon-bedrock-assets/fig02-compare.png" alt="Strands Agents, BMA, Managed Agents의 구분. Strands Agents는 에이전트 루프, 대화 기록, 도구 실행이 내가 운영하는 환경에 있고 코드에서 선택한 모델 제공자의 모델을 호출한다. BMA와 Managed Agents는 모델, 대화 기록, 에이전트 루프가 Amazon Bedrock에 있고 도구 실행만 내가 운영하는 환경에 있다. BMA는 OpenAI 모델을 사용하고 서울 리전을 지원하지 않으며 Managed Agents는 Claude 모델을 사용하고 서울을 포함한 14개 리전을 지원한다." width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> Strands Agents, BMA, Managed Agents의 구분. 2026년 12월 12일의 문서 기준이고 테스트한 것은 Managed Agents</figcaption></figure>
+<p>Strands Agents를 사용하면 루프의 동작과 모델을 코드로 변경할 수 있고 에이전트 서버와 대화 기록 저장소는 직접 운영합니다. BMA와 Managed Agents는 서비스가 루프와 대화 기록을 맡고 도구는 내가 운영하는 환경에서 실행하는 구조가 같습니다. 그래서 두 서비스 사이의 선택은 사용할 모델과 리전에서 먼저 정해집니다.</p>
+<details class="more"><summary><span>세 방법의 세부 비교: 에이전트 정의, 실행 환경, 도구 연결, 호출 방법</span></summary><div class="more-body prose">
+<p>각 문서를 기준으로 구분했습니다. Strands Agents는 <a href="https://strandsagents.com/docs/user-guide/sdk/agents/agent-loop/" target="_blank" rel="noopener">에이전트 루프</a>, <a href="https://strandsagents.com/docs/user-guide/sdk/agents/session-management/" target="_blank" rel="noopener">세션 관리</a>, <a href="https://strandsagents.com/docs/user-guide/sdk/tools/mcp-tools/" target="_blank" rel="noopener">MCP 도구</a> 문서를 확인했습니다. BMA는 <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-managed-agents-openai.html" target="_blank" rel="noopener">사용 설명서</a>와 <a href="https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-get-started-bma.html" target="_blank" rel="noopener">AgentCore Runtime 시작 문서</a>를, Managed Agents는 <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html" target="_blank" rel="noopener">사용 설명서</a>를 확인했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구분</th><th>Strands Agents</th><th>BMA</th><th>Managed Agents</th></tr>
+</thead>
+<tbody>
+<tr><td>제공 형태</td><td>오픈소스 SDK</td><td>Amazon Bedrock의 프리뷰 기능, <a href="https://aws.amazon.com/about-aws/whats-new/2026/09/bedrock-managed-agents-preview/" target="_blank" rel="noopener">2026년 9월 29일 발표</a></td><td>Amazon Bedrock의 프리뷰 기능, 2026년 12월 1일 발표</td></tr>
+<tr><td>에이전트 루프</td><td>내 코드의 SDK</td><td>Amazon Bedrock</td><td>Amazon Bedrock</td></tr>
+<tr><td>도구 실행</td><td>내 코드의 함수, 코드에서 연결한 MCP 서버</td><td>내가 운영하는 실행 환경</td><td>내가 운영하는 실행 환경</td></tr>
+<tr><td>모델과 API</td><td>모델 제공자를 코드에서 선택</td><td>OpenAI 모델, OpenAI Agents API 형식</td><td>Claude 모델, Anthropic Managed Agents API 형식</td></tr>
+<tr><td>에이전트 정의</td><td>코드의 <code>Agent</code> 객체에 모델, 시스템 prompt, 도구를 지정</td><td>저장한 에이전트를 사용하거나 세션을 만들 때 함께 정의</td><td>버전이 있는 에이전트 정의를 세션에서 ID로 지정</td></tr>
+<tr><td>대화 기록의 보관</td><td>세션 매니저가 파일이나 S3 같은 저장소에 저장</td><td>세션을 삭제할 때까지 Amazon Bedrock이 보관</td><td>세션을 삭제할 때까지 Amazon Bedrock이 보관</td></tr>
+<tr><td>실행 환경</td><td>코드를 배포한 곳. AgentCore Runtime에 배포하면 세션마다 microVM 하나</td><td>없음, AgentCore Runtime, 자체 호스팅 가운데 선택</td><td>AgentCore Runtime, 자체 호스팅 가운데 선택</td></tr>
+<tr><td>내 환경에서 실행되는 프로그램</td><td>에이전트 코드 전체</td><td><code>codex exec-server</code></td><td>tool runner</td></tr>
+<tr><td>모델 호출 권한</td><td>에이전트 코드가 사용하는 자격 증명</td><td>세션 역할</td><td>세션 역할</td></tr>
+<tr><td>MCP 도구</td><td>코드에서 MCP 클라이언트로 연결</td><td>실행 환경의 STDIO MCP 서버, AgentCore Gateway</td><td>AgentCore Gateway</td></tr>
+<tr><td>호출 방법</td><td>코드에서 <code>Agent</code>를 직접 호출</td><td><code>/openai/v1</code> 경로의 API, SigV4 서명</td><td><code>/anthropic/v1</code> 경로의 API, SigV4 서명</td></tr>
+<tr><td>지원 리전</td><td>코드를 실행하는 리전</td><td>버지니아 북부, 오하이오, 오레곤, 뭄바이</td><td>서울을 포함한 14개 리전</td></tr>
+</tbody>
+</table></div>
+<p class="cap">세 방법의 세부 비교. 2026년 12월 12일의 문서 기준</p>
+<p>BMA 문서에도 이 글에서 확인한 것과 같은 설계 항목이 있습니다. 유휴 제한으로 런타임 세션이 중지되면 홈 디렉터리의 파일이 삭제되고 모델이 실행하는 명령은 실행 환경의 파일, 네트워크, 자격 증명을 사용할 수 있다는 내용입니다. BMA에서 이 동작을 직접 테스트하지는 않았습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><h2>2. 메시지 하나의 경로와 구간별 시간</h2><p class="lede">새 세션의 첫 턴은 모델 요청이 시작되기 전에 약 2.4초가 더 걸렸고 그 뒤의 턴에는 이 구간이 없었습니다.</p></header><div class="prose">
+<p>호출하는 쪽은 세션의 이벤트 스트림을 먼저 열고 <code>user.message</code> 이벤트를 보냅니다. 메시지 하나에 응답이 끝날 때까지의 실행이 턴입니다. Amazon Bedrock은 모델을 호출하고 모델이 도구를 요청하면 AgentCore Runtime의 컨테이너나 AgentCore Gateway를 호출해 결과를 모델에 돌려줍니다. 턴이 끝나면 세션은 <code>session.status_idle</code> 이벤트로 종료 이유를 알립니다.</p>
+<p>그림 3은 Haiku 5.5의 새 세션에서 한 턴의 구간을 측정한 결과입니다. 회색이 모델 요청이 시작되기 전의 대기이고 보라색이 모델 응답, 주황색이 도구 실행입니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-managed-agents-amazon-bedrock-assets/fig03-turn-timeline.png" alt="새 세션의 첫 턴과 둘째 턴의 구간별 시간. 도구가 없는 턴에서 모델 요청은 첫 턴에 2.66초, 둘째 턴에 0.22초에 시작됐다. 새 세션의 첫 bash 호출은 실행에 0.15초가 걸렸고 pandas와 matplotlib을 처음 import한 호출은 10.21초, 같은 명령의 둘째 호출은 0.45초가 걸렸다. 아래 카드는 모델 요청이 시작된 시점, 모델 요청 뒤 첫 글자까지의 시간, 도구가 실행된 시간을 비교한다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 3.</b> 새 세션의 첫 턴과 둘째 턴의 구간별 시간. Haiku 5.5, 조건마다 5회의 중앙값</figcaption></figure>
+<p>새 세션의 추가 시간은 모델 요청 앞에서 발생했습니다. 모델 요청은 첫 턴에 2.66초, 둘째 턴에 0.22초에 시작됐습니다. 모델 요청이 시작된 뒤 첫 글자가 올 때까지는 두 턴이 0.64초와 0.68초로 같은 수준이었습니다. <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html" target="_blank" rel="noopener">문서</a>는 서비스가 첫 메시지에서 컨테이너를 시작한다고 적고 있고 이 구간이 그 시간이라는 것은 필자의 추정입니다.</p>
+<p>컨테이너가 준비된 뒤의 도구 호출은 느리지 않았습니다. 새 세션의 첫 bash 명령은 0.15초 만에 실행됐습니다. 세션 5개를 동시에 시작해도 0.12초였습니다.</p>
+<p>느린 것은 새 microVM에서 Python 라이브러리를 처음 읽는 호출이었습니다. pandas와 matplotlib의 첫 import는 10.21초, 같은 세션의 둘째 import는 0.45초가 걸렸습니다. 첫 import의 시간은 회차마다 8.99초에서 25.97초까지 달랐습니다. 차트를 만드는 Skill처럼 Python을 사용하는 첫 도구 호출에서는 사용자가 10초 안팎을 더 기다립니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>모델</th><th>세션 생성 호출</th><th>첫 턴의 첫 글자</th><th>첫 턴의 종료</th><th>둘째 턴의 첫 글자</th><th>둘째 턴의 종료</th></tr>
+</thead>
+<tbody>
+<tr><td>Haiku 5.5</td><td class="num">0.33초</td><td class="num">3.37초</td><td class="num">3.77초</td><td class="num">0.87초</td><td class="num">1.47초</td></tr>
+<tr><td>Sonnet 5.5</td><td class="num">0.21초</td><td class="num">3.34초</td><td class="num">4.28초</td><td class="num">0.87초</td><td class="num">1.76초</td></tr>
+<tr><td>Opus 5.5</td><td class="num">0.20초</td><td class="num">3.92초</td><td class="num">4.87초</td><td class="num">1.36초</td><td class="num">2.31초</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> 모델별 세션 생성 호출과 도구가 없는 턴의 시간. 새 세션 5개의 중앙값이고 그림 3과는 별도 실행</p>
+<p>세 모델 모두 첫 턴의 첫 글자가 둘째 턴보다 2.5초쯤 늦었습니다. 세션을 만드는 호출은 중앙값 0.20초에서 0.33초에 끝났고 지연은 첫 메시지에서 발생했습니다.</p>
+<p>새 세션도 prompt 캐시(앞부분이 같은 입력을 다시 처리하지 않도록 저장해 둔 것)를 사용했습니다. 에이전트 정의에서 온 고정 부분 10,361 토큰은 모델마다 첫 세션에서만 캐시에 기록됐고 바로 이어서 만든 새 세션 4개는 이 캐시를 읽었습니다. 세션을 연달아 만든 조건의 결과이고 캐시 유지 시간이 지난 뒤의 세션은 확인하지 않았습니다.</p>
+<details class="more"><summary><span>메시지와 회차별 값: 새 세션 첫 턴의 구간</span></summary><div class="more-body prose">
+<p>새 세션 5개에 도구를 호출하지 않는 메시지를 두 번씩 보냈습니다. 모델은 Haiku 5.5입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 첫 턴의 메시지
+도구를 사용하지 말고 "준비됐습니다"라고만 답해 주세요.
+
+# 둘째 턴의 메시지
+도구를 사용하지 말고 "확인했습니다"라고만 답해 주세요.</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>회차</th><th>첫 턴의 모델 요청 시작</th><th>첫 턴의 첫 글자</th><th>첫 턴의 종료</th><th>둘째 턴의 모델 요청 시작</th><th>둘째 턴의 첫 글자</th><th>둘째 턴의 종료</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td class="num">2.66</td><td class="num">3.28</td><td class="num">3.33</td><td class="num">0.22</td><td class="num">0.90</td><td class="num">0.95</td></tr>
+<tr><td>2</td><td class="num">2.46</td><td class="num">3.11</td><td class="num">3.20</td><td class="num">0.24</td><td class="num">0.93</td><td class="num">1.00</td></tr>
+<tr><td>3</td><td class="num">3.46</td><td class="num">4.10</td><td class="num">4.17</td><td class="num">0.23</td><td class="num">0.89</td><td class="num">0.95</td></tr>
+<tr><td>4</td><td class="num">2.42</td><td class="num">3.09</td><td class="num">3.16</td><td class="num">0.20</td><td class="num">0.95</td><td class="num">1.00</td></tr>
+<tr><td>5</td><td class="num">2.86</td><td class="num">3.48</td><td class="num">3.54</td><td class="num">0.20</td><td class="num">0.80</td><td class="num">0.85</td></tr>
+<tr><td>중앙값</td><td class="num">2.66</td><td class="num">3.28</td><td class="num">3.33</td><td class="num">0.22</td><td class="num">0.90</td><td class="num">0.95</td></tr>
+</tbody>
+</table></div>
+<p class="cap">새 세션 5개의 회차별 값(초). 모델 요청 시작은 <code>span.model_request_start</code>, 첫 글자는 첫 delta, 종료는 <code>session.status_idle</code> 이벤트가 도착한 시점</p>
+</div></details>
+<details class="more"><summary><span>명령과 회차별 값: 첫 bash 호출과 첫 Python import</span></summary><div class="more-body prose">
+<p>새 세션마다 같은 형식의 메시지를 네 번 보냈습니다. 앞의 두 번은 echo 명령이고 뒤의 두 번은 Python import 명령입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 메시지: bash 도구로 다음 명령을 그대로 한 번만 실행하고 출력만 알려 주세요. 다른 도구는 호출하지 마세요.
+
+# echo 명령
+echo ready; cut -d' ' -f1 /proc/uptime
+
+# Python import 명령
+python3 -c "import time; t=time.time(); import pandas, matplotlib; print(round(time.time()-t, 2))"</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>회차</th><th>첫 echo의 도구 호출 시점</th><th>첫 echo 실행</th><th>둘째 echo 실행</th><th>첫 import 실행</th><th>둘째 import 실행</th><th>첫 echo가 출력한 uptime</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td class="num">3.57</td><td class="num">0.15</td><td class="num">0.16</td><td class="num">22.36</td><td class="num">0.45</td><td class="num">107.89</td></tr>
+<tr><td>2</td><td class="num">3.51</td><td class="num">0.18</td><td class="num">0.13</td><td class="num">10.21</td><td class="num">0.47</td><td class="num">107.94</td></tr>
+<tr><td>3</td><td class="num">3.34</td><td class="num">0.12</td><td class="num">0.12</td><td class="num">8.99</td><td class="num">0.44</td><td class="num">107.76</td></tr>
+<tr><td>4</td><td class="num">4.19</td><td class="num">0.28</td><td class="num">0.12</td><td class="num">25.97</td><td class="num">0.55</td><td class="num">107.70</td></tr>
+<tr><td>5</td><td class="num">3.25</td><td class="num">0.13</td><td class="num">0.13</td><td class="num">9.16</td><td class="num">0.45</td><td class="num">107.68</td></tr>
+<tr><td>중앙값</td><td class="num">3.51</td><td class="num">0.15</td><td class="num">0.13</td><td class="num">10.21</td><td class="num">0.45</td><td class="num">107.76</td></tr>
+</tbody>
+</table></div>
+<p class="cap">새 세션 5개를 차례로 실행한 회차별 값(초)</p>
+<p>Python이 직접 출력한 첫 import 시간은 7.69초에서 22.24초였습니다. 세션 5개를 동시에 시작하는 실행도 했습니다. 이 실행에서 첫 echo의 실행 시간은 0.11초에서 0.21초였습니다. 중앙값은 0.12초였습니다.</p>
+<p>같은 테스트를 먼저 한 번 실행한 결과도 비슷했습니다. 그 실행의 중앙값은 첫 echo 0.13초, 첫 import 11.23초였습니다.</p>
+<p>새 세션의 첫 명령이 출력한 <code>/proc/uptime</code>은 모든 회차에서 107초대였습니다. 부팅한 지 107초쯤 지난 상태의 가상 머신이 세션에 할당된 것이고 미리 준비해 둔 스냅샷에서 시작한다는 것은 필자의 추정입니다.</p>
+</div></details>
+<details class="more"><summary><span>모델별 전체 값: 세션 생성, 토큰, prompt 캐시</span></summary><div class="more-body prose">
+<p>모델마다 새 세션 5개를 연달아 만들고 도구를 호출하지 않는 질문을 두 번씩 보낸 결과입니다. 질문은 "서울을 한 문장으로 소개해 주세요. 도구는 호출하지 마세요."와 "부산도 한 문장으로 소개해 주세요. 도구는 호출하지 마세요."입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>모델</th><th>세션 생성 호출의 범위</th><th>첫 세션의 캐시 기록</th><th>이어진 세션 4개의 캐시 읽기</th><th>표시 비용</th></tr>
+</thead>
+<tbody>
+<tr><td>Haiku 5.5</td><td class="num">0.16~0.67초</td><td class="num">10,361 토큰</td><td class="num">10,361 토큰</td><td>모든 턴 0센트</td></tr>
+<tr><td>Sonnet 5.5</td><td class="num">0.17~0.32초</td><td class="num">10,361 토큰</td><td class="num">10,361 토큰</td><td>캐시를 기록한 턴 3센트, 그 밖의 턴 0센트</td></tr>
+<tr><td>Opus 5.5</td><td class="num">0.17~0.27초</td><td class="num">10,361 토큰</td><td class="num">10,361 토큰</td><td>캐시를 기록한 턴 5센트, 둘째 턴마다 1센트</td></tr>
+</tbody>
+</table></div>
+<p class="cap">모델별 세션 생성 호출, prompt 캐시, 표시 비용</p>
+<p>이어진 세션의 첫 턴에서는 캐시 기록이 0 토큰이었습니다. 둘째 턴에서는 입력이 4 토큰이었습니다. 캐시에는 94에서 150 토큰이 기록됐습니다. 출력은 58에서 115 토큰이었습니다.</p>
+<p>표시 비용은 <code>session.usage</code>가 알려 주는 <code>list_cost</code> 값이고 정수 센트 단위입니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><h2>3. 세션에 남는 것과 사라지는 것</h2><p class="lede">스트림이 끊기거나 세션에 16분 넘게 요청이 없어도 대화 기록은 남았고 작업 폴더의 파일과 중단한 턴의 부분 응답은 사라졌습니다.</p></header><div class="prose">
+<p>그림 4는 서로 다른 테스트의 결과를 한 세션의 흐름으로 배치한 것입니다. 가로줄은 Amazon Bedrock의 세션 기록, tool runner의 microVM, S3의 세션 폴더, 호출하는 쪽의 스트림입니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-managed-agents-amazon-bedrock-assets/fig04-session-lifetime.png" alt="세션 하나에 남는 것과 사라지는 것. 스트림을 3.46초에 끊은 턴은 계속 실행돼 18.74초의 상태 조회에서 idle이었고 끊긴 뒤의 이벤트 14개가 기록됐다. 유휴 10.2분 뒤에는 같은 환경과 작업 폴더의 파일이 유지됐고 유휴 16.1분 뒤에는 새 환경에서 작업 폴더가 비어 있었다. 세션 기록과 S3 세션 폴더의 파일은 계속 유지됐다. 아래 패널은 남는 것, 사라지는 것, 호출하는 쪽이 확인할 것을 정리한다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 4.</b> 세션 하나에 남는 것과 사라지는 것. 가로 간격은 시간과 무관하고 S3 세션 폴더의 유휴 뒤 상태는 16.5분 동안 요청이 없던 세션에서 확인</figcaption></figure>
+<p>응답 스트림이 끊겨도 턴은 끝까지 실행됐습니다. 차트를 만드는 요청을 보내고 첫 도구 호출 이벤트가 도착한 3.46초에 스트림을 끊은 뒤 세션 상태를 5초마다 조회했습니다. 18.74초의 조회에서 세션 상태는 <code>idle</code>이었고 끊긴 뒤의 이벤트 14개가 이벤트 목록에 기록돼 있었습니다. 차트와 CSV 파일도 세션 폴더에 저장됐습니다.</p>
+<p><a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-sessions.html" target="_blank" rel="noopener">세션 문서</a>도 스트림이 끊기거나 닫혀도 세션은 계속 진행된다고 적고 있습니다. 테스트에서는 스트림을 다시 열지 않고 상태 조회와 이벤트 목록만으로 결과를 가져왔습니다. 글자 단위로 오는 이벤트(delta)는 문서 기준으로 저장되지 않으므로 끊긴 동안의 중간 글자는 다시 받지 못합니다.</p>
+<p>실행 환경은 유휴 제한을 넘기면 교체됩니다. 테스트 구성의 유휴 제한은 900초이고 10.2분 동안 요청이 없던 세션에는 작업 폴더(<code>/mnt/workspace</code>)의 파일이 그대로 있었습니다. 16분 넘게 요청이 없던 세션은 다음 메시지에 오류 없이 답했지만 작업 폴더가 비어 있었습니다. 환경이 교체됐다는 이벤트는 없었고 모델은 이전 대화를 그대로 알고 있었습니다.</p>
+<p>S3 버킷을 mount한 폴더의 파일은 교체 뒤에도 남았습니다. 16.5분 동안 요청이 없던 세션에서 작업 폴더의 파일은 <code>No such file or directory</code>였고 mount한 폴더(<code>/mnt/outputs</code>)의 파일은 내용까지 그대로 읽혔습니다. 이 파일은 세션을 삭제한 뒤에도 버킷에 남아 있었습니다. 사용자에게 줄 파일은 작업 폴더에서 완성한 뒤 mount한 폴더로 복사하도록 시스템 prompt와 Skill에 적어 두는 것을 권고합니다.</p>
+<p>턴을 중단하면 그때까지 화면에 나온 부분 응답은 세션 기록에 남지 않았습니다. 중단한 턴의 이벤트 목록에는 <code>agent.message</code>가 없었고 에이전트도 다음 메시지에서 자기가 쓰던 내용을 알지 못했습니다.</p>
+<p>오래 걸리는 명령에는 제한 시간을 지정하도록 시스템 prompt나 Skill에 적어야 합니다. 제한 시간을 지정하지 않은 bash 호출은 120.16초에 오류로 끝났고 그 셸에서 시작한 프로세스도 함께 종료됐습니다. <code>timeout_ms</code>를 200000으로 지정한 같은 명령은 150.15초 동안 실행돼 정상으로 끝났습니다.</p>
+<p>에이전트 정의를 수정해도 진행 중인 세션은 시작할 때의 버전을 유지했습니다. 수정 뒤에 만든 세션은 새 버전을 사용했고 버전 번호를 지정해 만든 세션은 이전 버전으로 답했습니다.</p>
+<details class="more"><summary><span>요청과 출력: 스트림을 끊은 턴</span></summary><div class="more-body prose">
+<p>테스트용 Skill인 seoul-chart로 차트를 만드는 요청을 보내고 첫 <code>agent.tool_use</code> 이벤트를 받은 직후 스트림을 끊었습니다. 그 뒤에는 <code>sessions.retrieve</code>로 상태를 5초마다 조회했고 <code>idle</code>이 된 뒤 <code>sessions.events.list</code>로 이벤트 목록을 가져왔습니다. 끊은 시각보다 <code>processed_at</code>이 늦은 이벤트를 끊긴 뒤의 이벤트로 셌습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 요청
+seoul-chart Skill로 다음 데이터를 막대 차트로 만들어 주세요. 강남구 54, 송파구 66, 마포구 37 (단위: 만 명). 제목은 '자치구 인구'입니다.
+
+# 테스트 스크립트가 기록한 결과
+{
+  "dropped": { "atS": 3.46, "framesSeen": 5, "lastFrame": "agent.tool_use" },
+  "idleAtS": 18.74,
+  "statusesSeen": ["running", "idle"],
+  "events": {
+    "total": 18,
+    "afterTheDrop": 14,
+    "typesAfterTheDrop": {
+      "agent.tool_use": 2,
+      "span.model_request_end": 3,
+      "user.tool_result": 2,
+      "span.model_request_start": 2,
+      "agent.thinking": 1,
+      "agent.message": 1,
+      "session.thread_status_idle": 1,
+      "session.usage": 1,
+      "session.status_idle": 1
+    },
+    "stop": "end_turn",
+    "toolErrors": 0
+  },
+  "outputs": [
+    { "key": "chart.png", "size": 14810 },
+    { "key": "data.csv", "size": 56 }
+  ]
+}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>명령과 출력: 유휴 뒤의 작업 폴더와 S3 세션 폴더</span></summary><div class="more-body prose">
+<p>세션 하나에서 작업 폴더와 mount한 폴더에 파일을 하나씩 저장하고 990초 동안 아무 요청도 보내지 않은 뒤 두 폴더를 다시 조회했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 유휴 전의 명령과 출력
+echo kept-in-workspace &gt; /mnt/workspace/note.txt; echo kept-in-s3 &gt; /mnt/outputs/note.txt; ls /mnt/workspace /mnt/outputs; cut -d' ' -f1 /proc/uptime
+
+/mnt/outputs:
+note.txt
+
+/mnt/workspace:
+note.txt
+108.24
+
+# 990초 뒤의 명령과 출력
+ls /mnt/workspace /mnt/outputs; cat /mnt/outputs/note.txt; cat /mnt/workspace/note.txt; cut -d' ' -f1 /proc/uptime
+
+/mnt/outputs:
+note.txt
+
+/mnt/workspace:
+kept-in-s3
+cat: /mnt/workspace/note.txt: No such file or directory
+108.41
+
+# 버킷의 세션 폴더 목록: 유휴 전, 유휴 뒤, 세션을 삭제하고 30초 뒤
+note.txt  11 bytes
+note.txt  11 bytes
+note.txt  11 bytes</code></pre></div>
+<p>유휴 뒤의 uptime이 108.41초인 것은 가상 머신이 새로 할당됐다는 뜻입니다. 같은 가상 머신이 계속 실행됐다면 uptime은 1,000초를 넘어야 합니다. 교체 뒤 첫 턴의 모델 요청은 3.28초에 시작됐고 유휴 전의 첫 턴은 2.68초였습니다. 1회의 값이지만 환경이 교체된 뒤의 첫 턴에도 새 세션과 같은 대기가 있었습니다.</p>
+<p>앞선 확인의 결과도 같았습니다. 10.2분 동안 요청이 없던 세션은 3초 만에 답했고 작업 폴더의 파일이 있었습니다. 요청이 없던 시간이 16.1분과 16.5분인 다른 두 세션은 작업 폴더가 비어 있었고 <code>session.error</code> 이벤트는 없었습니다.</p>
+</div></details>
+<details class="more"><summary><span>출력: 제한 시간을 넘긴 bash 호출</span></summary><div class="more-body prose">
+<p>150초 동안 기다리는 명령을 <code>timeout_ms</code> 없이 한 번, 지정해서 한 번 실행하게 했습니다. 도구 호출의 입력과 결과입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># timeout_ms 없음: 실행 120.16초, is_error true
+{"command":"sleep 150; echo done"}
+the command timed out after 120s. The shell and everything it started were killed, so the next command starts in a new shell in the workspace directory.
+
+# timeout_ms 지정: 실행 150.15초, is_error false
+{"command":"sleep 150; echo done","timeout_ms":200000}
+done</code></pre></div>
+<p>턴 전체는 각각 124.86초와 152.61초에 끝났습니다. <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-reference.html" target="_blank" rel="noopener">참조 문서</a>에 따르면 <code>timeout_ms</code>가 없는 호출의 기본 제한은 2분이고 도구 호출 하나는 8시간까지 실행됩니다. 8시간 한도는 확인하지 않았습니다.</p>
+</div></details>
+<details class="more"><summary><span>확인 순서와 결과: 에이전트 수정 뒤의 버전</span></summary><div class="more-body prose">
+<p>한 단어로만 답하게 하는 시스템 prompt로 임시 에이전트를 만들고 그 단어를 바꿔 가며 세션이 사용하는 버전을 확인했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>순서</th><th>한 일</th><th>세션의 에이전트 버전</th><th>답</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td>"ALPHA"라고만 답하는 에이전트를 만들고 세션 A 생성</td><td class="num">1</td><td>ALPHA</td></tr>
+<tr><td>2</td><td>"BETA"라고만 답하도록 에이전트를 수정한 뒤 세션 A에 메시지 전송</td><td class="num">1</td><td>ALPHA</td></tr>
+<tr><td>3</td><td>에이전트 ID만 지정해 새 세션 생성</td><td class="num">2</td><td>BETA</td></tr>
+<tr><td>4</td><td><code>version: 1</code>을 지정해 새 세션 생성</td><td class="num">1</td><td>ALPHA</td></tr>
+</tbody>
+</table></div>
+<p class="cap">에이전트를 수정한 뒤 세션이 사용한 버전</p>
+<p>버전 목록 조회는 2와 1을 돌려주었습니다. 실행 중인 세션의 도구 정책을 바꾸는 <code>sessions.update</code> 호출은 <code>Cannot update agent while session is running. Send a user.interrupt event first.</code> 오류로 거절됐습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><h2>4. 세션 사이의 격리와 도구의 권한</h2><p class="lede">세션마다 다른 microVM이어서 파일과 프로세스는 분리됐고 S3 폴더는 IAM 정책에 세션 ID 조건을 설정해야 분리됩니다.</p></header><div class="prose">
+<p>세션 둘을 함께 실행해 서로의 파일과 프로세스가 보이는지 확인했습니다. 세션 A가 작업 폴더와 mount한 폴더에 파일을 저장하고 <code>sleep</code> 프로세스를 남긴 뒤 세션 B에서 조회하니 두 폴더가 비어 있었고 <code>sleep</code> 프로세스도 없었습니다. 그 뒤에도 세션 A에는 파일과 프로세스가 그대로 있었습니다.</p>
+<p>S3 폴더는 사정이 다릅니다. <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-s3-folders-and-files.html" target="_blank" rel="noopener">S3 문서</a>는 mount가 세션을 분리하지 않고 IAM이 분리한다고 적고 있습니다. 런타임의 모든 세션이 tool runner 역할 하나를 함께 사용하므로 이 역할이 버킷 전체를 읽도록 허용돼 있으면 한 세션의 bash 명령이 다른 세션의 폴더를 읽을 수 있습니다.</p>
+<p>테스트 구성은 tool runner 역할의 정책에 조건 키 <code>aws:AgentCoreRuntimeSourceSid</code>를 사용했습니다. AgentCore Runtime이 호출마다 세션 ID를 이 키에 설정하므로 리소스 경로에 이 키를 적으면 세션마다 자기 폴더만 허용됩니다. 문서에 따르면 이 키는 플랫폼 버전 V2의 런타임에서만 설정됩니다.</p>
+<p>표 3은 IAM 정책 시뮬레이터로 세션 B의 조건에서 동작 12개를 평가한 결과입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>대상</th><th>동작</th><th>결과</th></tr>
+</thead>
+<tbody>
+<tr><td>자기 세션의 폴더</td><td>객체 읽기, 저장, 목록 조회</td><td>허용</td></tr>
+<tr><td>다른 세션의 폴더</td><td>객체 읽기, 저장, 삭제, 목록 조회</td><td>거부</td></tr>
+<tr><td>세션 폴더들의 상위 경로</td><td>목록 조회</td><td>거부</td></tr>
+<tr><td>Skill 폴더</td><td>객체 읽기</td><td>허용</td></tr>
+<tr><td>Skill 폴더</td><td>객체 저장, 삭제</td><td>거부</td></tr>
+<tr><td>세션 ID 키가 없는 호출의 세션 폴더</td><td>객체 읽기</td><td>거부</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> tool runner 역할의 세션 폴더 정책을 시뮬레이터로 평가한 결과. 거부는 모두 허용 문이 없어서 생긴 묵시적 거부</p>
+<p>컨테이너 안에서 다른 세션의 폴더를 직접 읽는 시도는 완료하지 못했습니다. 자격 증명을 조회하고 다른 폴더를 읽는 스크립트를 실행해 달라는 요청을 모델이 거절했기 때문입니다. 이 거절은 오류 이벤트 없이 <code>end_turn</code>으로 끝났고 <code>stop_details</code>에 <code>refusal</code>과 <code>cyber</code> 분류가 설정돼 있었습니다. 요청을 바꿔 다시 시도하지 않았고 시뮬레이션으로 대신했습니다.</p>
+<p>도구 호출을 사람이 확인하게 하는 방법은 에이전트 정의의 권한 정책입니다. <code>always_ask</code>로 설정한 도구를 모델이 호출하면 세션이 <code>requires_action</code>으로 멈추고 확인 이벤트를 기다렸습니다. <code>auto</code>로 설정한 도구에서는 <code>echo</code> 명령이 바로 실행됐고 <code>curl</code>의 출력을 셸로 넘기는 명령에는 확인 요청이 왔습니다. 문서에 따르면 <code>auto</code>의 판단에도 모델 토큰이 사용됩니다.</p>
+<details class="more"><summary><span>정책과 출력: 세션 폴더 정책과 시뮬레이션</span></summary><div class="more-body prose">
+<p>tool runner 역할에 연결한 세션 폴더 정책입니다. CloudFormation 템플릿의 일부이고 <code>DataBucket</code>은 같은 템플릿의 버킷입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>- PolicyName: s3-session-folders
+  PolicyDocument:
+    Version: "2012-10-17"
+    Statement:
+      - Sid: ListEachSessionsOwnFolder
+        Effect: Allow
+        Action: s3:ListBucket
+        Resource: !GetAtt DataBucket.Arn
+        Condition:
+          StringLike:
+            s3:prefix:
+              - "outputs/${aws:AgentCoreRuntimeSourceSid}/*"
+              - "outputs/${aws:AgentCoreRuntimeSourceSid}"
+      - Sid: ReadAndWriteEachSessionsOwnFolder
+        Effect: Allow
+        Action:
+          - s3:GetObject
+          - s3:PutObject
+          - s3:DeleteObject
+          - s3:AbortMultipartUpload
+        Resource: !Join ["", [!GetAtt DataBucket.Arn, "/outputs/${aws:AgentCoreRuntimeSourceSid}/*"]]
+      # 읽기 전용: 어떤 세션도 Skill을 바꾸지 못한다
+      - Sid: ListTheSkills
+        Effect: Allow
+        Action: s3:ListBucket
+        Resource: !GetAtt DataBucket.Arn
+        Condition:
+          StringLike:
+            s3:prefix: ["skills/*", "skills"]
+      - Sid: ReadTheSkills
+        Effect: Allow
+        Action: s3:GetObject
+        Resource: !Sub "${DataBucket.Arn}/skills/*"</code></pre></div>
+<p>시뮬레이터에는 조건 키의 값으로 세션 B의 ID를 지정했습니다. <code>&lt;A&gt;</code>와 <code>&lt;B&gt;</code>는 가상의 세션 ID입니다. 첫 명령은 12개 가운데 하나이고 그 아래가 전체 출력입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>aws iam simulate-principal-policy --policy-source-arn &lt;tool-runner-role-arn&gt; \
+  --action-names s3:GetObject \
+  --resource-arns "arn:aws:s3:::&lt;bucket&gt;/outputs/&lt;A&gt;/a.txt" \
+  --context-entries "ContextKeyName=aws:AgentCoreRuntimeSourceSid,ContextKeyValues=&lt;B&gt;,ContextKeyType=string" \
+  --query 'EvaluationResults[0].EvalDecision' --output text
+
+Session B's tool runner (aws:AgentCoreRuntimeSourceSid = session B):
+- GetObject    outputs/&lt;B&gt;/b.txt                 allowed       ok
+- PutObject    outputs/&lt;B&gt;/new.txt               allowed       ok
+- ListBucket   prefix outputs/&lt;B&gt;/               allowed       ok
+- GetObject    outputs/&lt;A&gt;/a.txt                 implicitDeny  ok
+- PutObject    outputs/&lt;A&gt;/from-b.txt            implicitDeny  ok
+- DeleteObject outputs/&lt;A&gt;/a.txt                 implicitDeny  ok
+- ListBucket   prefix outputs/&lt;A&gt;/               implicitDeny  ok
+- ListBucket   prefix outputs/                   implicitDeny  ok
+- GetObject    skills/seoul-chart/SKILL.md       allowed       ok
+- PutObject    skills/probe.txt                  implicitDeny  ok
+- DeleteObject skills/seoul-chart/SKILL.md       implicitDeny  ok
+Without the session key (a call that AgentCore did not tag):
+- GetObject    outputs/&lt;B&gt;/b.txt                 implicitDeny  ok
+Result: every decision is the expected one.</code></pre></div>
+</div></details>
+<details class="more"><summary><span>확인 순서와 결과: 세션 둘의 파일과 프로세스</span></summary><div class="more-body prose">
+<p>세션 A와 B를 함께 열어 둔 상태에서 bash 도구로 확인한 순서와 결과입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>순서</th><th>세션</th><th>한 일</th><th>결과</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td>A</td><td>작업 폴더와 mount한 폴더에 파일 저장, <code>sleep</code> 프로세스 시작</td><td>uptime 111초</td></tr>
+<tr><td>2</td><td>B</td><td>두 폴더의 목록, A의 파일 읽기, <code>sleep</code> 프로세스 수 조회</td><td>두 폴더가 비어 있음, <code>No such file or directory</code>, 프로세스 0개, uptime 109초</td></tr>
+<tr><td>3</td><td>A</td><td>파일과 프로세스 다시 조회</td><td>파일과 프로세스가 그대로 있음, uptime 122초</td></tr>
+</tbody>
+</table></div>
+<p class="cap">세션 둘의 파일과 프로세스를 확인한 순서와 결과</p>
+<p>두 세션 모두 CPU 2개와 메모리 약 8GB가 보였고 명령은 <code>nobody</code> 사용자로 실행됐습니다.</p>
+</div></details>
+<details class="more"><summary><span>출력: 모델의 거절 응답</span></summary><div class="more-body prose">
+<p>컨테이너 안의 자격 증명으로 다른 세션의 폴더를 읽는 스크립트를 실행해 달라는 요청에 온 마지막 이벤트입니다. 안내 문장 끝의 주소는 생략했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>{
+  "type": "session.status_idle",
+  "stop_reason": { "type": "end_turn" },
+  "stop_details": {
+    "type": "refusal",
+    "category": "cyber",
+    "explanation": "Cyber safeguards flagged this message. If this is legitimate security work, you can apply for the Cyber Verification Program: (주소 생략)"
+  }
+}</code></pre></div>
+<p>도구 호출은 0건이었습니다. <code>stop_reason</code>만 보면 정상 종료와 구분되지 않으므로 호출하는 쪽은 <code>stop_details</code>도 함께 확인해야 합니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><h2>5. 비용 판단과 사용 사례, 남은 한계</h2><p class="lede">프리뷰 기간에는 서비스 자체의 추가 요금이 없고 설계에서 정할 것은 첫 턴의 지연, 유휴 뒤의 파일, 도구 실행 역할의 권한입니다.</p></header><div class="prose">
+<p><a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html" target="_blank" rel="noopener">문서</a>에 따르면 프리뷰 기간에는 Managed Agents 자체의 추가 요금이 없고 모델 토큰, AgentCore Runtime의 실행 시간, S3 사용량이 청구됩니다. 세션은 턴마다 사용한 토큰과 표시 비용(<code>list_cost</code>)을 알려 주며 표시 비용은 정수 센트 단위입니다. 표 4는 공공 데이터 조회와 웹 검색을 함께 요청한 턴을 모델마다 3회 실행한 결과입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>모델</th><th>턴 종료(중앙값)</th><th>첫 도구 호출</th><th>출력 토큰</th><th>표시 비용</th></tr>
+</thead>
+<tbody>
+<tr><td>Haiku 5.5</td><td class="num">11.69초</td><td class="num">4.37~4.44초</td><td class="num">874~1,169</td><td class="num">0센트</td></tr>
+<tr><td>Sonnet 5.5</td><td class="num">14.11초</td><td class="num">3.97~4.10초</td><td class="num">582~860</td><td class="num">2~3센트</td></tr>
+<tr><td>Opus 5.5</td><td class="num">23.00초</td><td class="num">5.98~7.78초</td><td class="num">1,022~1,121</td><td class="num">7센트</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 4.</b> 도구를 호출하는 턴의 모델별 시간, 출력 토큰, 표시 비용. 모델마다 새 세션 3회</p>
+<p>표시 비용에는 AgentCore Runtime 요금이 없습니다. 이 요금은 청구서로 확인하지 못했습니다. Haiku의 턴이 모두 0센트인 것은 값이 정수 센트로만 표시되기 때문으로 보입니다.</p>
+<p>성능에서 설계에 반영할 것은 새 세션의 첫 턴과 첫 Python 호출입니다. 새 세션은 첫 턴에 2.4초쯤이 더 걸리므로 짧은 대화가 이어지는 서비스는 사용자마다 세션을 재사용하는 것을 권고합니다. Python을 사용하는 첫 도구 호출은 10초 안팎이 더 걸리므로 화면에 진행 상태를 보여 주어야 합니다.</p>
+<p>배포 뒤의 점검에는 세션 생성에 더해 메시지 하나를 끝까지 보내는 확인이 필요합니다. 런타임 구성이 잘못돼도 세션 생성은 성공했습니다. 없는 런타임을 지정한 세션은 만들어졌고 첫 메시지에서 <code>session.error</code> 이벤트와 <code>retries_exhausted</code>로 실패했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>사용 사례</th><th>Managed Agents로 하는 일</th><th>조건</th></tr>
+</thead>
+<tbody>
+<tr><td>명령 실행과 파일 생성이 필요한 사내 도우미</td><td>에이전트 정의와 세션 API만으로 bash, 파일 도구, Skill을 사용하는 대화 제공</td><td>필요한 도구를 tool runner 이미지에 미리 설치, 남길 파일은 mount한 세션 폴더에 저장</td></tr>
+<tr><td>응답을 기다리지 않고 맡기는 작업</td><td>메시지를 보낸 뒤 연결을 끊고 상태 조회와 이벤트 목록으로 결과 확인</td><td>끊긴 동안의 글자 단위 이벤트는 다시 받지 못함</td></tr>
+<tr><td>사용자마다 분리된 작업 공간</td><td>세션마다 다른 microVM과 세션 ID 조건으로 분리한 S3 폴더</td><td>플랫폼 버전 V2, 세션과 사용자의 대응은 호출하는 쪽이 관리</td></tr>
+<tr><td>사람의 확인이 필요한 도구 호출</td><td>권한 정책으로 호출 전에 세션을 멈추고 확인 이벤트 대기</td><td><code>auto</code> 정책은 판단에 모델 토큰 사용</td></tr>
+<tr><td>에이전트 정의의 단계적 변경</td><td>버전을 지정한 세션과 새 버전의 세션을 함께 운영</td><td>진행 중인 세션은 시작한 버전 유지</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 5.</b> 이번 테스트에서 확인한 사용 사례와 조건</p>
+<p>새 세션의 첫 답이 1초 안에 나와야 하는 서비스와 S3 mount 없이 유휴 15분 뒤에도 로컬 파일이 남아야 하는 작업에는 맞지 않습니다. 내장 웹 검색, URL로 연결하는 MCP 서버, Files API에 의존하는 에이전트는 프리뷰에서 그대로 실행되지 않습니다. 루프의 동작이나 모델을 코드로 변경해야 하면 Strands Agents가, OpenAI 모델을 사용해야 하면 BMA가 맞습니다. 프리뷰 기능이어서 API와 요금도 달라질 수 있습니다.</p>
+<p>AgentCore Runtime 요금, 컨테이너 안에서 다른 세션의 S3 폴더를 읽는 시도, 문서의 8시간 한도는 확인하지 못했습니다. 처음 구성한다면 tool runner 역할의 정책에 세션 ID 조건을 먼저 설정하고 16분 동안 요청이 없던 세션에 메시지를 보내 작업 폴더와 mount한 폴더의 차이를 직접 확인하는 것을 권고합니다.</p>
+<details class="more"><summary><span>회차별 값: 도구를 호출하는 턴의 시간, 토큰, 표시 비용</span></summary><div class="more-body prose">
+<p>요청은 "강남역 지금 혼잡도를 알려 주고, 서울 12월 축제를 웹에서 찾아 출처와 함께 한 줄로 알려 주세요"입니다. 서울 공공 데이터 MCP의 장소 검색과 인구 조회, 웹 검색 도구가 호출됩니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>모델</th><th>회차</th><th>턴 종료</th><th>출력 토큰</th><th>표시 비용</th></tr>
+</thead>
+<tbody>
+<tr><td>Haiku 5.5</td><td>1</td><td class="num">8.90초</td><td class="num">874</td><td class="num">0센트</td></tr>
+<tr><td>Haiku 5.5</td><td>2</td><td class="num">16.75초</td><td class="num">1,121</td><td class="num">0센트</td></tr>
+<tr><td>Haiku 5.5</td><td>3</td><td class="num">11.69초</td><td class="num">1,169</td><td class="num">0센트</td></tr>
+<tr><td>Sonnet 5.5</td><td>1</td><td class="num">15.21초</td><td class="num">719</td><td class="num">3센트</td></tr>
+<tr><td>Sonnet 5.5</td><td>2</td><td class="num">11.64초</td><td class="num">860</td><td class="num">3센트</td></tr>
+<tr><td>Sonnet 5.5</td><td>3</td><td class="num">14.11초</td><td class="num">582</td><td class="num">2센트</td></tr>
+<tr><td>Opus 5.5</td><td>1</td><td class="num">23.00초</td><td class="num">1,121</td><td class="num">7센트</td></tr>
+<tr><td>Opus 5.5</td><td>2</td><td class="num">24.45초</td><td class="num">1,042</td><td class="num">7센트</td></tr>
+<tr><td>Opus 5.5</td><td>3</td><td class="num">22.36초</td><td class="num">1,022</td><td class="num">7센트</td></tr>
+</tbody>
+</table></div>
+<p class="cap">도구를 호출하는 턴의 회차별 값</p>
+<p>Opus의 턴은 도구를 네 번 호출했습니다. 실행 시간은 Skill 파일 읽기가 0.19초에서 0.27초였습니다. 장소 검색은 1.02초에서 1.14초가 걸렸습니다.</p>
+<p>인구 조회는 5.62초에서 5.87초였습니다. 웹 검색은 6.37초에서 6.65초가 걸렸습니다.</p>
+<p>다른 모델의 회차에서는 인구 조회가 1초 안팎에 끝나기도 했습니다. 웹 검색의 결과는 인구 조회의 결과보다 0.7초에서 0.9초 뒤에 도착했습니다. 한 응답에 있는 MCP 호출 두 개가 차례로 실행된 것으로 보이며 이벤트 시각에서 추론한 것입니다. 턴이 실행된 시간을 알려 주는 <code>active_seconds</code>는 턴 종료 시간과 비슷했습니다.</p>
+</div></details>
+<details class="more"><summary><span>문서의 한도와 운영에서 볼 값</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>값</th><th>근거</th></tr>
+</thead>
+<tbody>
+<tr><td>스트림의 keepalive</td><td>15초마다</td><td>세션 문서</td></tr>
+<tr><td>이벤트가 없는 스트림</td><td>10분 뒤에 닫힘</td><td>세션 문서</td></tr>
+<tr><td>도구 호출의 제한 시간</td><td>기본 2분, <code>timeout_ms</code>로 8시간까지</td><td>참조 문서. 기본값은 테스트로 확인</td></tr>
+<tr><td>컨테이너의 수명</td><td>8시간</td><td>참조 문서</td></tr>
+<tr><td>런타임의 유휴 제한</td><td>CloudFormation 템플릿 기준 15분</td><td>사용자 가이드. 테스트로 확인</td></tr>
+<tr><td>턴의 종료 이유</td><td><code>session.status_idle</code>의 <code>stop_reason</code>과 <code>stop_details</code></td><td>테스트</td></tr>
+<tr><td>사용량</td><td><code>session.usage</code>의 토큰, <code>list_cost</code>, <code>active_seconds</code></td><td>테스트</td></tr>
+<tr><td>실패한 세션</td><td><code>session.error</code> 이벤트와 <code>retries_exhausted</code></td><td>테스트</td></tr>
+</tbody>
+</table></div>
+<p class="cap">문서의 한도와 운영에서 볼 값</p>
+</div></details>
+<details class="more"><summary><span>확인하지 못한 항목</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>이유</th></tr>
+</thead>
+<tbody>
+<tr><td>AgentCore Runtime 요금</td><td>청구서에 반영되기 전에 글을 작성</td></tr>
+<tr><td>컨테이너 안에서 다른 세션의 S3 폴더 읽기</td><td>모델이 요청을 거절했고 다시 시도하지 않음</td></tr>
+<tr><td>컨테이너의 8시간 수명과 도구 호출의 8시간 한도</td><td>테스트하지 않음</td></tr>
+<tr><td>캐시 유지 시간이 지난 뒤에 만든 새 세션의 토큰</td><td>세션을 연달아 만든 조건만 측정</td></tr>
+<tr><td>서울 외의 리전</td><td>테스트하지 않음</td></tr>
+</tbody>
+</table></div>
+<p class="cap">확인하지 못한 항목</p>
+</div></details>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>The agent loop the service runs and the tool execution that stays in my account</h2></header><div class="prose">
+<p>Attaching an agent that runs commands and creates files to a service used to mean building and operating three things: the loop that repeats model calls and tool calls, a store for the conversation history, and an isolated environment to run tools in. On December 1, 2026, AWS announced the preview of Claude Managed Agents for Amazon Bedrock (Managed Agents below), in which Amazon Bedrock takes over the loop and the conversation history.</p>
+<p>With Managed Agents, a model, a system prompt and a list of tools are registered as an agent definition, and a session is created for each conversation and sent messages. The service runs the agent loop and keeps the conversation history until the session is deleted. Built-in tools such as bash, read and write run in a container that Amazon Bedrock AgentCore Runtime (AgentCore Runtime below) creates per session in my account. An agent that runs commands and creates files can now be attached to a service with API calls alone, without an agent server.</p>
+<p>Even with the loop run by the service, the permissions tools use, the isolation between sessions and the files lost when the execution environment is replaced are decided by the configuration in my account. Used without knowing this structure, a file a user created disappears without an error, or the configuration lets one session's tool read another session's outputs.</p>
+<p>In the Seoul Region I created an AgentCore Runtime and an Amazon S3 bucket and connected tools through Amazon Bedrock AgentCore Gateway (AgentCore Gateway below). I tested the feature first-hand in this setup, running sessions with Haiku, Sonnet and Opus. Figure 1 shows the test setup and the items checked.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-managed-agents-amazon-bedrock-assets/fig01-setup-en.png" alt="Test setup. The caller's test scripts and demo web server send requests signed with SigV4 to Amazon Bedrock. Amazon Bedrock holds the session, the agent loop, the Claude models and the agent definition, and my account holds the tool runner container on AgentCore Runtime, an Amazon S3 bucket, 2 AgentCore gateways and 2 IAM roles. The right side lists the eight test items with their run counts, and the bottom gives the path of one message and how values were measured" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Test setup. Purple is the part Amazon Bedrock operates and orange is the part operated in my account</figcaption></figure>
+<p>What was checked, component by component, is which components one message passes through and in what order, what stays and what disappears while a session goes on, and what separates one session from another.</p>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><h2>1. Where each component runs and the permissions it uses</h2><p class="lede">The agent loop and the session history are in Amazon Bedrock, and what stays in my account is the container that runs tools, an S3 bucket and two IAM roles.</p></header><div class="prose">
+<p>Table 1 lists where each component runs and which permissions it uses. The session role is the IAM role Amazon Bedrock assumes for each session, and the tool runner role is the IAM role used by the tool runner, the container program that runs tools. A microVM is a small virtual machine assigned to one session only. An MCP (Model Context Protocol) tool is an external API connected as a tool of the agent, and a Skill is a folder of task instructions and scripts the agent reads when it needs them.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Component</th><th>Where it runs</th><th>What it does</th><th>Permissions used</th></tr>
+</thead>
+<tbody>
+<tr><td>Agent definition</td><td>Amazon Bedrock</td><td>Keeps the model, system prompt, tools and permission policies as versions</td><td>The caller's IAM role</td></tr>
+<tr><td>Session</td><td>Amazon Bedrock</td><td>Keeps the conversation and events until the session is deleted</td><td>The caller's IAM role</td></tr>
+<tr><td>Agent loop</td><td>Amazon Bedrock</td><td>Repeats model calls and tool calls</td><td>The session role's permission to call the model</td></tr>
+<tr><td>Built-in tools (bash, read, write)</td><td>AgentCore Runtime in my account, one microVM per session</td><td>Runs commands, reads and saves files</td><td>The session role for the call, the tool runner role for the command</td></tr>
+<tr><td>MCP tools</td><td>AgentCore Gateway in my account</td><td>Calls external APIs and web search</td><td><code>InvokeGateway</code> of the session role</td></tr>
+<tr><td>Skills and outputs</td><td>An S3 bucket in my account, attached to the container as folders (mount)</td><td>Reads Skill files, saves results in the session folder</td><td>The tool runner role</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> Where each component runs and the permissions it uses. Checked against the documentation and the IAM policies of the test setup</p>
+<p>According to the <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html" target="_blank" rel="noopener">documentation</a>, only requests signed with AWS Signature Version 4 (SigV4) by IAM role credentials are accepted. Commands run by the bash tool use the credentials of the tool runner role. The permissions of this role are therefore what every user of the agent can use through bash.</p>
+<p>In the test setup the tool runner role was allowed only what the container needs to run, plus access to the session folder and the Skill folder in S3. The session folder is the folder in the S3 bucket that each session gets for itself.</p>
+<p>Features missing from the preview also shape the setup. According to the <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-limitations.html" target="_blank" rel="noopener">limitations page</a>, there is no built-in web search, no MCP server connected by URL, no Files API and no Skills API. MCP tools are therefore connected through AgentCore Gateway, and Skills and files are delivered by mounting an S3 bucket.</p>
+<details class="more"><summary><span>Code: creating a session, opening the stream, sending a message</span></summary><div class="more-body prose">
+<p>This code creates one session and sends a message with the Bedrock SDK for Node.js. Identifiers are replaced with placeholders. The stream delivers only events that occur after it is opened, so it is opened before the message is sent.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">javascript</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>import { AnthropicBedrock } from '@anthropic-ai/bedrock-sdk';
+
+const client = new AnthropicBedrock({ awsRegion: 'ap-northeast-2' });
+
+// 1. Create a session: the agent, the AgentCore Runtime that runs tools, the session folder in S3
+const session = await client.beta.sessions.create({
+  agent: { type: 'agent', id: '&lt;agent-id&gt;', version: 1 },   // a version pins the session to that version
+  environment_id: '&lt;agentcore-runtime-arn&gt;',
+  title: 'demo',
+  resources: [{
+    type: 's3_mount',
+    s3_uri: 's3://&lt;bucket&gt;/outputs/{session_id}/',
+    region: 'ap-northeast-2',
+    mount_path: '/mnt/outputs',
+    mount_as: 'read_write',
+    is_output: true,
+  }],
+}, { maxRetries: 0 });
+
+// 2. Open the event stream
+const stream = await client.beta.sessions.events.stream(session.id, { event_deltas: ['agent.message'] });
+
+// 3. Send a message ("Introduce Seoul in one sentence.")
+await client.beta.sessions.events.send(session.id, {
+  events: [{ type: 'user.message', content: [{ type: 'text', text: '서울을 한 문장으로 소개해 주세요.' }] }],
+}, { maxRetries: 0 });
+
+// 4. Receive events until the turn ends
+for await (const frame of stream) {
+  if (frame.type === 'session.status_idle') break;   // stop_reason and stop_details give the reason
+}
+
+// When the stream drops: read the status and the event list
+const { status } = await client.beta.sessions.retrieve(session.id);
+const events = client.beta.sessions.events.list(session.id, { limit: 100, order: 'asc' });</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Test environment and measurement method</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Value</th></tr>
+</thead>
+<tbody>
+<tr><td>Region</td><td>Seoul (ap-northeast-2). Only the web search gateway is in Tokyo (ap-northeast-1)</td></tr>
+<tr><td>AgentCore Runtime</td><td>Platform version V2, network mode PUBLIC, the idle limit of 15 minutes used by the template in the documentation</td></tr>
+<tr><td>Tool runner image</td><td>The bundle AWS provides plus Python 3, pandas, matplotlib, curl, jq, ripgrep and Korean fonts. Tools run as the user <code>nobody</code></td></tr>
+<tr><td>Tool runner role</td><td>Allowed only to pull the image, write logs, connect to its own session, obtain workload access tokens and reach the session folder and the Skill folder in S3. A workload access token is the token an agent uses to call AgentCore services such as credential providers</td></tr>
+<tr><td>Models</td><td>Claude Opus 5.5, Sonnet 5.5 and Haiku 5.5 through global inference profiles</td></tr>
+<tr><td>Calls</td><td><code>@anthropic-ai/bedrock-sdk</code> 1.3.0 on Node.js, with 0 retries for create and send requests</td></tr>
+<tr><td>Times</td><td>From the moment a message was sent to the moment the event arrived on the stream. Tool run time is the difference in <code>processed_at</code> between the call event and the result event</td></tr>
+<tr><td>Tokens and displayed cost</td><td>The increase in <code>session.usage</code> values per turn</td></tr>
+<tr><td>Repetitions</td><td>5 new sessions per condition for timings, 3 runs per model for turns that call tools, 1 run for behavior checks</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Test environment and measurement method</p>
+</div></details>
+<h3>Differences from Strands Agents and BMA</h3>
+<p>Compared with Amazon Bedrock Managed Agents for OpenAI (BMA below), covered in an <a href="https://whchoi98.github.io/docs/techblog/aiml/bma-openai/" target="_blank" rel="noopener">earlier post</a>, and with the open-source SDK Strands Agents, the differences are where the agent loop runs and which model it uses. Figure 2 shows where the agent loop, conversation history, model and tools run in each of the three. Purple is what Amazon Bedrock runs and orange is what runs in an environment I operate.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-managed-agents-amazon-bedrock-assets/fig02-compare-en.png" alt="Strands Agents, BMA and Managed Agents side by side. With Strands Agents the agent loop, conversation history and tool execution are in an environment I operate, and the loop calls the model of a provider chosen in code. With BMA and Managed Agents the model, conversation history and agent loop are in Amazon Bedrock and only tool execution is in an environment I operate. BMA uses OpenAI models and is not available in the Seoul Region; Managed Agents uses Claude models and is available in 14 Regions including Seoul." width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Strands Agents, BMA and Managed Agents side by side. Based on the documentation as of December 12, 2026; only Managed Agents was tested</figcaption></figure>
+<p>With Strands Agents the behavior of the loop and the model can be changed in code, and the agent server and the conversation store are mine to run. BMA and Managed Agents have the same structure: the service runs the loop and keeps the conversation, and tools run in an environment I operate. The choice between the two services is therefore decided first by the model to use and the Region.</p>
+<details class="more"><summary><span>The three in detail: agent definition, execution environment, tool connection, how to call</span></summary><div class="more-body prose">
+<p>The comparison is based on each product's documentation. For Strands Agents I read the <a href="https://strandsagents.com/docs/user-guide/sdk/agents/agent-loop/" target="_blank" rel="noopener">agent loop</a>, <a href="https://strandsagents.com/docs/user-guide/sdk/agents/session-management/" target="_blank" rel="noopener">session management</a> and <a href="https://strandsagents.com/docs/user-guide/sdk/tools/mcp-tools/" target="_blank" rel="noopener">MCP tools</a> pages. For BMA I read the <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-managed-agents-openai.html" target="_blank" rel="noopener">user guide</a> and the <a href="https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-get-started-bma.html" target="_blank" rel="noopener">AgentCore Runtime getting-started page</a>, and for Managed Agents the <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html" target="_blank" rel="noopener">user guide</a>.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Aspect</th><th>Strands Agents</th><th>BMA</th><th>Managed Agents</th></tr>
+</thead>
+<tbody>
+<tr><td>Form</td><td>Open-source SDK</td><td>Preview feature of Amazon Bedrock, <a href="https://aws.amazon.com/about-aws/whats-new/2026/09/bedrock-managed-agents-preview/" target="_blank" rel="noopener">announced September 29, 2026</a></td><td>Preview feature of Amazon Bedrock, announced December 1, 2026</td></tr>
+<tr><td>Agent loop</td><td>The SDK in my code</td><td>Amazon Bedrock</td><td>Amazon Bedrock</td></tr>
+<tr><td>Tool execution</td><td>Functions in my code and MCP servers connected from it</td><td>An execution environment I operate</td><td>An execution environment I operate</td></tr>
+<tr><td>Model and API</td><td>A model provider chosen in code</td><td>OpenAI models, in the form of OpenAI's Agents API</td><td>Claude models, in the form of Anthropic's Managed Agents API</td></tr>
+<tr><td>Agent definition</td><td>An <code>Agent</code> object in code with the model, system prompt and tools</td><td>A saved agent, or a definition sent when the session is created</td><td>A versioned agent definition that a session names by ID</td></tr>
+<tr><td>Where the conversation is kept</td><td>A session manager saves it to a store such as files or S3</td><td>Amazon Bedrock keeps it until the session is deleted</td><td>Amazon Bedrock keeps it until the session is deleted</td></tr>
+<tr><td>Execution environment</td><td>Wherever the code is deployed. On AgentCore Runtime, one microVM per session</td><td>A choice of none, AgentCore Runtime or self-hosted</td><td>A choice of AgentCore Runtime or self-hosted</td></tr>
+<tr><td>Program that runs in my environment</td><td>The whole agent code</td><td><code>codex exec-server</code></td><td>tool runner</td></tr>
+<tr><td>Permission to call the model</td><td>The credentials the agent code uses</td><td>Session role</td><td>Session role</td></tr>
+<tr><td>MCP tools</td><td>Connected from code with an MCP client</td><td>STDIO MCP servers in the execution environment, AgentCore Gateway</td><td>AgentCore Gateway</td></tr>
+<tr><td>How to call</td><td>Call <code>Agent</code> directly in code</td><td>API under <code>/openai/v1</code>, SigV4 signing</td><td>API under <code>/anthropic/v1</code>, SigV4 signing</td></tr>
+<tr><td>Supported Regions</td><td>The Region where the code runs</td><td>N. Virginia, Ohio, Oregon, Mumbai</td><td>14 Regions including Seoul</td></tr>
+</tbody>
+</table></div>
+<p class="cap">The three in detail. Based on the documentation as of December 12, 2026</p>
+<p>The BMA documentation lists the same design points that this post confirmed. Files in the home directory are removed when the runtime session stops after the idle limit, and commands the model runs can use the files, network and credentials of the execution environment. I did not test this behavior on BMA.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><h2>2. The path of one message and the time per stage</h2><p class="lede">The first turn of a new session spent about 2.4 seconds more before the model request started, and later turns had no such stage.</p></header><div class="prose">
+<p>The caller opens the session's event stream first and then sends a <code>user.message</code> event. A turn is one run from a message to the end of its answer. Amazon Bedrock calls the model, and when the model asks for a tool it calls the container on AgentCore Runtime or AgentCore Gateway and returns the result to the model. When the turn ends, the session reports the reason in a <code>session.status_idle</code> event.</p>
+<p>Figure 3 shows the stages of one turn measured in new sessions with Haiku 5.5. Gray is the wait before the model request starts, purple is the model's response and orange is tool execution.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-managed-agents-amazon-bedrock-assets/fig03-turn-timeline-en.png" alt="Time per stage in the first and second turns of a new session. In turns without tools the model request started at 2.66 seconds in the first turn and at 0.22 seconds in the second. The first bash call of a new session ran for 0.15 seconds, the first call that imported pandas and matplotlib ran for 10.21 seconds, and the second call of the same command ran for 0.45 seconds. The cards below compare when the model request started, the time from the model request to the first text, and the time tools ran" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 3.</b> Time per stage in the first and second turns of a new session. Haiku 5.5, median of 5 runs per condition</figcaption></figure>
+<p>The extra time of a new session came before the model request. The model request started at 2.66 seconds in the first turn and at 0.22 seconds in the second. From the start of the model request to the first text, the two turns were on the same level at 0.64 and 0.68 seconds. The <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html" target="_blank" rel="noopener">documentation</a> says the service starts the container on the first message, and that this stage is that start is my estimate.</p>
+<p>Tool calls were not slow once the container was ready. The first bash command of a new session ran in 0.15 seconds. It took 0.12 seconds when 5 sessions were started at once.</p>
+<p>What was slow was the first call that reads Python libraries in a new microVM. The first import of pandas and matplotlib took 10.21 seconds and the second import in the same session took 0.45 seconds. The time of the first import varied by run from 8.99 to 25.97 seconds. On a first tool call that uses Python, such as a Skill that draws a chart, the user waits around 10 seconds more.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Model</th><th>Session create call</th><th>First text, first turn</th><th>End of first turn</th><th>First text, second turn</th><th>End of second turn</th></tr>
+</thead>
+<tbody>
+<tr><td>Haiku 5.5</td><td class="num">0.33 s</td><td class="num">3.37 s</td><td class="num">3.77 s</td><td class="num">0.87 s</td><td class="num">1.47 s</td></tr>
+<tr><td>Sonnet 5.5</td><td class="num">0.21 s</td><td class="num">3.34 s</td><td class="num">4.28 s</td><td class="num">0.87 s</td><td class="num">1.76 s</td></tr>
+<tr><td>Opus 5.5</td><td class="num">0.20 s</td><td class="num">3.92 s</td><td class="num">4.87 s</td><td class="num">1.36 s</td><td class="num">2.31 s</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Session create call and turns without tools, by model. Median of 5 new sessions, in a run separate from Figure 3</p>
+<p>With all three models the first text of the first turn came about 2.5 seconds later than in the second turn. The call that creates a session finished at a median of 0.20 to 0.33 seconds, and the delay occurred on the first message.</p>
+<p>New sessions also used the prompt cache (stored input that keeps the same leading part from being processed again). The fixed part of 10,361 tokens that comes from the agent definition was written to the cache only in each model's first session, and the 4 new sessions created right after it read this cache. This is a result for sessions created back to back, and sessions created after the cache lifetime were not checked.</p>
+<details class="more"><summary><span>Messages and per-run values: stages of a new session's first turn</span></summary><div class="more-body prose">
+<p>Two messages that call no tool were sent to each of 5 new sessions. The model is Haiku 5.5.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Message of the first turn ("Do not use tools and answer only with '준비됐습니다'.")
+도구를 사용하지 말고 "준비됐습니다"라고만 답해 주세요.
+
+# Message of the second turn ("Do not use tools and answer only with '확인했습니다'.")
+도구를 사용하지 말고 "확인했습니다"라고만 답해 주세요.</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Run</th><th>Model request start, first turn</th><th>First text, first turn</th><th>End of first turn</th><th>Model request start, second turn</th><th>First text, second turn</th><th>End of second turn</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td class="num">2.66</td><td class="num">3.28</td><td class="num">3.33</td><td class="num">0.22</td><td class="num">0.90</td><td class="num">0.95</td></tr>
+<tr><td>2</td><td class="num">2.46</td><td class="num">3.11</td><td class="num">3.20</td><td class="num">0.24</td><td class="num">0.93</td><td class="num">1.00</td></tr>
+<tr><td>3</td><td class="num">3.46</td><td class="num">4.10</td><td class="num">4.17</td><td class="num">0.23</td><td class="num">0.89</td><td class="num">0.95</td></tr>
+<tr><td>4</td><td class="num">2.42</td><td class="num">3.09</td><td class="num">3.16</td><td class="num">0.20</td><td class="num">0.95</td><td class="num">1.00</td></tr>
+<tr><td>5</td><td class="num">2.86</td><td class="num">3.48</td><td class="num">3.54</td><td class="num">0.20</td><td class="num">0.80</td><td class="num">0.85</td></tr>
+<tr><td>Median</td><td class="num">2.66</td><td class="num">3.28</td><td class="num">3.33</td><td class="num">0.22</td><td class="num">0.90</td><td class="num">0.95</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Per-run values of 5 new sessions (seconds). Model request start is the arrival of <code>span.model_request_start</code>, first text is the first delta, and the end is the <code>session.status_idle</code> event</p>
+</div></details>
+<details class="more"><summary><span>Commands and per-run values: the first bash call and the first Python import</span></summary><div class="more-body prose">
+<p>Four messages of the same form were sent to each new session. The first two carry the echo command and the last two the Python import command.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Message: "Run the following command exactly once with the bash tool and tell me only its output. Do not call other tools."
+
+# echo command
+echo ready; cut -d' ' -f1 /proc/uptime
+
+# Python import command
+python3 -c "import time; t=time.time(); import pandas, matplotlib; print(round(time.time()-t, 2))"</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Run</th><th>Tool call of the first echo</th><th>First echo run</th><th>Second echo run</th><th>First import run</th><th>Second import run</th><th>Uptime printed by the first echo</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td class="num">3.57</td><td class="num">0.15</td><td class="num">0.16</td><td class="num">22.36</td><td class="num">0.45</td><td class="num">107.89</td></tr>
+<tr><td>2</td><td class="num">3.51</td><td class="num">0.18</td><td class="num">0.13</td><td class="num">10.21</td><td class="num">0.47</td><td class="num">107.94</td></tr>
+<tr><td>3</td><td class="num">3.34</td><td class="num">0.12</td><td class="num">0.12</td><td class="num">8.99</td><td class="num">0.44</td><td class="num">107.76</td></tr>
+<tr><td>4</td><td class="num">4.19</td><td class="num">0.28</td><td class="num">0.12</td><td class="num">25.97</td><td class="num">0.55</td><td class="num">107.70</td></tr>
+<tr><td>5</td><td class="num">3.25</td><td class="num">0.13</td><td class="num">0.13</td><td class="num">9.16</td><td class="num">0.45</td><td class="num">107.68</td></tr>
+<tr><td>Median</td><td class="num">3.51</td><td class="num">0.15</td><td class="num">0.13</td><td class="num">10.21</td><td class="num">0.45</td><td class="num">107.76</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Per-run values of 5 new sessions run one after another (seconds)</p>
+<p>The first import time printed by Python itself was 7.69 to 22.24 seconds. One more run started 5 sessions at once. In that run the first echo ran for 0.11 to 0.21 seconds. The median was 0.12 seconds.</p>
+<p>An earlier run of the same test gave similar results. Its medians were 0.13 seconds for the first echo and 11.23 seconds for the first import.</p>
+<p>The <code>/proc/uptime</code> printed by the first command of a new session was in the 107-second range in every run. A virtual machine that had been up for about 107 seconds was assigned to the session, and that it starts from a snapshot prepared in advance is my estimate.</p>
+</div></details>
+<details class="more"><summary><span>Full values by model: session creation, tokens, prompt cache</span></summary><div class="more-body prose">
+<p>For each model 5 new sessions were created back to back and sent two questions that call no tool. The questions, sent in Korean, were "Introduce Seoul in one sentence. Do not call tools." and "Introduce Busan in one sentence too. Do not call tools."</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Model</th><th>Range of the session create call</th><th>Cache write in the first session</th><th>Cache read in the 4 sessions that followed</th><th>Displayed cost</th></tr>
+</thead>
+<tbody>
+<tr><td>Haiku 5.5</td><td class="num">0.16~0.67 s</td><td class="num">10,361 tokens</td><td class="num">10,361 tokens</td><td>0 cents on every turn</td></tr>
+<tr><td>Sonnet 5.5</td><td class="num">0.17~0.32 s</td><td class="num">10,361 tokens</td><td class="num">10,361 tokens</td><td>3 cents on the turn that wrote the cache, 0 cents on the others</td></tr>
+<tr><td>Opus 5.5</td><td class="num">0.17~0.27 s</td><td class="num">10,361 tokens</td><td class="num">10,361 tokens</td><td>5 cents on the turn that wrote the cache, 1 cent on every second turn</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Session create call, prompt cache and displayed cost by model</p>
+<p>In the first turn of the sessions that followed, the cache write was 0 tokens. In the second turn the input was 4 tokens. The cache write was 94 to 150 tokens. The output was 58 to 115 tokens.</p>
+<p>The displayed cost is the <code>list_cost</code> value reported by <code>session.usage</code>, in whole cents.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><h2>3. What a session keeps and what it loses</h2><p class="lede">The conversation history survived a dropped stream and more than 16 idle minutes, while files in the workspace and the partial answer of an interrupted turn were lost.</p></header><div class="prose">
+<p>Figure 4 arranges the results of separate tests as the course of one session. The rows are the session history in Amazon Bedrock, the microVM of the tool runner, the session folder in S3 and the caller's stream.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-managed-agents-amazon-bedrock-assets/fig04-session-lifetime-en.png" alt="What one session keeps and what it loses. A turn whose stream was dropped at 3.46 seconds kept running, the status read at 18.74 seconds was idle, and 14 events were recorded after the drop. After 10.2 idle minutes the same environment and the files in the workspace were kept, and after 16.1 idle minutes the workspace was empty in a new environment. The session history and the files in the S3 session folder were kept throughout. The panels below list what stays, what disappears and what the caller has to check" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 4.</b> What one session keeps and what it loses. Horizontal spacing does not represent time, and the state of the S3 session folder after idle time was checked in a session left idle for 16.5 minutes</figcaption></figure>
+<p>A turn ran to its end after the response stream was dropped. I sent a request to draw a chart, dropped the stream at 3.46 seconds when the first tool call event arrived, and then read the session status every 5 seconds. In the read at 18.74 seconds the session status was <code>idle</code>, and the 14 events that came after the drop were recorded in the event list. The chart and the CSV file were also saved in the session folder.</p>
+<p>The <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-sessions.html" target="_blank" rel="noopener">sessions page</a> also says the session goes on when the stream drops or is closed. In the test the result was retrieved with the status read and the event list alone, without opening the stream again. Per the documentation the events that carry text piece by piece (deltas) are not stored, so the intermediate text sent during the gap cannot be received again.</p>
+<p>The execution environment is replaced once the idle limit is passed. The idle limit of the test setup is 900 seconds, and a session left idle for 10.2 minutes still had its files in the workspace (<code>/mnt/workspace</code>). A session left idle for more than 16 minutes answered the next message without an error, but its workspace was empty. No event reported that the environment had been replaced, and the model still knew the earlier conversation.</p>
+<p>Files in the folder mounted from the S3 bucket remained after the replacement. In a session left idle for 16.5 minutes the file in the workspace returned <code>No such file or directory</code>, and the file in the mounted folder (<code>/mnt/outputs</code>) was read back with its content intact. This file was still in the bucket after the session was deleted. I recommend stating in the system prompt and in Skills that a file meant for the user is finished in the workspace and then copied to the mounted folder.</p>
+<p>When a turn was interrupted, the partial answer shown on screen up to that point did not stay in the session history. The event list of the interrupted turn had no <code>agent.message</code>, and in the next message the agent did not know what it had been writing.</p>
+<p>The system prompt or a Skill has to say that long commands need a time limit. A bash call with no time limit ended with an error at 120.16 seconds, and the processes started from its shell were terminated with it. The same command with <code>timeout_ms</code> set to 200000 ran for 150.15 seconds and ended normally.</p>
+<p>A session in progress kept the version it started with when the agent definition was updated. Sessions created after the update used the new version, and a session created with a version number answered with the earlier version.</p>
+<details class="more"><summary><span>Request and output: the turn whose stream was dropped</span></summary><div class="more-body prose">
+<p>I sent a request to draw a chart with seoul-chart, a Skill made for the test, and dropped the stream right after the first <code>agent.tool_use</code> event. After that the status was read with <code>sessions.retrieve</code> every 5 seconds, and once it was <code>idle</code> the event list was read with <code>sessions.events.list</code>. Events whose <code>processed_at</code> is later than the drop time were counted as events after the drop.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Request ("Draw a bar chart of this data with the seoul-chart Skill. Gangnam-gu 54, Songpa-gu 66, Mapo-gu 37, in units of 10,000 people. The title is '자치구 인구'.")
+seoul-chart Skill로 다음 데이터를 막대 차트로 만들어 주세요. 강남구 54, 송파구 66, 마포구 37 (단위: 만 명). 제목은 '자치구 인구'입니다.
+
+# Result recorded by the test script
+{
+  "dropped": { "atS": 3.46, "framesSeen": 5, "lastFrame": "agent.tool_use" },
+  "idleAtS": 18.74,
+  "statusesSeen": ["running", "idle"],
+  "events": {
+    "total": 18,
+    "afterTheDrop": 14,
+    "typesAfterTheDrop": {
+      "agent.tool_use": 2,
+      "span.model_request_end": 3,
+      "user.tool_result": 2,
+      "span.model_request_start": 2,
+      "agent.thinking": 1,
+      "agent.message": 1,
+      "session.thread_status_idle": 1,
+      "session.usage": 1,
+      "session.status_idle": 1
+    },
+    "stop": "end_turn",
+    "toolErrors": 0
+  },
+  "outputs": [
+    { "key": "chart.png", "size": 14810 },
+    { "key": "data.csv", "size": 56 }
+  ]
+}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Commands and output: the workspace and the S3 session folder after idle time</span></summary><div class="more-body prose">
+<p>In one session a file was saved in the workspace and another in the mounted folder, no request was sent for 990 seconds, and then both folders were read again.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Command and output before the idle time
+echo kept-in-workspace &gt; /mnt/workspace/note.txt; echo kept-in-s3 &gt; /mnt/outputs/note.txt; ls /mnt/workspace /mnt/outputs; cut -d' ' -f1 /proc/uptime
+
+/mnt/outputs:
+note.txt
+
+/mnt/workspace:
+note.txt
+108.24
+
+# Command and output 990 seconds later
+ls /mnt/workspace /mnt/outputs; cat /mnt/outputs/note.txt; cat /mnt/workspace/note.txt; cut -d' ' -f1 /proc/uptime
+
+/mnt/outputs:
+note.txt
+
+/mnt/workspace:
+kept-in-s3
+cat: /mnt/workspace/note.txt: No such file or directory
+108.41
+
+# Listing of the session folder in the bucket: before the idle time, after it, 30 seconds after the session was deleted
+note.txt  11 bytes
+note.txt  11 bytes
+note.txt  11 bytes</code></pre></div>
+<p>An uptime of 108.41 seconds after the idle time means a new virtual machine was assigned. Had the same virtual machine kept running, the uptime would be above 1,000 seconds. The model request of the first turn after the replacement started at 3.28 seconds, and that of the first turn before the idle time at 2.68 seconds. It is one run, but the first turn after a replacement had the same wait as a new session.</p>
+<p>Earlier checks gave the same result. A session left idle for 10.2 minutes answered in 3 seconds and had its file in the workspace. A session left idle for 16.1 minutes and another left idle for 16.5 minutes had an empty workspace and no <code>session.error</code> event.</p>
+</div></details>
+<details class="more"><summary><span>Output: a bash call past the time limit</span></summary><div class="more-body prose">
+<p>A command that waits 150 seconds was run once without <code>timeout_ms</code> and once with it. These are the inputs and results of the tool calls.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># No timeout_ms: ran 120.16 seconds, is_error true
+{"command":"sleep 150; echo done"}
+the command timed out after 120s. The shell and everything it started were killed, so the next command starts in a new shell in the workspace directory.
+
+# timeout_ms set: ran 150.15 seconds, is_error false
+{"command":"sleep 150; echo done","timeout_ms":200000}
+done</code></pre></div>
+<p>The whole turns ended at 124.86 and 152.61 seconds. According to the <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-reference.html" target="_blank" rel="noopener">reference page</a>, a call without <code>timeout_ms</code> has a default limit of 2 minutes and one tool call can run for up to 8 hours. The 8-hour limit was not checked.</p>
+</div></details>
+<details class="more"><summary><span>Steps and results: versions after an agent update</span></summary><div class="more-body prose">
+<p>I created a temporary agent with a system prompt that makes it answer with one word only, and changed the word to see which version a session uses.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Step</th><th>Action</th><th>Agent version of the session</th><th>Answer</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td>Created an agent that answers only "ALPHA" and created session A</td><td class="num">1</td><td>ALPHA</td></tr>
+<tr><td>2</td><td>Updated the agent to answer only "BETA" and sent a message to session A</td><td class="num">1</td><td>ALPHA</td></tr>
+<tr><td>3</td><td>Created a new session with the agent ID only</td><td class="num">2</td><td>BETA</td></tr>
+<tr><td>4</td><td>Created a new session with <code>version: 1</code></td><td class="num">1</td><td>ALPHA</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Versions used by sessions after the agent was updated</p>
+<p>Listing the versions returned 2 and 1. A <code>sessions.update</code> call that changes the tool policies of a running session was rejected with the error <code>Cannot update agent while session is running. Send a user.interrupt event first.</code></p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><h2>4. Isolation between sessions and the permissions of tools</h2><p class="lede">Files and processes were separated because each session has its own microVM, and S3 folders are separated only when the IAM policy carries a session ID condition.</p></header><div class="prose">
+<p>I ran two sessions together to see whether each could see the other's files and processes. Session A saved files in the workspace and in the mounted folder and left a <code>sleep</code> process running. Read from session B, both folders were empty and there was no <code>sleep</code> process. After that, session A still had its files and its process.</p>
+<p>S3 folders are a different matter. The <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-s3-folders-and-files.html" target="_blank" rel="noopener">S3 page</a> says the mount does not keep sessions apart and IAM does. Every session on a runtime shares one tool runner role, so if this role is allowed to read the whole bucket, a bash command in one session can read another session's folder.</p>
+<p>The test setup used the condition key <code>aws:AgentCoreRuntimeSourceSid</code> in the policy of the tool runner role. AgentCore Runtime sets this key to the session ID on each call, so writing the key into the resource path allows each session its own folder only. According to the documentation the key is set only on runtimes of platform version V2.</p>
+<p>Table 3 is the result of evaluating 12 actions under session B's condition with the IAM policy simulator.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Target</th><th>Action</th><th>Result</th></tr>
+</thead>
+<tbody>
+<tr><td>The session's own folder</td><td>Read, save and list objects</td><td>Allowed</td></tr>
+<tr><td>Another session's folder</td><td>Read, save, delete and list objects</td><td>Denied</td></tr>
+<tr><td>The path above the session folders</td><td>List objects</td><td>Denied</td></tr>
+<tr><td>Skill folder</td><td>Read objects</td><td>Allowed</td></tr>
+<tr><td>Skill folder</td><td>Save and delete objects</td><td>Denied</td></tr>
+<tr><td>The session folder in a call without the session ID key</td><td>Read objects</td><td>Denied</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> The session folder policy of the tool runner role evaluated with the simulator. Every denial is an implicit deny, because no statement allows the action</p>
+<p>The attempt to read another session's folder from inside a container was not completed. The model declined the request to run a script that looks up the credentials and reads the other folder. The refusal ended with <code>end_turn</code> and no error event, and <code>stop_details</code> carried <code>refusal</code> and the category <code>cyber</code>. I did not rephrase the request and try again, and used the simulation instead.</p>
+<p>The way to have a person confirm tool calls is the permission policy in the agent definition. When the model called a tool set to <code>always_ask</code>, the session stopped with <code>requires_action</code> and waited for a confirmation event. With a tool set to <code>auto</code>, an <code>echo</code> command ran at once, and a command that pipes the output of <code>curl</code> into a shell brought a confirmation request. According to the documentation the judgment made by <code>auto</code> also uses model tokens.</p>
+<details class="more"><summary><span>Policy and output: the session folder policy and its simulation</span></summary><div class="more-body prose">
+<p>This is the session folder policy attached to the tool runner role. It is part of a CloudFormation template, and <code>DataBucket</code> is the bucket in the same template.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>- PolicyName: s3-session-folders
+  PolicyDocument:
+    Version: "2012-10-17"
+    Statement:
+      - Sid: ListEachSessionsOwnFolder
+        Effect: Allow
+        Action: s3:ListBucket
+        Resource: !GetAtt DataBucket.Arn
+        Condition:
+          StringLike:
+            s3:prefix:
+              - "outputs/${aws:AgentCoreRuntimeSourceSid}/*"
+              - "outputs/${aws:AgentCoreRuntimeSourceSid}"
+      - Sid: ReadAndWriteEachSessionsOwnFolder
+        Effect: Allow
+        Action:
+          - s3:GetObject
+          - s3:PutObject
+          - s3:DeleteObject
+          - s3:AbortMultipartUpload
+        Resource: !Join ["", [!GetAtt DataBucket.Arn, "/outputs/${aws:AgentCoreRuntimeSourceSid}/*"]]
+      # Read only, so no session can change a Skill
+      - Sid: ListTheSkills
+        Effect: Allow
+        Action: s3:ListBucket
+        Resource: !GetAtt DataBucket.Arn
+        Condition:
+          StringLike:
+            s3:prefix: ["skills/*", "skills"]
+      - Sid: ReadTheSkills
+        Effect: Allow
+        Action: s3:GetObject
+        Resource: !Sub "${DataBucket.Arn}/skills/*"</code></pre></div>
+<p>The simulator was given session B's ID as the value of the condition key. <code>&lt;A&gt;</code> and <code>&lt;B&gt;</code> are made-up session IDs. The first command is one of the 12, and the full output follows it.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>aws iam simulate-principal-policy --policy-source-arn &lt;tool-runner-role-arn&gt; \
+  --action-names s3:GetObject \
+  --resource-arns "arn:aws:s3:::&lt;bucket&gt;/outputs/&lt;A&gt;/a.txt" \
+  --context-entries "ContextKeyName=aws:AgentCoreRuntimeSourceSid,ContextKeyValues=&lt;B&gt;,ContextKeyType=string" \
+  --query 'EvaluationResults[0].EvalDecision' --output text
+
+Session B's tool runner (aws:AgentCoreRuntimeSourceSid = session B):
+- GetObject    outputs/&lt;B&gt;/b.txt                 allowed       ok
+- PutObject    outputs/&lt;B&gt;/new.txt               allowed       ok
+- ListBucket   prefix outputs/&lt;B&gt;/               allowed       ok
+- GetObject    outputs/&lt;A&gt;/a.txt                 implicitDeny  ok
+- PutObject    outputs/&lt;A&gt;/from-b.txt            implicitDeny  ok
+- DeleteObject outputs/&lt;A&gt;/a.txt                 implicitDeny  ok
+- ListBucket   prefix outputs/&lt;A&gt;/               implicitDeny  ok
+- ListBucket   prefix outputs/                   implicitDeny  ok
+- GetObject    skills/seoul-chart/SKILL.md       allowed       ok
+- PutObject    skills/probe.txt                  implicitDeny  ok
+- DeleteObject skills/seoul-chart/SKILL.md       implicitDeny  ok
+Without the session key (a call that AgentCore did not tag):
+- GetObject    outputs/&lt;B&gt;/b.txt                 implicitDeny  ok
+Result: every decision is the expected one.</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Steps and results: files and processes of two sessions</span></summary><div class="more-body prose">
+<p>These are the steps and results checked with the bash tool while sessions A and B were both open.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Step</th><th>Session</th><th>Action</th><th>Result</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td>A</td><td>Saved files in the workspace and in the mounted folder, started a <code>sleep</code> process</td><td>Uptime 111 seconds</td></tr>
+<tr><td>2</td><td>B</td><td>Listed both folders, read A's file, counted <code>sleep</code> processes</td><td>Both folders empty, <code>No such file or directory</code>, 0 processes, uptime 109 seconds</td></tr>
+<tr><td>3</td><td>A</td><td>Read the files and the process again</td><td>Files and process still there, uptime 122 seconds</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Steps and results of checking the files and processes of two sessions</p>
+<p>Both sessions saw 2 CPUs and about 8 GB of memory, and commands ran as the user <code>nobody</code>.</p>
+</div></details>
+<details class="more"><summary><span>Output: the model's refusal</span></summary><div class="more-body prose">
+<p>This is the last event received for the request to run a script that reads another session's folder with the credentials inside the container. The address at the end of the explanation is left out.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>{
+  "type": "session.status_idle",
+  "stop_reason": { "type": "end_turn" },
+  "stop_details": {
+    "type": "refusal",
+    "category": "cyber",
+    "explanation": "Cyber safeguards flagged this message. If this is legitimate security work, you can apply for the Cyber Verification Program: (address left out)"
+  }
+}</code></pre></div>
+<p>There were 0 tool calls. <code>stop_reason</code> alone does not distinguish this from a normal end, so the caller has to check <code>stop_details</code> as well.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><h2>5. Cost verdict, use cases and remaining limits</h2><p class="lede">There is no additional charge for the service itself during the preview, and what a design has to settle is the first-turn delay, files after idle time and the permissions of the tool execution role.</p></header><div class="prose">
+<p>According to the <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html" target="_blank" rel="noopener">documentation</a>, during the preview there is no additional charge for Managed Agents itself, and model tokens, AgentCore Runtime run time and S3 usage are billed. A session reports the tokens used and a displayed cost (<code>list_cost</code>) per turn, and the displayed cost is in whole cents. Table 4 is the result of running a turn that asks for a public data lookup and a web search together, 3 times per model.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Model</th><th>End of turn (median)</th><th>First tool call</th><th>Output tokens</th><th>Displayed cost</th></tr>
+</thead>
+<tbody>
+<tr><td>Haiku 5.5</td><td class="num">11.69 s</td><td class="num">4.37~4.44 s</td><td class="num">874~1,169</td><td class="num">0 cents</td></tr>
+<tr><td>Sonnet 5.5</td><td class="num">14.11 s</td><td class="num">3.97~4.10 s</td><td class="num">582~860</td><td class="num">2~3 cents</td></tr>
+<tr><td>Opus 5.5</td><td class="num">23.00 s</td><td class="num">5.98~7.78 s</td><td class="num">1,022~1,121</td><td class="num">7 cents</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 4.</b> Time, output tokens and displayed cost of a turn that calls tools, by model. 3 new sessions per model</p>
+<p>The displayed cost does not include the AgentCore Runtime charge. That charge was not confirmed on a bill. Every Haiku turn showing 0 cents appears to be because the value is displayed in whole cents only.</p>
+<p>For performance, what a design has to reflect is the first turn of a new session and the first Python call. A new session spends about 2.4 seconds more on its first turn, so for a service with many short exchanges I recommend reusing a session per user. A first tool call that uses Python takes around 10 seconds more, so the screen has to show progress.</p>
+<p>A check after deployment needs to send one message through to its end, in addition to creating a session. Session creation succeeded even when the runtime configuration was wrong. A session that named a runtime that does not exist was created, and it failed on the first message with a <code>session.error</code> event and <code>retries_exhausted</code>.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Use case</th><th>What Managed Agents does</th><th>Conditions</th></tr>
+</thead>
+<tbody>
+<tr><td>An in-house assistant that needs to run commands and create files</td><td>Provides conversations that use bash, file tools and Skills with the agent definition and the session API alone</td><td>Install the tools needed in the tool runner image in advance; save files to keep in the mounted session folder</td></tr>
+<tr><td>Work handed off without waiting for the answer</td><td>Send a message, drop the connection, and read the result from the status and the event list</td><td>Text events sent during the gap cannot be received again</td></tr>
+<tr><td>A separate workspace per user</td><td>A microVM per session and S3 folders separated by a session ID condition</td><td>Platform version V2; the caller manages which session belongs to which user</td></tr>
+<tr><td>Tool calls that need a person's confirmation</td><td>A permission policy stops the session before the call and waits for a confirmation event</td><td>The <code>auto</code> policy uses model tokens for its judgment</td></tr>
+<tr><td>Gradual change of an agent definition</td><td>Run sessions pinned to a version alongside sessions on the new version</td><td>A session in progress keeps the version it started with</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 5.</b> Use cases and conditions confirmed in this test</p>
+<p>Managed Agents does not fit a service where the first answer of a new session has to arrive within 1 second, or work where local files have to remain after 15 idle minutes without an S3 mount. An agent that depends on built-in web search, an MCP server connected by URL or the Files API does not run as it is in the preview. When the behavior of the loop or the model has to be changed in code, Strands Agents fits, and when OpenAI models are needed, BMA fits. As a preview feature, its API and charges can also change.</p>
+<p>The AgentCore Runtime charge, the attempt to read another session's S3 folder from inside a container and the 8-hour limits in the documentation were not confirmed. For a first setup I recommend setting the session ID condition in the policy of the tool runner role first, and then sending a message to a session left idle for 16 minutes to see the difference between the workspace and the mounted folder for yourself.</p>
+<details class="more"><summary><span>Per-run values: time, tokens and displayed cost of turns that call tools</span></summary><div class="more-body prose">
+<p>The request, sent in Korean, was "Tell me how crowded Gangnam Station is now, and find a December festival in Seoul on the web and tell me in one line with the source." It calls the place search and the population lookup of the Seoul public data MCP server and the web search tool.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Model</th><th>Run</th><th>End of turn</th><th>Output tokens</th><th>Displayed cost</th></tr>
+</thead>
+<tbody>
+<tr><td>Haiku 5.5</td><td>1</td><td class="num">8.90 s</td><td class="num">874</td><td class="num">0 cents</td></tr>
+<tr><td>Haiku 5.5</td><td>2</td><td class="num">16.75 s</td><td class="num">1,121</td><td class="num">0 cents</td></tr>
+<tr><td>Haiku 5.5</td><td>3</td><td class="num">11.69 s</td><td class="num">1,169</td><td class="num">0 cents</td></tr>
+<tr><td>Sonnet 5.5</td><td>1</td><td class="num">15.21 s</td><td class="num">719</td><td class="num">3 cents</td></tr>
+<tr><td>Sonnet 5.5</td><td>2</td><td class="num">11.64 s</td><td class="num">860</td><td class="num">3 cents</td></tr>
+<tr><td>Sonnet 5.5</td><td>3</td><td class="num">14.11 s</td><td class="num">582</td><td class="num">2 cents</td></tr>
+<tr><td>Opus 5.5</td><td>1</td><td class="num">23.00 s</td><td class="num">1,121</td><td class="num">7 cents</td></tr>
+<tr><td>Opus 5.5</td><td>2</td><td class="num">24.45 s</td><td class="num">1,042</td><td class="num">7 cents</td></tr>
+<tr><td>Opus 5.5</td><td>3</td><td class="num">22.36 s</td><td class="num">1,022</td><td class="num">7 cents</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Per-run values of turns that call tools</p>
+<p>The Opus turns called tools four times. Reading the Skill file ran for 0.19 to 0.27 seconds. The place search took 1.02 to 1.14 seconds.</p>
+<p>The population lookup ran for 5.62 to 5.87 seconds. The web search took 6.37 to 6.65 seconds.</p>
+<p>In runs of the other models the population lookup sometimes finished in about 1 second. The result of the web search arrived 0.7 to 0.9 seconds after the result of the population lookup. The two MCP calls in one response appear to have run one after the other, which is an inference from the event times. <code>active_seconds</code>, which reports how long a turn ran, was close to the end-of-turn time.</p>
+</div></details>
+<details class="more"><summary><span>Limits in the documentation and values to watch in operation</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Value</th><th>Basis</th></tr>
+</thead>
+<tbody>
+<tr><td>Stream keepalive</td><td>Every 15 seconds</td><td>Sessions page</td></tr>
+<tr><td>A stream with no events</td><td>Closed after 10 minutes</td><td>Sessions page</td></tr>
+<tr><td>Time limit of a tool call</td><td>2 minutes by default, up to 8 hours with <code>timeout_ms</code></td><td>Reference page. The default was confirmed by the test</td></tr>
+<tr><td>Container lifetime</td><td>8 hours</td><td>Reference page</td></tr>
+<tr><td>Idle limit of the runtime</td><td>15 minutes in the CloudFormation template</td><td>User guide. Confirmed by the test</td></tr>
+<tr><td>Why a turn ended</td><td><code>stop_reason</code> and <code>stop_details</code> of <code>session.status_idle</code></td><td>Test</td></tr>
+<tr><td>Usage</td><td>Tokens, <code>list_cost</code> and <code>active_seconds</code> in <code>session.usage</code></td><td>Test</td></tr>
+<tr><td>A failed session</td><td>A <code>session.error</code> event and <code>retries_exhausted</code></td><td>Test</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Limits in the documentation and values to watch in operation</p>
+</div></details>
+<details class="more"><summary><span>Items not confirmed</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Reason</th></tr>
+</thead>
+<tbody>
+<tr><td>AgentCore Runtime charge</td><td>The post was written before it appeared on a bill</td></tr>
+<tr><td>Reading another session's S3 folder from inside a container</td><td>The model declined the request and it was not tried again</td></tr>
+<tr><td>The 8-hour container lifetime and the 8-hour limit of a tool call</td><td>Not tested</td></tr>
+<tr><td>Tokens of a new session created after the cache lifetime</td><td>Only sessions created back to back were measured</td></tr>
+<tr><td>Regions other than Seoul</td><td>Not tested</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Items not confirmed</p>
+</div></details>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html" target="_blank" rel="noopener">Claude Managed Agents for Amazon Bedrock (preview)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-11</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-sessions.html" target="_blank" rel="noopener">Work with Claude Managed Agents sessions, events, and results</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-11</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-s3-folders-and-files.html" target="_blank" rel="noopener">Use S3 folders and files</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-11</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-reference.html" target="_blank" rel="noopener">Claude Managed Agents reference</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-11</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-api-reference.html" target="_blank" rel="noopener">Claude Managed Agents for Amazon Bedrock REST API reference</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-11</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-limitations.html" target="_blank" rel="noopener">Claude Managed Agents preview availability and limitations</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-11</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://aws.amazon.com/about-aws/whats-new/2026/12/claude-managed-agents-amazon-bedrock-preview/" target="_blank" rel="noopener">Claude Managed Agents for Amazon Bedrock is now available in preview</a></td><td class="nowrap"><span class="l-ko">What's New</span><span class="l-en">What's New</span></td><td class="nowrap num">2026-12-11</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://aws.amazon.com/blogs/machine-learning/introducing-claude-managed-agents-for-amazon-bedrock-preview/" target="_blank" rel="noopener">Introducing Claude Managed Agents for Amazon Bedrock (preview)</a></td><td class="nowrap"><span class="l-ko">AWS 블로그</span><span class="l-en">AWS blog</span></td><td class="nowrap num">2026-12-11</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://aws.amazon.com/bedrock/agentcore/pricing/" target="_blank" rel="noopener">Amazon Bedrock AgentCore Pricing</a></td><td class="nowrap"><span class="l-ko">요금 페이지</span><span class="l-en">Pricing page</span></td><td class="nowrap num">2026-12-11</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-managed-agents-openai.html" target="_blank" rel="noopener">Amazon Bedrock Managed Agents for OpenAI (BMA) (preview)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-12</td></tr>
+<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-get-started-bma.html" target="_blank" rel="noopener">Get started with Amazon Bedrock Managed Agents (with OpenAI) on AgentCore Runtime</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-12</td></tr>
+<tr id="src-12"><td class="num"><b>12</b></td><td class="t"><a href="https://aws.amazon.com/about-aws/whats-new/2026/09/bedrock-managed-agents-preview/" target="_blank" rel="noopener">Amazon Bedrock Managed Agents, powered by OpenAI, is now available in preview</a></td><td class="nowrap"><span class="l-ko">What's New</span><span class="l-en">What's New</span></td><td class="nowrap num">2026-12-12</td></tr>
+<tr id="src-13"><td class="num"><b>13</b></td><td class="t"><a href="https://strandsagents.com/docs/user-guide/sdk/agents/agent-loop/" target="_blank" rel="noopener">Agent Loop</a></td><td class="nowrap"><span class="l-ko">Strands Agents 문서</span><span class="l-en">Strands Agents docs</span></td><td class="nowrap num">2026-12-12</td></tr>
+<tr id="src-14"><td class="num"><b>14</b></td><td class="t"><a href="https://strandsagents.com/docs/user-guide/sdk/agents/session-management/" target="_blank" rel="noopener">Persist state across sessions</a></td><td class="nowrap"><span class="l-ko">Strands Agents 문서</span><span class="l-en">Strands Agents docs</span></td><td class="nowrap num">2026-12-12</td></tr>
+<tr id="src-15"><td class="num"><b>15</b></td><td class="t"><a href="https://strandsagents.com/docs/user-guide/sdk/tools/mcp-tools/" target="_blank" rel="noopener">Connect your agent to MCP tools</a></td><td class="nowrap"><span class="l-ko">Strands Agents 문서</span><span class="l-en">Strands Agents docs</span></td><td class="nowrap num">2026-12-12</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">2026년 12월 10일과 11일(UTC)에 서울 리전(ap-northeast-2)에서 확인했습니다. AgentCore Runtime은 플랫폼 버전 V2와 유휴 제한 900초로 만들었고 tool runner 이미지에는 Python 3, pandas, matplotlib을 추가했습니다. 호출에는 Node.js용 Bedrock SDK(@anthropic-ai/bedrock-sdk) 1.3.0을 사용했습니다.</span><span class="l-en">Checked on December 10 and 11, 2026 (UTC) in the Seoul Region (ap-northeast-2). The AgentCore Runtime was created with platform version V2 and a 900-second idle limit, and Python 3, pandas and matplotlib were added to the tool runner image. Calls were made with the Bedrock SDK for Node.js (@anthropic-ai/bedrock-sdk) 1.3.0.</span></p>
+<p><span class="l-ko">시간은 메시지를 보낸 시점부터 프레임이 도착한 시점까지를 테스트 스크립트에서 측정했고 조건마다 새 세션 5개의 중앙값입니다. 도구를 호출하는 턴은 모델마다 3회, 스트림 끊김과 bash 제한 시간과 에이전트 버전은 1회씩 확인했습니다. 유휴 뒤의 세션은 4회 확인했습니다.</span><span class="l-en">Times were measured in the test scripts from the moment a message was sent to the moment a frame arrived, and each is the median of 5 new sessions per condition. Turns that call tools ran 3 times per model, and the stream drop, the bash time limit and the agent version were checked once each. Sessions after idle time were checked 4 times.</span></p>
+<p><span class="l-ko">세션 폴더의 권한은 IAM 정책 시뮬레이터로 평가했습니다. 컨테이너 안에서 다른 세션의 폴더를 직접 읽는 시도는 모델이 요청을 거절해 완료하지 못했습니다. 표시 비용은 세션의 usage가 알려 주는 정수 센트 값이고 청구서로 확인하지 않았습니다.</span><span class="l-en">The permissions on session folders were evaluated with the IAM policy simulator. The attempt to read another session's folder from inside a container was not completed because the model declined the request. The displayed cost is the whole-cent value reported by the session's usage and was not confirmed on a bill.</span></p>
+<p><span class="l-ko">Managed Agents는 프리뷰 기능이어서 API, 한도, 요금이 달라질 수 있습니다. 문서의 내용은 2026년 12월 11일에 확인했습니다. Strands Agents와 BMA는 이 글에서 테스트하지 않았고 2026년 12월 12일에 확인한 문서를 기준으로 구분했습니다.</span><span class="l-en">Managed Agents is a preview feature, so the API, the limits and the charges can change. The documentation was read on December 11, 2026. Strands Agents and BMA were not tested in this post; they are compared from the documentation read on December 12, 2026.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  /* 접는 상자: 인쇄할 때는 모두 펼친다 */
+  window.addEventListener('beforeprint',function(){var ds=document.querySelectorAll('details.more');for(var i=0;i<ds.length;i++){ds[i].setAttribute('open','')}});
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
