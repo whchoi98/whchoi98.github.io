@@ -61,6 +61,7 @@ No version tags exist yet; all changes accumulate under Unreleased.
 - Add post (KO/EN): "Legacy and CloudWatch Logs delivery of ALB and NLB access logs" (`docs/techblog/networking/alb-nlb-access-logs-legacy-vs-cloudwatch-logs`), with two figures in a Korean and an English version
 - Add post (KO/EN): "Structure and session behavior of Claude Managed Agents for Amazon Bedrock" (`docs/techblog/aiml/claude-managed-agents-amazon-bedrock`), with four figures in a Korean and an English version
 - Add post (KO/EN): "Amazon Bedrock model invocation error codes: meaning and response" (`docs/techblog/aiml/amazon-bedrock-model-invocation-error-codes`), with three figures in a Korean and an English version
+- Add post (KO/EN): "GPT-6.2 Astra vs. 6.3 Astra for code, images and animation" (`docs/techblog/aiml/gpt-6-2-vs-6-3-astra`), with three figures, four six-second clips and four download files in its assets folder (one JSON file, one offline HTML tool and two ZIP archives, which are listed under `include` in `_config.yml` because the build excludes `*.zip`)
 - Add the new report format built by the `my-plugins:techblogs` skill: one column up to 1440px, NanumSquare and D2Coding served from `assets/fonts/`, language and theme switches, a horizontal section menu, code boxes with a copy button, and images in `<slug>-assets/`
 - Add 18 posts (KO/EN) republished from the author's AWS Tech Blog posts (2025-09-30 to 2026-11-04), each with the original publication date, a link to the original and a canonical link to it; series parts link to each other on this site
 - Show post lists (home, category, tags) five at a time, newest first, with a "show more" button (`assets/js/main.js` `setupPager`)
@@ -198,6 +199,7 @@ No version tags exist yet; all changes accumulate under Unreleased.
 - 게시물 추가(한영): "ALB와 NLB 액세스 로그의 legacy 방식과 CloudWatch Logs 방식" (`docs/techblog/networking/alb-nlb-access-logs-legacy-vs-cloudwatch-logs`), 그림 2장의 한국어판과 영어판 포함
 - 게시물 추가(한영): "Claude Managed Agents for Amazon Bedrock의 구조와 세션 동작" (`docs/techblog/aiml/claude-managed-agents-amazon-bedrock`), 그림 4장의 한국어판과 영어판 포함
 - 게시물 추가(한영): "Amazon Bedrock 모델 호출 오류 코드의 의미와 대응" (`docs/techblog/aiml/amazon-bedrock-model-invocation-error-codes`), 그림 3장의 한국어판과 영어판 포함
+- 게시물 추가(한영): "GPT-6.2 Astra와 6.3 Astra의 코딩, 이미지, 영상 제작 비교" (`docs/techblog/aiml/gpt-6-2-vs-6-3-astra`), 그림 3장과 6초 영상 4편, 내려받기 파일 4개를 그림 폴더에 포함 (JSON 1개, 오프라인 실험 도구 HTML 1개, ZIP 2개. 빌드가 `*.zip`을 제외하므로 ZIP 2개는 `_config.yml`의 `include`에 등록)
 - `my-plugins:techblogs` 스킬이 빌드하는 새 리포트 형식 추가: 최대 1440px 한 컬럼, `assets/fonts/`에서 받는 나눔스퀘어와 D2Coding, 언어와 테마 전환, 가로 이동 메뉴, 복사 버튼이 있는 코드 상자, `<slug>-assets/` 그림 폴더
 - 글쓴이의 AWS 기술 블로그 글(2025-09-30부터 2026-11-04까지)을 옮겨 실은 게시물 18편 추가 (KO/EN) - 원문 게시일 유지, 원문 링크와 원문을 가리키는 canonical 링크 포함, 연재 글끼리는 이 사이트 안의 주소로 연결
 - 글 목록(홈, 카테고리, 태그)을 최신순으로 5개씩 보여 주고 "더 보기"로 펼치도록 변경 (`assets/js/main.js` `setupPager`)
