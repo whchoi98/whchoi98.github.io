@@ -1,0 +1,1556 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NLB TCP 리스너의 프록시 프로토콜 v2 헤더 전달 시점과 Envoy 연결 종료</title>
+<meta name="description" content="Network Load Balancer(NLB)와 프록시 프로토콜 v2를 사용하는 Envoy 게이트웨이에서 연결 후 15초 넘게 대기한 첫 요청이 connection reset으로 끝나는 원인을 재현했습니다. Envoy의 제한 시간 연장, 클라이언트 IP 보존, TLS 리스너를 같은 리스너에 하나씩 적용해 방법마다 해결되는 범위와 남는 제약을 확인했습니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/networking/nlb-proxy-protocol-v2-header-timing-envoy-timeout/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+/* 고지: 게시일 줄 아래에 한 줄을 통째로 쓴다. 옮겨 싣는 글에는 없다 */
+.meta-top .notice{flex-basis:100%}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:4px 0 0;font-size:17px;line-height:1.6;color:var(--ink)}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 맥 터미널 창 모양의 상자. 제목 줄에 창 버튼 셋, 언어 이름, 복사 버튼이 있고 두 테마에서 같은 어두운 창이다 */
+.snippet{border:1px solid #404754;border-radius:10px;background:#181d25;color:#edf1f7;overflow:hidden;min-width:0;color-scheme:dark}
+.snippet-bar{display:flex;align-items:center;gap:12px;min-height:40px;padding:6px 10px 6px 14px;background:linear-gradient(#343b46,#292f39);border-bottom:1px solid #141922}
+.snippet-bar::before{content:"";flex:0 0 auto;width:11px;height:11px;margin-right:36px;border-radius:50%;background:#ff5f57;box-shadow:18px 0 0 #febc2e,36px 0 0 #28c840}
+.snippet-bar .lang{flex:1 1 auto;min-width:0;font-family:var(--f-mono);font-size:12px;color:#aab7c8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent;color:inherit}
+button.copy{flex:0 0 auto;font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid #8d99a8;border-radius:6px;background:transparent;color:#e5e9ef;cursor:pointer}
+button.copy:hover{background:#414d5c;border-color:#e5e9ef}
+button.copy:focus-visible{outline:2px solid #e5e9ef;outline-offset:2px}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:#7fd6a1;color:#7fd6a1}
+/* 접는 상자: 명령, 로그, 전체 결과처럼 따라 하거나 검증하려는 독자가 펼쳐 보는 내용 */
+details.more{border:1px solid var(--line);border-radius:10px;background:var(--surface);min-width:0}
+details.more>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;font-size:13.5px;font-weight:700;color:var(--ink);cursor:pointer;list-style:none;border-radius:10px}
+details.more>summary::-webkit-details-marker{display:none}
+details.more>summary::before{content:"";flex:none;width:6px;height:6px;margin-left:2px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s}
+details.more[open]>summary::before{transform:rotate(45deg)}
+details.more>summary::after{content:"펼치기";margin-left:auto;font-size:12px;font-weight:400;color:var(--muted);white-space:nowrap}
+details.more[open]>summary::after{content:"접기"}
+html[data-lang="en"] details.more>summary::after{content:"Show"}
+html[data-lang="en"] details.more[open]>summary::after{content:"Hide"}
+details.more>summary:hover{color:var(--accent)}
+details.more[open]>summary{background:var(--soft);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.more-body{padding:16px 16px 18px}
+.more-body>:first-child{margin-top:0}
+.prose>details.more{margin-top:20px}
+.prose>details.more+*{margin-top:20px}
+.prose>details.more+details.more{margin-top:8px}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{font-weight:700;white-space:nowrap}
+.pill.good{color:var(--good)}
+.pill.warn{color:var(--warn)}
+.pill.bad{color:var(--bad)}
+.pill.info{color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy,details.more>summary::after{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  .snippet{background:#ffffff;color:#15202b;border-color:#d9e0e7}
+  .snippet-bar{background:none;border-bottom-color:#d9e0e7}
+  .snippet-bar::before{display:none}
+  .snippet-bar .lang{color:#5a6774}
+  details.more{break-inside:auto}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-16</span><span class="l-en">Published 2026-12-16</span></span><span>Networking</span><span><span class="l-ko">읽는 시간 10분</span><span class="l-en">10 min read</span></span><span class="wide basis" data-storyline="troubleshoot"><span class="l-ko">직접 테스트: 서울 리전, EKS 1.37의 Istio 1.30.9 ingress gateway(Envoy 1.38.10)와 내부용 NLB, 해결책마다 대기 시간 9단계를 3회 반복, 설정 전환은 순서마다 1회</span><span class="l-en">Tested first-hand: Seoul Region, the Istio 1.30.9 ingress gateway (Envoy 1.38.10) on EKS 1.37 behind an internal NLB; 9 wait times run 3 times per fix, 1 run per switch order</span></span><span class="wide notice"><span class="l-ko">이 글은 AWS의 공식 입장과 무관하며 개인이 테스트한 환경과 결과입니다.</span><span class="l-en">This post does not represent the official position of AWS. It reports the environment and the results of the author's own tests.</span></span></div>
+<h1><span class="l-ko">NLB TCP 리스너의 프록시 프로토콜 v2 헤더 전달 시점과 Envoy 연결 종료</span><span class="l-en">NLB TCP listeners, PROXY protocol v2 header timing and Envoy connection resets</span></h1>
+<p class="thesis"><span class="l-ko">Network Load Balancer(이하 NLB)의 TCP 리스너에서 프록시 프로토콜 v2(이하 PPv2)를 사용한다면 클라이언트가 첫 요청을 보내는 시점과 Envoy의 헤더 대기 시간을 함께 확인해야 합니다. 서울 리전의 Amazon Elastic Kubernetes Service(이하 EKS)에서 Istio ingress gateway와 내부용 NLB로 이 구성을 테스트했습니다. NLB는 PPv2 헤더를 클라이언트의 첫 데이터와 함께 대상에 전달했고 Envoy는 헤더를 기본 15초만 기다려 그보다 늦게 보낸 첫 요청은 connection reset으로 끝났습니다. 해결책 세 가지는 모두 NLB의 유휴 제한 시간인 350초 안에서 요청이 성공했지만 바꾸는 구성 요소와 남는 제약이 달랐고 헤더 전달 시점을 바꾸는 대상 그룹 속성은 API가 인식하지 않아 테스트하지 못했습니다.</span><span class="l-en">If you use PROXY protocol v2 (PPv2 below) on a TCP listener of a Network Load Balancer (NLB below), check when clients send their first request together with how long Envoy waits for the header. I tested this setup on Amazon Elastic Kubernetes Service (EKS below) in the Seoul Region with the Istio ingress gateway and an internal NLB. The NLB sent the PPv2 header to the target together with the client's first data, and Envoy waits only 15 seconds for the header by default, so a first request sent later than that ended in a connection reset. With each of the three fixes requests succeeded within the NLB idle timeout of 350 seconds, but each one changes a different component and leaves a different limit, and the target group attribute that changes when the header is sent could not be tested because the API does not recognize it.</span></p>
+<div class="tags"><span>#Network Load Balancer</span><span>#PROXY protocol v2</span><span>#Envoy</span><span>#Istio</span><span>#Amazon EKS</span><span>#Client IP preservation</span><span>#TLS listener</span></div>
+<ul class="facts"><li><span class="l-ko"><b>원인</b> NLB의 TCP 리스너는 대상 연결을 먼저 열고 PPv2 헤더는 클라이언트의 첫 데이터와 함께 보내며 이 시점을 바꾸는 문서화된 설정은 없습니다.</span><span class="l-en"><b>Cause</b> An NLB TCP listener opens the target connection first and sends the PPv2 header with the client's first data, and no documented setting changes that timing.</span></li><li><span class="l-ko"><b>증상</b> Envoy가 헤더를 기본 15초 기다린 뒤 연결을 종료해도 NLB가 이 종료를 클라이언트에 전달하지 않아 클라이언트는 첫 요청을 보낸 뒤에야 connection reset을 받습니다.</span><span class="l-en"><b>Symptom</b> Envoy closes the connection after waiting 15 seconds for the header by default, the NLB does not forward that close to the client, and the client gets a connection reset only after it sends its first request.</span></li><li><span class="l-ko"><b>리스너 필터 제한 시간 연장</b> 게이트웨이 설정만 바꾸는 방법이고 NLB의 유휴 제한 시간인 350초까지 해결되지만 대기 중인 연결마다 Envoy가 소켓을 유지합니다.</span><span class="l-en"><b>Longer listener filter timeout</b> This changes only the gateway and fixes waits up to the NLB idle timeout of 350 seconds, while Envoy holds one socket for every waiting connection.</span></li><li><span class="l-ko"><b>클라이언트 IP 보존</b> 헤더가 없어져 대기 시간과 무관해지지만 게이트웨이와 같은 노드의 Pod는 NLB로 접속하지 못하고 전환하는 동안에는 Envoy가 헤더 유무를 모두 수락해야 실패가 없습니다.</span><span class="l-en"><b>Client IP preservation</b> With no header the wait no longer matters, but Pods on the gateway's node cannot connect through the NLB, and during the switch Envoy has to accept connections with and without the header to avoid failures.</span></li><li><span class="l-ko"><b>TLS 리스너</b> NLB가 TLS handshake 뒤에 대상 연결을 열고 헤더를 바로 보내므로 게이트웨이 설정은 그대로 두지만 클라이언트가 TLS로 접속해야 합니다.</span><span class="l-en"><b>TLS listener</b> The NLB opens the target connection after the TLS handshake and sends the header right away, so the gateway stays as it is, but clients have to connect with TLS.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">미리 맺어 둔 연결의 첫 요청에서 발생하는 connection reset</a><a href="#ko-s2">1. 클라이언트의 첫 데이터와 함께 전달되는 PPv2 헤더</a><a href="#ko-s3">2. 해결책이 되지 못한 설정</a><a href="#ko-s4">3. 게이트웨이 설정만 바꾸는 리스너 필터 제한 시간 연장</a><a href="#ko-s5">4. 헤더를 없애는 클라이언트 IP 보존과 전환 순서</a><a href="#ko-s6">5. TLS handshake 뒤에 대상 연결을 여는 TLS 리스너</a><a href="#ko-s7">6. 구성 조건에 따른 해결책 선택과 먼저 확인할 곳</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">Connection reset on the first request of a connection opened ahead of time</a><a href="#en-s2">1. A PPv2 header that travels with the client's first data</a><a href="#en-s3">2. Settings that did not solve it</a><a href="#en-s4">3. A longer listener filter timeout, changing only the gateway</a><a href="#en-s5">4. Client IP preservation, which removes the header, and the switch order</a><a href="#en-s6">5. A TLS listener, which opens the target connection after the TLS handshake</a><a href="#en-s7">6. Choosing a fix by setup, and where to look first</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>미리 맺어 둔 연결의 첫 요청에서 발생하는 connection reset</h2></header><div class="prose">
+<p>Network Load Balancer(이하 NLB) 뒤의 Envoy 기반 게이트웨이는 클라이언트의 원래 IP 주소를 흔히 프록시 프로토콜 v2(PROXY protocol v2, 이하 PPv2)로 전달받습니다. PPv2는 NLB가 대상에 여는 TCP 연결의 맨 앞에 클라이언트의 주소와 포트를 헤더로 적어 보내는 방식이고 Envoy는 이 헤더를 받은 뒤에야 연결을 처리합니다.</p>
+<p>이 헤더는 연결을 맺는 순간에 온다고 생각하기 쉽지만 NLB의 TCP 리스너에서는 클라이언트가 첫 데이터를 보낼 때 함께 옵니다. Envoy는 헤더를 기본 15초만 기다리므로 연결을 미리 맺어 두고 그보다 늦게 첫 요청을 보내는 클라이언트는 그 요청이 <code>connection reset</code>으로 끝납니다. 같은 구성을 운영한다면 클라이언트가 연결을 맺은 뒤 첫 요청을 보내기까지 얼마나 기다리는지를 먼저 확인해야 합니다.</p>
+<p>서울 리전의 Amazon Elastic Kubernetes Service(이하 EKS) 클러스터에서 이 증상을 재현했습니다. 내부용 NLB 뒤에 Istio ingress gateway(Envoy를 사용하는 Istio의 진입 게이트웨이, 이하 게이트웨이)를 추가한 구성입니다. 클라이언트가 연결한 뒤 첫 요청을 보내기까지의 시간(이하 대기 시간)만 바꿔 가며 접속했습니다. 아래 출력의 <code>wait_s</code>가 대기 시간이고 짧은 네 연결은 응답을 받았지만 긴 세 연결은 요청을 보낸 직후 연결이 초기화됐습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 연결한 뒤 지정한 시간 동안 아무것도 보내지 않다가 GET 요청을 한 번 전송
+$ scripts/run.sh e1 gw-def 0,5,10,14,16,20,30
+$ grep -v '^#' evidence/e1-gw-def/client.jsonl | jq -c '{wait_s, result, status}'
+{"wait_s":0.0,"result":"ok","status":"HTTP/1.1 200 OK"}
+{"wait_s":5.0,"result":"ok","status":"HTTP/1.1 200 OK"}
+{"wait_s":10.0,"result":"ok","status":"HTTP/1.1 200 OK"}
+{"wait_s":14.0,"result":"ok","status":"HTTP/1.1 200 OK"}
+{"wait_s":16.0,"result":"connection reset","status":null}
+{"wait_s":20.0,"result":"connection reset","status":null}
+{"wait_s":30.0,"result":"connection reset","status":null}</code></pre></div>
+<figure class="fig"><div class="canvas wide"><img src="nlb-proxy-protocol-v2-header-timing-envoy-timeout-assets/fig01-setup.png" alt="테스트 구성. AZ d의 클라이언트 Pod가 내부용 NLB의 리스너로 TCP나 TLS 연결을 맺고 대기 시간이 지난 뒤 요청 1건을 보낸다. NLB의 리스너는 조건만 다르고 같은 Pod를 대상으로 사용한다. TCP 80번 포트는 PPv2와 Envoy 기본 설정, TLS 443번 포트는 TLS 리스너, TCP 82번 포트는 클라이언트 IP 보존, TCP 86번 포트는 해결책을 차례로 적용한 리스너다. 대상은 AZ a의 같은 노드에 있는 게이트웨이(Envoy)와 TCP 측정 대상이다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 테스트 구성. 내부용 NLB 하나에 조건만 다른 리스너를 두고 같은 게이트웨이 Pod를 대상으로 사용</figcaption></figure>
+<p>헤더가 왜 그때까지 오지 않는지와 이 구성에서 증상을 없애는 방법을 이어서 확인했습니다. 해결책은 세 가지를 같은 리스너에 하나씩 적용했다가 되돌렸습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><h2>1. 클라이언트의 첫 데이터와 함께 전달되는 PPv2 헤더</h2><p class="lede">TCP 리스너의 NLB는 대상 연결을 바로 열지만 PPv2 헤더는 클라이언트의 첫 데이터가 올 때 함께 보냈습니다.</p></header><div class="prose">
+<p>헤더가 도착하는 시각은 게이트웨이 대신 측정용 TCP 서버를 같은 NLB에 연결해 확인했습니다. 이 서버는 연결을 수락한 시각부터 헤더와 본문이 도착하기까지의 시간을 기록합니다. TCP 리스너에서는 헤더가 대기 시간만큼 늦게 도착했고 TLS 리스너에서는 대상 연결 직후에 도착했습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="nlb-proxy-protocol-v2-header-timing-envoy-timeout-assets/fig02-header-timing.png" alt="PPv2 헤더가 대상에 도착하는 시점. TCP 리스너에서는 NLB가 약 5 ms 뒤에 대상 연결을 열지만 헤더는 보내지 않는다. Envoy는 15.003초에 종료 패킷(FIN)을 보내고 이 패킷은 클라이언트로 전달되지 않는다. 클라이언트가 20.022초에 GET 요청을 보내면 NLB가 PPv2 헤더 100바이트와 요청을 함께 보내고 Envoy가 초기화 패킷(RST)으로 응답해 클라이언트는 20.024초에 RST를 받는다. TLS 리스너에서는 TLS handshake가 끝난 뒤 NLB가 대상 연결을 열고 37 마이크로초 뒤에 헤더를 보내며 20초 뒤의 요청은 200 OK다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 대기 시간 20초인 연결에서 PPv2 헤더가 대상에 도착하는 시점. 왼쪽은 TCP 리스너, 오른쪽은 TLS 리스너</figcaption></figure>
+<div class="scroll"><table>
+<thead>
+<tr><th>리스너</th><th>대기 시간</th><th>대상 연결 수락</th><th>헤더 도착</th></tr>
+</thead>
+<tbody>
+<tr><td>TCP</td><td>0초</td><td class="num">4 ms</td><td class="num">2 ms</td></tr>
+<tr><td>TCP</td><td>5초</td><td class="num">6 ms</td><td class="num">4,999 ms</td></tr>
+<tr><td>TCP</td><td>20초</td><td class="num">5 ms</td><td class="num">20,013 ms</td></tr>
+<tr><td>TLS</td><td>5초</td><td class="num">66 ms</td><td class="num">1 ms</td></tr>
+<tr><td>TLS</td><td>20초</td><td class="num">63 ms</td><td class="num">0 ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> 리스너 종류와 대기 시간에 따른 PPv2 헤더 도착 시각. 대상 연결 수락은 클라이언트가 연결한 시각부터, 헤더 도착은 대상이 연결을 수락한 시각부터 잰 시간이고 조건마다 1회 측정</p>
+<p>TCP 리스너의 20초 행에서 NLB는 대상과의 연결을 5 ms 만에 열어 두고도 헤더는 20,013 ms 뒤에 보냈습니다. 대상에서 캡처한 패킷에서도 헤더 100바이트와 클라이언트의 첫 데이터가 1 µs 간격으로 함께 왔습니다. TLS 리스너의 NLB는 클라이언트의 TLS handshake(암호화 연결을 맺는 절차)가 끝난 뒤에 대상 연결을 열고 곧바로 헤더를 보내므로 대상이 헤더를 기다리는 시간이 거의 없습니다.</p>
+<p><a href="https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt" target="_blank" rel="noopener">프록시 프로토콜 규격</a>은 보내는 쪽이 연결을 맺은 즉시 헤더를 보내도록 정하고 받는 쪽은 헤더가 몇 초 안에 오지 않으면 연결을 종료해도 된다고 적고 있습니다. Envoy의 동작은 이 규격을 따릅니다.</p>
+<p>Envoy는 헤더를 리스너 필터(연결을 수락한 직후 연결 객체를 만들기 전에 실행되는 필터)에서 읽습니다. 리스너 필터에 주어진 시간은 <code>listener_filters_timeout</code>(이하 리스너 필터 제한 시간)으로 정합니다. 기본값은 15초이고 그 안에 헤더가 오지 않으면 Envoy는 소켓을 닫습니다.</p>
+<p>클라이언트는 이 종료를 미리 알지 못했습니다. 20초 대기한 연결을 양쪽에서 캡처하자 Envoy는 15.003초에 종료 패킷(FIN)을 보냈지만 NLB는 이 패킷을 클라이언트에 전달하지 않았습니다. 클라이언트는 20.022초에 요청을 보내고 2 ms 뒤에 초기화 패킷(RST)을 받았습니다. <a href="https://docs.aws.amazon.com/transfer/latest/userguide/working-with-nlb.html" target="_blank" rel="noopener">AWS Transfer Family 문서</a>도 PPv2를 활성화한 NLB는 클라이언트가 데이터를 보내기 전까지 서버가 먼저 보낸 데이터를 전달하지 않는다고 설명합니다.</p>
+<details class="more"><summary><span>명령과 출력: 실패한 연결 수만큼 증가한 Envoy 카운터</span></summary><div class="more-body prose">
+<p>증상을 재현한 리스너(TCP 80번 포트, Envoy 포트 8080)의 카운터를 재현 전후에 비교한 출력입니다. <code>downstream_pre_cx_timeout</code>은 리스너 필터 처리 중 제한 시간을 넘겨 종료한 소켓의 수이고 실패한 연결 3개만큼 증가했습니다. 같은 증상을 의심할 때 가장 먼저 확인할 값입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ kubectl -n nlbpp exec deploy/ppgw -c istio-proxy -- pilot-agent request GET \
+    'stats?filter=listener\.0\.0\.0\.0_8080\.downstream_(pre_cx_timeout|cx_total)'
+# 재현 전(&lt;)과 재현 후(&gt;)
+&lt; listener.0.0.0.0_8080.downstream_cx_total: 11
+&gt; listener.0.0.0.0_8080.downstream_cx_total: 16
+&lt; listener.0.0.0.0_8080.downstream_pre_cx_timeout: 0
+&gt; listener.0.0.0.0_8080.downstream_pre_cx_timeout: 3</code></pre></div>
+</div></details>
+<details class="more"><summary><span>패킷 요약: 5초 대기한 연결의 대상 쪽과 20초 대기한 연결의 양쪽</span></summary><div class="more-body prose">
+<p>측정용 TCP 서버에서 캡처한 5초 대기 연결입니다. 시각은 NLB의 SYN을 기준으로 한 값입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>시각</th><th>방향</th><th>패킷</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">+0.000 s</td><td>NLB에서 대상</td><td>SYN</td></tr>
+<tr><td class="num">+0.000 s</td><td>대상에서 NLB</td><td>SYN-ACK</td></tr>
+<tr><td class="num">+0.001 s</td><td>NLB에서 대상</td><td>ACK. 이후 5초 동안 패킷 없음</td></tr>
+<tr><td class="num">+5.006 s</td><td>NLB에서 대상</td><td>100바이트, PPv2 헤더</td></tr>
+<tr><td class="num">+5.006 s</td><td>NLB에서 대상</td><td>23바이트, 클라이언트의 첫 데이터</td></tr>
+</tbody>
+</table></div>
+<p class="cap">TCP 리스너에서 5초 대기한 연결의 대상 쪽 패킷. 헤더와 첫 데이터의 간격은 1 µs</p>
+<p>게이트웨이(TCP 80번 포트)에서 20초 대기한 연결을 게이트웨이 Pod와 클라이언트 Pod에서 동시에 캡처한 결과입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>캡처 위치</th><th>시각</th><th>방향</th><th>패킷</th></tr>
+</thead>
+<tbody>
+<tr><td>게이트웨이</td><td class="num">+0.000 s</td><td>NLB와 Envoy</td><td>SYN, SYN-ACK, ACK</td></tr>
+<tr><td>게이트웨이</td><td class="num">+15.003 s</td><td>Envoy에서 NLB</td><td>FIN. Envoy가 연결을 종료</td></tr>
+<tr><td>게이트웨이</td><td class="num">+15.220 s부터 +18.510 s</td><td>Envoy에서 NLB</td><td>FIN 재전송 5회. NLB의 ACK 없음</td></tr>
+<tr><td>게이트웨이</td><td class="num">+20.022 s</td><td>NLB에서 Envoy</td><td>100바이트, PPv2 헤더. Envoy가 RST로 응답</td></tr>
+<tr><td>게이트웨이</td><td class="num">+20.022 s</td><td>NLB에서 Envoy</td><td>73바이트, HTTP 요청. Envoy가 RST로 응답</td></tr>
+<tr><td>클라이언트</td><td class="num">+0.000 s</td><td>클라이언트와 NLB</td><td>SYN, SYN-ACK, ACK. 이후 20초 동안 받은 패킷 없음</td></tr>
+<tr><td>클라이언트</td><td class="num">+20.022 s</td><td>클라이언트에서 NLB</td><td>73바이트, GET 요청</td></tr>
+<tr><td>클라이언트</td><td class="num">+20.024 s</td><td>NLB에서 클라이언트</td><td>RST</td></tr>
+</tbody>
+</table></div>
+<p class="cap">TCP 리스너에서 20초 대기한 연결의 양쪽 패킷. 시각은 각 Pod가 본 첫 SYN을 기준으로 한 값이며 두 노드의 시계 차이(수 ms 이내)를 포함</p>
+</div></details>
+<details class="more"><summary><span>전체 결과: TCP 리스너와 TLS 리스너의 헤더 도착 시각</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>대기 시간</th><th>대상 연결 수락</th><th>헤더 도착</th><th>본문 도착</th></tr>
+</thead>
+<tbody>
+<tr><td>0초</td><td class="num">4 ms</td><td class="num">2 ms</td><td class="num">2 ms</td></tr>
+<tr><td>2초</td><td class="num">6 ms</td><td class="num">1,995 ms</td><td class="num">1,995 ms</td></tr>
+<tr><td>5초</td><td class="num">6 ms</td><td class="num">4,999 ms</td><td class="num">4,999 ms</td></tr>
+<tr><td>10초</td><td class="num">7 ms</td><td class="num">10,003 ms</td><td class="num">10,003 ms</td></tr>
+<tr><td>20초</td><td class="num">5 ms</td><td class="num">20,013 ms</td><td class="num">20,013 ms</td></tr>
+<tr><td>30초</td><td class="num">8 ms</td><td class="num">30,020 ms</td><td class="num">30,020 ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap">TCP 리스너(TCP 9000번 포트)와 측정용 TCP 서버. 조건마다 1회</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>조건</th><th>클라이언트 TLS handshake 완료</th><th>대상 연결 수락</th><th>헤더 도착</th><th>본문 도착</th></tr>
+</thead>
+<tbody>
+<tr><td>연결 직후 handshake, 5초 대기</td><td class="num">61 ms</td><td class="num">66 ms</td><td class="num">1 ms</td><td class="num">4,998 ms</td></tr>
+<tr><td>연결 직후 handshake, 20초 대기</td><td class="num">60 ms</td><td class="num">63 ms</td><td class="num">0 ms</td><td class="num">20,017 ms</td></tr>
+<tr><td>연결 10초 뒤 handshake, 5초 대기</td><td class="num">10,041 ms</td><td class="num">10,044 ms</td><td class="num">0 ms</td><td class="num">5,004 ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap">TLS 리스너(TLS 9443번 포트)와 측정용 TCP 서버. 조건마다 1회. NLB는 클라이언트의 TLS handshake가 끝난 뒤에 대상 연결을 열고 패킷 기준 37 µs 뒤에 헤더를 전송</p>
+</div></details>
+<details class="more"><summary><span>PPv2 헤더 100바이트의 구성과 상태 확인 연결의 헤더</span></summary><div class="more-body prose">
+<p>NLB가 보낸 헤더 100바이트는 고정 부분 16바이트, IPv4 주소와 포트 12바이트, CRC32C TLV(유형 0x03) 7바이트, NOOP TLV(유형 0x04, 길이를 맞추는 패딩) 65바이트로 구성됩니다. TLV는 유형, 길이, 값으로 이루어진 추가 정보 항목입니다.</p>
+<p>상태 확인 연결에서는 NLB가 헤더를 기다리지 않고 보냈습니다. TCP 상태 확인 연결을 맺은 지 0.2 ms 뒤에 23바이트 헤더(<code>LOCAL</code> 명령, 주소 없음, CRC32C TLV)가 왔고 Envoy의 프록시 프로토콜 필터는 이 연결을 정상 처리했습니다. 그래서 상태 확인은 통과하는데 클라이언트의 첫 요청만 실패하는 상황이 됩니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><h2>2. 해결책이 되지 못한 설정</h2><p class="lede">헤더 전달 시점을 앞당기는 공개 설정은 찾지 못했고 헤더 없이 진행하게 하는 Envoy 설정과 TCP keepalive는 다른 오류를 냈습니다.</p></header><div class="prose">
+<p>헤더가 연결 직후에 오게 하는 방법부터 찾았습니다. 오픈소스 라이브러리 <a href="https://pkg.go.dev/github.com/pires/go-proxyproto@v0.13.0" target="_blank" rel="noopener">go-proxyproto의 README</a>에는 대상 그룹 속성 하나를 바꾸는 방법이 적혀 있습니다. <code>proxy_protocol_v2.client_to_server.header_placement</code>를 <code>on_first_ack</code>로 설정하는 방법입니다. 이 키는 AWS 문서와 API 참조에 없고 <code>ModifyTargetGroupAttributes</code>는 지어낸 키를 보냈을 때와 같은 오류를 반환했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>시도한 설정</th><th>결과</th><th>해결책이 아닌 이유</th></tr>
+</thead>
+<tbody>
+<tr><td>대상 그룹 속성 <code>header_placement=on_first_ack</code></td><td>API가 400 <code>ValidationError</code>를 반환</td><td>공개 API가 인식하지 않는 키여서 동작을 확인하지 못함</td></tr>
+<tr><td>Envoy <code>continue_on_listener_filters_timeout: true</code></td><td>20초 대기한 연결의 요청에 <code>400 Bad Request</code></td><td>제한 시간 뒤에 도착한 헤더가 HTTP 요청으로 해석됨</td></tr>
+<tr><td>Envoy 리스너 필터 제한 시간 <code>0s</code>(제한 없음)</td><td>60초 대기한 연결의 요청은 <code>200 OK</code></td><td>NLB가 정리한 연결의 소켓이 8분 뒤에도 Envoy에 남음</td></tr>
+<tr><td>클라이언트의 TCP keepalive</td><td>5초 간격에서는 20초 뒤, 60초 간격에서는 248초 뒤에 클라이언트 커널이 연결을 종료</td><td>keepalive의 응답이 클라이언트로 돌아오지 않음</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> 해결책이 되지 못한 설정과 그 이유. 설정마다 1회 실행</p>
+<p>TCP keepalive(연결이 유지되는지 확인하려고 커널이 주기적으로 보내는 빈 패킷)는 연결을 유지해 줄 것처럼 보이지만 반대로 동작했습니다. keepalive 패킷은 대상까지 전달됐지만 그 응답은 헤더를 보내기 전의 NLB에서 클라이언트로 돌아오지 않았습니다. 응답을 세 번 받지 못한 클라이언트 커널이 연결을 종료했으므로 keepalive는 종료 시점을 앞당깁니다.</p>
+<p>제한 시간을 <code>0s</code>로 없애면 증상은 사라지지만 NLB가 유휴 제한 시간(idle timeout, 기본 350초)으로 정리한 연결을 Envoy가 알지 못합니다. NLB는 연결을 정리할 때 대상에 알리지 않기 때문입니다. 그래서 제한 시간은 없애지 않고 유한한 값으로 늘리는 방법을 해결책으로 테스트했습니다.</p>
+<details class="more"><summary><span>API 응답: 대상 그룹 속성의 키와 값에 따른 오류</span></summary><div class="more-body prose">
+<p>같은 대상 그룹에 <code>ModifyTargetGroupAttributes</code>를 키와 값을 바꿔 가며 보낸 결과입니다. API는 지원하지 않는 조합과 잘못된 값에 서로 다른 오류를 반환하는데 <code>header_placement</code> 키에는 존재하지 않는 키와 같은 오류를 반환했습니다. <code>DescribeTargetGroupAttributes</code>의 응답과 AWS CLI 2.43.2의 API 모델에도 이 키는 없습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>보낸 키와 값</th><th>응답</th></tr>
+</thead>
+<tbody>
+<tr><td><code>proxy_protocol_v2.client_to_server.header_placement=on_first_ack</code></td><td>400 <code>ValidationError</code>: Target group attribute key '...' is not recognized</td></tr>
+<tr><td>같은 키, 값 <code>on_first_ack_with_payload</code></td><td>위와 같은 오류</td></tr>
+<tr><td><code>proxy_protocol_v2.this_key_does_not_exist=on_first_ack</code> (지어낸 키)</td><td>위와 같은 오류</td></tr>
+<tr><td><code>slow_start.duration_seconds=30</code> (Application Load Balancer용 키)</td><td>400 <code>InvalidConfigurationRequest</code>: A target group with TCP protocol does not support the attribute</td></tr>
+<tr><td><code>proxy_protocol_v2.enabled=maybe</code> (잘못된 값)</td><td>400 <code>ValidationError</code>: The value ... must be 'true' or 'false'</td></tr>
+<tr><td><code>proxy_protocol_v2.enabled=true</code></td><td>200</td></tr>
+</tbody>
+</table></div>
+<p class="cap">서울 리전의 계정 하나에서 2026-12-15에 확인한 응답</p>
+<p>go-proxyproto의 README는 기본값이 <code>on_first_ack_with_payload</code>이고 <code>on_first_ack</code>로 바꾸려면 AWS Support에 문의해야 한다고 적고 있으며 출처는 밝히지 않았습니다. AWS가 요청을 받아 이 값을 적용해 주는지는 공개 자료로 확인하지 못했습니다. 이 키를 다루는 AWS re:Post 글은 자동 조회가 차단되어 내용을 확인하지 못했습니다.</p>
+</div></details>
+<details class="more"><summary><span>실행 결과: Envoy 설정 두 가지와 keepalive</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>설정</th><th>대기 시간별 결과</th><th>함께 확인한 것</th></tr>
+</thead>
+<tbody>
+<tr><td><code>continue_on_listener_filters_timeout: true</code></td><td>0초와 14초는 <code>200 OK</code>, 20초는 <code>400 Bad Request</code></td><td><a href="https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/listener/v3/listener.proto" target="_blank" rel="noopener">Envoy 문서</a>도 프록시 프로토콜 필터와 함께 사용하지 않도록 안내</td></tr>
+<tr><td><code>listener_filters_timeout: 0s</code></td><td>0초, 20초, 60초는 <code>200 OK</code>, 360초는 <code>connection reset</code></td><td>360초 대기한 연결은 클라이언트가 reset을 받은 지 8분 뒤에도 <code>downstream_pre_cx_active: 1</code>로 남음</td></tr>
+<tr><td><code>listener_filters_timeout: 30s</code></td><td>0초, 20초, 28초는 <code>200 OK</code>, 32초와 40초는 <code>connection reset</code></td><td>설정한 값이 그대로 한계가 됨</td></tr>
+<tr><td>keepalive 5초 간격, 측정용 TCP 서버</td><td>20초에 클라이언트 커널이 연결을 종료(<code>ETIMEDOUT</code>)</td><td>keepalive 패킷은 5초, 10초, 15초에 대상까지 전달</td></tr>
+<tr><td>keepalive 60초 간격, 제한 시간을 360초로 늘린 게이트웨이</td><td>248초에 클라이언트 커널이 연결을 종료하고 400초 뒤의 요청은 <code>broken pipe</code></td><td>Envoy의 제한 시간을 늘려도 같은 결과</td></tr>
+</tbody>
+</table></div>
+<p class="cap">설정마다 1회 실행. keepalive는 첫 패킷까지의 유휴 시간과 간격을 같은 값으로, 재시도 횟수를 3회로 설정</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><h2>3. 게이트웨이 설정만 바꾸는 리스너 필터 제한 시간 연장</h2><p class="lede">제한 시간을 360초로 늘리자 대기 340초까지의 첫 요청이 모두 성공했고 설정을 적용하는 동안 실패한 새 연결은 없었습니다.</p></header><div class="prose">
+<p>첫 번째 해결책은 PPv2 구성을 그대로 두고 Envoy가 헤더를 더 오래 기다리게 하는 것입니다. 게이트웨이의 해당 리스너에 리스너 필터 제한 시간을 설정하며 Istio에서는 EnvoyFilter(Envoy 설정에 값을 직접 덧붙이는 Istio 리소스)로 적용합니다. EnvoyFilter는 Envoy의 내부 설정 구조에 의존하므로 Istio 버전을 올릴 때 설정이 적용되는지 다시 확인해야 합니다. 값은 NLB 유휴 제한 시간보다 10초 긴 360초로 정했습니다.</p>
+<p>이 값이면 NLB가 유지하는 연결을 Envoy가 먼저 종료하지 않습니다. NLB가 유휴 제한 시간으로 정리한 연결의 소켓도 10초 뒤에는 Envoy에서 정리됩니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>확인한 것</th><th>결과</th></tr>
+</thead>
+<tbody>
+<tr><td>대기 0초에서 340초까지 8단계, 단계마다 3회</td><td>24회 모두 <code>200 OK</code></td></tr>
+<tr><td>대기 355초, 3회</td><td>3회 모두 <code>connection reset</code>. NLB 유휴 제한 시간을 넘긴 연결</td></tr>
+<tr><td>같은 시각의 수정하지 않은 리스너, 대기 16초, 20초, 30초</td><td>모두 <code>connection reset</code></td></tr>
+<tr><td>설정을 적용하는 동안 1초 간격으로 맺은 새 연결 40회</td><td>40회 모두 <code>200 OK</code></td></tr>
+<tr><td>설정을 되돌린 뒤 대기 16초</td><td><code>connection reset</code>. 증상이 다시 발생</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> 리스너 필터 제한 시간을 360초로 설정한 리스너(TCP 86번 포트)의 결과</p>
+<p>트레이드 오프는 요청을 보내지 않는 연결의 소켓이 Envoy에 남아 있는 시간입니다. 기본값에서는 15초 뒤에 정리되던 소켓이 최대 360초 동안 남으므로 연결만 맺고 요청을 보내지 않는 클라이언트가 많은 환경에서는 열린 소켓 수를 함께 확인해야 합니다. 테스트 도중에 확인했을 때 아직 요청을 보내지 않은 연결 10개가 리스너 필터 단계에서 대기하고 있었습니다.</p>
+<p>대기 355초 연결의 실패는 NLB 유휴 제한 시간에 따른 것이고 이 한계는 세 해결책에 공통입니다. <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/update-idle-timeout.html" target="_blank" rel="noopener">문서</a>에 따르면 TCP 리스너의 유휴 제한 시간은 60초에서 6,000초 사이로 변경할 수 있고 TLS 리스너는 기본값으로 고정입니다.</p>
+<details class="more"><summary><span>설정 파일: 리스너 필터 제한 시간을 설정한 EnvoyFilter</span></summary><div class="more-body prose">
+<p>게이트웨이의 포트 8085 리스너에 프록시 프로토콜 필터와 리스너 필터 제한 시간을 함께 설정한 EnvoyFilter입니다. 수정 전의 구성은 <code>listener_filters_timeout</code> 줄만 없는 같은 파일입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: ppgw-fix
+  namespace: nlbpp
+spec:
+  workloadSelector:
+    labels:
+      istio: ppgw
+  configPatches:
+    - applyTo: LISTENER
+      match: {context: GATEWAY, listener: {portNumber: 8085}}
+      patch:
+        operation: MERGE
+        value:
+          listener_filters_timeout: 360s
+          listener_filters:
+            - name: envoy.filters.listener.proxy_protocol
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol</code></pre></div>
+</div></details>
+<details class="more"><summary><span>명령과 출력: 적용 전 상태, 적용, 적용 후 상태</span></summary><div class="more-body prose">
+<p>Envoy가 실제로 사용하는 리스너 설정을 적용 전후에 조회했습니다. <code>listener_filters_timeout</code>이 <code>null</code>이면 기본값 15초가 적용됩니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 적용 전 (2026-12-15 14:38:46 UTC)
+$ kubectl -n nlbpp exec deploy/ppgw -c istio-proxy -- pilot-agent request GET \
+    'config_dump?resource=dynamic_listeners&amp;name_regex=0.0.0.0_8085' |
+    jq -c '.configs[].active_state.listener | {name, listener_filters_timeout, listener_filters: [.listener_filters[]?.name]}'
+{"name":"0.0.0.0_8085","listener_filters_timeout":null,"listener_filters":["envoy.filters.listener.proxy_protocol"]}
+
+# 적용 (14:38:58 UTC)
+$ kubectl apply -f k8s/fix-s1.yaml
+Warning: EnvoyFilter exposes internal implementation details that may change at any time. Prefer other APIs if possible, and exercise extreme caution, especially around upgrades.
+envoyfilter.networking.istio.io/ppgw-fix configured
+
+# 적용 후 (14:39:02 UTC), 같은 조회 명령
+{"name":"0.0.0.0_8085","listener_filters_timeout":"360s","listener_filters":["envoy.filters.listener.proxy_protocol"]}</code></pre></div>
+<p>적용하는 동안 1초 간격으로 새 연결을 맺어 요청을 보낸 기록입니다. NLB Node IP 두 개를 번갈아 사용했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ scripts/watch.sh s1-apply-watch 86 40
+$ scripts/watch-summary.py evidence/s1-apply-watch
+NLB node 1
+      0-38    s  14:38:49   20  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+NLB node 2
+      1-39    s  14:38:50   20  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+total 40 attempts, 40 with 200 OK, 0 failed</code></pre></div>
+</div></details>
+<details class="more"><summary><span>전체 결과: 대기 시간 9단계 3회와 Envoy 카운터</span></summary><div class="more-body prose">
+<p>대기 시간 9단계를 3회 동시에 실행한 결과입니다. 마지막 다섯 줄은 같은 시각에 실행한 keepalive 연결과 수정하지 않은 리스너(TCP 80번 포트)입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ scripts/fix-round.sh s1
+$ scripts/sweep-table.py s1
+wait     run 1              run 2              run 3              TCP peer seen by Envoy
+0 s      200 OK             200 OK             200 OK             NLB
+16 s     200 OK             200 OK             200 OK             NLB
+20 s     200 OK             200 OK             200 OK             NLB
+30 s     200 OK             200 OK             200 OK             NLB
+60 s     200 OK             200 OK             200 OK             NLB
+120 s    200 OK             200 OK             200 OK             NLB
+300 s    200 OK             200 OK             200 OK             NLB
+340 s    200 OK             200 OK             200 OK             NLB
+355 s    connection reset   connection reset   connection reset   -
+keepalive every 60 s, wait 400 s   wait 400 s  broken pipe (client kernel gave up at 248 s)
+unfixed listener 80                wait 0 s    200 OK
+unfixed listener 80                wait 16 s   connection reset
+unfixed listener 80                wait 20 s   connection reset
+unfixed listener 80                wait 30 s   connection reset</code></pre></div>
+<p>Envoy 카운터는 테스트 시작 전, 시작 200초 뒤, 종료 뒤에 조회했습니다. <code>downstream_pre_cx_active</code>는 리스너 필터 단계에서 대기 중인 소켓의 수입니다. 종료 뒤에 <code>downstream_pre_cx_timeout</code>이 3 증가했고 이 수는 NLB 유휴 제한 시간을 넘긴 355초 연결의 수와 같습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 시작 전
+listener.0.0.0.0_8085.downstream_pre_cx_active: 0
+listener.0.0.0.0_8085.downstream_pre_cx_timeout: 3
+# 시작 200초 뒤 (14:43:00 UTC)
+listener.0.0.0.0_8085.downstream_pre_cx_active: 10
+listener.0.0.0.0_8085.downstream_pre_cx_timeout: 3
+# 종료 뒤
+listener.0.0.0.0_8085.downstream_pre_cx_active: 0
+listener.0.0.0.0_8085.downstream_pre_cx_timeout: 6</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><h2>4. 헤더를 없애는 클라이언트 IP 보존과 전환 순서</h2><p class="lede">PPv2 대신 클라이언트 IP 보존을 사용하면 기다릴 헤더가 없어지지만 NLB와 Envoy를 바꾸는 순서에 따라 전환 중의 새 연결이 실패했습니다.</p></header><div class="prose">
+<p>두 번째 해결책은 헤더를 없애는 방법입니다. 클라이언트 IP 보존(Client IP preservation)은 NLB가 대상에 보내는 패킷의 출발지 주소를 클라이언트의 주소 그대로 두는 대상 그룹 속성입니다. 게이트웨이가 TCP 연결의 상대 주소에서 클라이언트 IP를 얻으므로 PPv2가 필요 없고 기다릴 헤더도 없습니다. 대상 그룹에서 PPv2를 비활성화하고 클라이언트 IP 보존을 활성화한 뒤 게이트웨이의 프록시 프로토콜 필터를 제거했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>확인한 것</th><th>결과</th></tr>
+</thead>
+<tbody>
+<tr><td>대기 시간 9단계, 단계마다 3회</td><td>NLB 유휴 제한 시간 안의 24회는 모두 <code>200 OK</code>. Envoy 쪽 TCP 연결의 상대 주소는 클라이언트 Pod IP</td></tr>
+<tr><td>TCP keepalive 60초 간격, 400초 대기</td><td><code>200 OK</code></td></tr>
+<tr><td>게이트웨이와 같은 노드의 Pod에서 접속 6회</td><td>적용 전에는 6회 성공, 적용 후에는 6회 모두 연결 시간 초과</td></tr>
+<tr><td>대상 그룹을 먼저 바꾸고 Envoy의 필터를 나중에 제거</td><td>두 설정이 다른 동안 새 연결 46회가 <code>connection reset</code></td></tr>
+<tr><td>Envoy가 헤더 유무를 모두 수락하게 한 뒤 같은 전환</td><td>새 연결 260회 모두 <code>200 OK</code></td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 4.</b> PPv2를 비활성화하고 클라이언트 IP 보존을 활성화한 리스너(TCP 86번 포트)의 결과. 전환은 1초 간격의 새 연결로 관찰</p>
+<p>대기 시간별 결과는 첫 번째 해결책과 같았고 NLB 유휴 제한 시간을 넘긴 연결만 실패했습니다. keepalive의 결과는 달라졌습니다. NLB가 응답을 전달하지 않는 구간이 없어져 keepalive 응답이 클라이언트에 돌아왔고 유휴 제한 시간보다 긴 400초를 대기한 연결도 성공했습니다.</p>
+<p>전환 순서에 따라 결과가 달라졌습니다. 대상 그룹 속성은 API가 응답한 뒤 38초에서 71초 사이에 NLB 노드마다 다른 시각에 반영됐습니다. 대상 그룹을 먼저 바꾸고 Envoy의 필터를 나중에 제거하자 NLB는 헤더를 보내지 않는데 Envoy는 헤더를 요구하는 구간이 생겼고 그동안의 새 연결이 모두 실패했습니다. 되돌릴 때 같은 순서를 사용하자 이번에는 헤더가 HTTP 요청으로 해석되어 새 연결 66회가 <code>400 Bad Request</code>였습니다.</p>
+<p>Envoy가 헤더가 있는 연결과 없는 연결을 모두 수락하게 한 뒤 전환하자 실패가 없었습니다. 프록시 프로토콜 필터의 <code>allow_requests_without_proxy_protocol</code>을 먼저 활성화하고 대상 그룹을 바꾼 다음 반영된 것을 확인하고 필터를 제거하는 순서입니다. <a href="https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/listener/proxy_protocol/v3/proxy_protocol.proto" target="_blank" rel="noopener">Envoy 문서</a>는 이 설정이 규격에 어긋나므로 리스너로 들어오는 트래픽을 모두 신뢰할 수 있을 때에만 활성화하도록 안내합니다. 그래서 전환하는 동안에만 사용했습니다.</p>
+<p>게이트웨이와 같은 노드에 있는 Pod는 이 NLB로 접속하지 못했습니다. 패킷을 캡처하자 게이트웨이의 응답이 NLB를 거치지 않고 같은 노드의 클라이언트 Pod로 직접 갔고 클라이언트는 자신이 접속한 NLB 주소가 아닌 곳에서 온 응답을 초기화 패킷으로 거부했습니다. <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/edit-target-group-attributes.html" target="_blank" rel="noopener">AWS 문서</a>는 대상이 자신이 등록된 NLB로 접속하는 구성(hairpinning)을 클라이언트 IP 보존에서 지원하지 않는다고 안내하고 EKS에서는 같은 노드의 다른 Pod도 같은 결과였습니다. 클러스터 안의 워크로드가 이 NLB 주소로 게이트웨이를 호출한다면 이 방법은 맞지 않습니다.</p>
+<p>적용할 수 있는 구성에도 조건이 있습니다. 같은 문서에 따르면 대상은 NLB와 같은 VPC나 같은 리전의 피어링된 VPC에 위치해야 하고 Transit Gateway를 거쳐 대상에 도달하는 구성은 지원되지 않습니다. AWS PrivateLink로 들어온 트래픽에는 클라이언트 IP 보존이 적용되지 않아 출발지 주소가 NLB의 주소로 남습니다.</p>
+<details class="more"><summary><span>명령과 출력: 대상 그룹 속성 변경과 Envoy 필터 제거</span></summary><div class="more-body prose">
+<p>변경 전후에 Envoy 리스너의 필터, 대상 그룹 속성, NLB 리스너의 프로토콜을 조회했습니다. 조회 명령은 첫 블록에만 적었습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 적용 전 (2026-12-15 14:49:04 UTC)
+$ kubectl -n nlbpp exec deploy/ppgw -c istio-proxy -- pilot-agent request GET \
+    'config_dump?resource=dynamic_listeners&amp;name_regex=0.0.0.0_8085' |
+    jq -c '.configs[].active_state.listener | {name, listener_filters_timeout, listener_filters: [.listener_filters[]? | {name, allow_without_header: .typed_config.allow_requests_without_proxy_protocol}]}'
+{"name":"0.0.0.0_8085","listener_filters_timeout":null,"listener_filters":[{"name":"envoy.filters.listener.proxy_protocol","allow_without_header":null}]}
+$ aws elbv2 describe-target-group-attributes --target-group-arn &lt;target-group-arn&gt; \
+    --query "Attributes[?Key=='proxy_protocol_v2.enabled'||Key=='preserve_client_ip.enabled'].[Key,Value]" --output text
+proxy_protocol_v2.enabled	true
+preserve_client_ip.enabled	false
+$ aws elbv2 describe-listeners --listener-arns &lt;listener-arn&gt; \
+    --query 'Listeners[0].[Port,Protocol,SslPolicy]' --output text
+86	TCP	None
+
+# 대상 그룹 속성 변경 (14:49:46 UTC)
+$ aws elbv2 modify-target-group-attributes --target-group-arn &lt;target-group-arn&gt; \
+    --attributes Key=proxy_protocol_v2.enabled,Value=false Key=preserve_client_ip.enabled,Value=true \
+    --query "Attributes[?Key=='proxy_protocol_v2.enabled'||Key=='preserve_client_ip.enabled'].[Key,Value]" --output text
+proxy_protocol_v2.enabled	false
+preserve_client_ip.enabled	true
+
+# Envoy의 프록시 프로토콜 필터 제거 (14:51:36 UTC)
+$ kubectl -n nlbpp delete envoyfilter ppgw-fix
+envoyfilter.networking.istio.io "ppgw-fix" deleted from nlbpp namespace
+
+# 적용 후 (14:53:29 UTC), 같은 조회 명령 세 개
+{"name":"0.0.0.0_8085","listener_filters_timeout":null,"listener_filters":[]}
+proxy_protocol_v2.enabled	false
+preserve_client_ip.enabled	true
+86	TCP	None</code></pre></div>
+</div></details>
+<details class="more"><summary><span>전환 기록: 순서에 따른 1초 간격 새 연결의 결과</span></summary><div class="more-body prose">
+<p>설정을 바꾸는 동안 1초 간격으로 새 연결을 맺어 요청을 보낸 기록입니다. 결과가 같은 구간을 NLB Node IP별로 묶었고 마지막 열은 Envoy 쪽 TCP 연결의 상대 주소가 NLB인지 클라이언트인지를 나타냅니다. 첫 번째는 대상 그룹을 먼저 바꾸고 110초 뒤에 Envoy의 필터를 제거한 경우입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ scripts/fix-switch.sh s2-switch-a 240 20:s2-tg 130:s2-envoy
+$ scripts/watch-summary.py evidence/s2-switch-a
+change s2-tg          14:49:46  (+18 s)
+change s2-envoy       14:51:36  (+128 s)
+NLB node 1
+      0-58    s  14:49:28   30  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     60-62    s  14:50:28    2  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+     64-64    s  14:50:32    1  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     66-82    s  14:50:34    9  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+     84-128   s  14:50:52   23  connection reset                   TCP peer seen by Envoy: -
+    130-238   s  14:51:38   55  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+NLB node 2
+      1-81    s  14:49:29   41  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     83-127   s  14:50:51   23  connection reset                   TCP peer seen by Envoy: -
+    129-239   s  14:51:37   56  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+total 240 attempts, 194 with 200 OK, 46 failed</code></pre></div>
+<p>실패한 46회는 Envoy 카운터 <code>proxy_proto.not_found_disallowed</code>의 증가분 46과 같습니다. 클라이언트 IP 보존이 PPv2 비활성화보다 먼저 반영된 구간(NLB node 1의 60초에서 82초)에서는 헤더가 계속 왔으므로 요청이 성공했습니다.</p>
+<p>두 번째는 Envoy가 헤더 유무를 모두 수락하게 한 뒤 같은 전환을 한 경우입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ scripts/fix-switch.sh s2-switch-b 260 20:s2-both 50:s2-tg 190:s2-envoy
+$ scripts/watch-summary.py evidence/s2-switch-b
+change s2-both        15:05:02  (+19 s)
+change s2-tg          15:05:31  (+48 s)
+change s2-envoy       15:07:51  (+188 s)
+NLB node 1
+      0-104   s  15:04:42   53  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+    106-258   s  15:06:28   77  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+NLB node 2
+      1-85    s  15:04:43   43  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     87-89    s  15:06:09    2  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+     91-99    s  15:06:13    5  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+    101-259   s  15:06:23   80  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+total 260 attempts, 260 with 200 OK, 0 failed</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>전환</th><th>순서</th><th>새 연결의 결과</th></tr>
+</thead>
+<tbody>
+<tr><td>적용</td><td>대상 그룹, 110초 뒤 Envoy 필터 제거</td><td>240회 가운데 46회 <code>connection reset</code></td></tr>
+<tr><td>복구</td><td>대상 그룹, 120초 뒤 Envoy 필터 추가</td><td>210회 가운데 66회 <code>400 Bad Request</code></td></tr>
+<tr><td>적용</td><td>Envoy가 모두 수락, 대상 그룹, Envoy 필터 제거</td><td>260회 모두 <code>200 OK</code></td></tr>
+<tr><td>복구</td><td>Envoy가 모두 수락, 대상 그룹, Envoy 필터를 원래 설정으로</td><td>260회 모두 <code>200 OK</code></td></tr>
+</tbody>
+</table></div>
+<p class="cap">전환 순서 네 가지의 결과. 순서마다 1회 실행. 실패한 횟수는 두 번째 단계를 실행한 시각에 따라 달라짐</p>
+</div></details>
+<details class="more"><summary><span>설정 파일: 전환하는 동안에만 사용한 EnvoyFilter</span></summary><div class="more-body prose">
+<p>프록시 프로토콜 필터가 헤더가 없는 연결도 수락하게 한 설정입니다. 헤더가 없는 연결에서는 TCP 연결의 상대 주소가 클라이언트 주소로 사용됩니다. 전환하는 동안 Envoy는 헤더 없이 수락한 연결을 <code>proxy_proto.not_found_allowed</code> 카운터로 셉니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: ppgw-fix
+  namespace: nlbpp
+spec:
+  workloadSelector:
+    labels:
+      istio: ppgw
+  configPatches:
+    - applyTo: LISTENER
+      match: {context: GATEWAY, listener: {portNumber: 8085}}
+      patch:
+        operation: MERGE
+        value:
+          listener_filters:
+            - name: envoy.filters.listener.proxy_protocol
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol
+                allow_requests_without_proxy_protocol: true</code></pre></div>
+</div></details>
+<details class="more"><summary><span>전체 결과: 대기 시간 9단계 3회와 keepalive</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ scripts/fix-round.sh s2
+$ scripts/sweep-table.py s2
+wait     run 1              run 2              run 3              TCP peer seen by Envoy
+0 s      200 OK             200 OK             200 OK             client
+16 s     200 OK             200 OK             200 OK             client
+20 s     200 OK             200 OK             200 OK             client
+30 s     200 OK             200 OK             200 OK             client
+60 s     200 OK             200 OK             200 OK             client
+120 s    200 OK             200 OK             200 OK             client
+300 s    200 OK             200 OK             200 OK             client
+340 s    200 OK             200 OK             200 OK             client
+355 s    connection reset   connection reset   connection reset   -
+keepalive every 60 s, wait 400 s   wait 400 s  200 OK
+unfixed listener 80                wait 0 s    200 OK
+unfixed listener 80                wait 16 s   connection reset
+unfixed listener 80                wait 20 s   connection reset
+unfixed listener 80                wait 30 s   connection reset</code></pre></div>
+<p>테스트하는 동안 포트 8085의 <code>downstream_pre_cx_timeout</code>과 <code>downstream_pre_cx_active</code>는 변하지 않았습니다. 리스너 필터가 없어 대기하는 소켓도 없습니다. <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/network-load-balancers.html" target="_blank" rel="noopener">문서</a>에 따르면 클라이언트나 대상이 보낸 TCP keepalive 패킷은 NLB의 유휴 제한 시간을 다시 시작합니다.</p>
+</div></details>
+<details class="more"><summary><span>패킷 요약: 게이트웨이와 같은 노드의 Pod에서 접속한 연결</span></summary><div class="more-body prose">
+<p>클라이언트 IP 보존을 활성화한 상태에서 게이트웨이와 같은 노드의 Pod가 NLB의 86번 포트로 접속할 때 두 Pod에서 캡처한 패킷입니다. 같은 세 패킷이 SYN 재전송마다 다섯 번 반복됐고 클라이언트는 5초 뒤에 연결 시간 초과로 끝났습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>캡처 위치</th><th>방향</th><th>패킷</th></tr>
+</thead>
+<tbody>
+<tr><td>클라이언트 Pod</td><td>클라이언트 Pod에서 NLB의 86번 포트</td><td>SYN</td></tr>
+<tr><td>게이트웨이 Pod</td><td>클라이언트 Pod에서 게이트웨이의 8085번 포트</td><td>SYN. 출발지 주소가 클라이언트 Pod IP</td></tr>
+<tr><td>게이트웨이 Pod</td><td>게이트웨이의 8085번 포트에서 클라이언트 Pod</td><td>SYN-ACK. NLB를 거치지 않고 노드 안에서 전달</td></tr>
+<tr><td>클라이언트 Pod</td><td>게이트웨이의 8085번 포트에서 클라이언트 Pod</td><td>SYN-ACK. 접속한 NLB 주소가 아닌 곳에서 온 응답</td></tr>
+<tr><td>클라이언트 Pod</td><td>클라이언트 Pod에서 게이트웨이의 8085번 포트</td><td>RST</td></tr>
+</tbody>
+</table></div>
+<p class="cap">2026-12-15 14:54:05 UTC의 연결 1건. 적용 전에는 같은 Pod에서 6회 모두 <code>200 OK</code></p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><h2>5. TLS handshake 뒤에 대상 연결을 여는 TLS 리스너</h2><p class="lede">리스너를 TLS로 바꾸자 NLB가 TLS handshake 뒤에 대상 연결을 열고 헤더를 바로 보내 게이트웨이를 바꾸지 않아도 요청이 성공했습니다.</p></header><div class="prose">
+<p>세 번째 해결책은 리스너의 프로토콜을 TCP에서 TLS로 바꾸는 방법입니다. 헤더가 도착하는 시각을 측정했을 때 확인한 것처럼 TLS 리스너의 NLB는 클라이언트와 TLS handshake(암호화 연결을 맺는 절차)를 마친 뒤에 대상 연결을 열고 그 직후에 헤더를 보냅니다. 대상 그룹의 PPv2 속성과 게이트웨이의 설정은 그대로 두고 리스너에 AWS Certificate Manager(이하 ACM) 인증서와 보안 정책만 지정했습니다. NLB가 TLS를 종료하므로 대상 그룹 프로토콜이 TCP인 이 구성에서 NLB와 게이트웨이 사이는 평문입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>확인한 것</th><th>결과</th></tr>
+</thead>
+<tbody>
+<tr><td>대기 시간 9단계, 단계마다 3회</td><td>NLB 유휴 제한 시간 안의 24회는 모두 <code>200 OK</code>. 게이트웨이는 PPv2 헤더에서 클라이언트 IP를 확인</td></tr>
+<tr><td>TCP 연결을 맺고 20초, 60초, 120초 뒤에 TLS handshake를 시작</td><td>3회 모두 <code>200 OK</code></td></tr>
+<tr><td>TCP keepalive 60초 간격, 400초 대기</td><td><code>200 OK</code></td></tr>
+<tr><td>게이트웨이와 같은 노드의 Pod에서 접속 6회</td><td>6회 모두 <code>200 OK</code></td></tr>
+<tr><td>사용 중인 리스너의 프로토콜을 TLS로 변경</td><td>평문으로 접속하는 클라이언트는 변경이 반영된 뒤 모두 실패, TLS로 접속하는 클라이언트는 반영되기 전까지 모두 실패</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 5.</b> 프로토콜을 TLS로 바꾼 리스너(TLS 86번 포트)의 결과. 대상 그룹과 게이트웨이의 설정은 변경하지 않음</p>
+<p>TLS handshake를 늦게 시작한 연결도 성공했습니다. 클라이언트가 TCP 연결만 맺고 handshake를 시작하지 않은 동안에는 NLB가 대상 연결을 열지 않으므로 Envoy가 헤더를 기다리는 연결이 생기지 않습니다. 클라이언트 IP 보존과 달리 같은 노드의 Pod도 접속했고 keepalive를 사용한 연결은 유휴 제한 시간보다 긴 대기에서도 성공했습니다.</p>
+<p>이 방법은 클라이언트가 TLS로 접속해야 합니다. 사용 중인 리스너의 프로토콜을 바꾸면 평문 클라이언트와 TLS 클라이언트 가운데 한쪽은 반드시 실패하므로 설정 전환만으로 끝나는 앞의 두 해결책과 절차가 다릅니다. 이 테스트 환경처럼 같은 NLB에 TLS 리스너를 다른 포트로 추가하고 클라이언트를 옮긴 다음 TCP 리스너를 제거하는 순서를 권고합니다.</p>
+<p>TLS 리스너의 유휴 제한 시간은 변경되지 않습니다. <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/network-load-balancers.html" target="_blank" rel="noopener">문서</a>에 따르면 TLS 리스너의 유휴 제한 시간은 고정이고 TCP 리스너처럼 늘리는 설정이 없습니다. 같은 문서는 TLS 리스너가 클라이언트나 대상에서 TCP keepalive 패킷을 받으면 NLB가 양쪽 연결에 20초마다 keepalive 패킷을 보낸다고 설명합니다.</p>
+<details class="more"><summary><span>명령과 출력: 리스너 프로토콜 변경, 변경 전후 상태, 복구</span></summary><div class="more-body prose">
+<p>리스너의 프로토콜만 바꿨고 Envoy 리스너의 필터와 대상 그룹 속성은 변경 전후가 같습니다. 복구한 뒤에는 대기 16초 연결이 다시 <code>connection reset</code>으로 끝나 원래 구성으로 돌아온 것을 확인했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 변경 전 (2026-12-15 15:13:39 UTC)
+$ kubectl -n nlbpp exec deploy/ppgw -c istio-proxy -- pilot-agent request GET \
+    'config_dump?resource=dynamic_listeners&amp;name_regex=0.0.0.0_8085' |
+    jq -c '.configs[].active_state.listener | {name, listener_filters_timeout, listener_filters: [.listener_filters[]? | {name, allow_without_header: .typed_config.allow_requests_without_proxy_protocol}]}'
+{"name":"0.0.0.0_8085","listener_filters_timeout":null,"listener_filters":[{"name":"envoy.filters.listener.proxy_protocol","allow_without_header":null}]}
+$ aws elbv2 describe-target-group-attributes --target-group-arn &lt;target-group-arn&gt; \
+    --query "Attributes[?Key=='proxy_protocol_v2.enabled'||Key=='preserve_client_ip.enabled'].[Key,Value]" --output text
+proxy_protocol_v2.enabled	true
+preserve_client_ip.enabled	false
+$ aws elbv2 describe-listeners --listener-arns &lt;listener-arn&gt; \
+    --query 'Listeners[0].[Port,Protocol,SslPolicy]' --output text
+86	TCP	None
+
+# 리스너의 프로토콜을 TLS로 변경 (15:14:02 UTC)
+$ aws elbv2 modify-listener --listener-arn &lt;listener-arn&gt; --protocol TLS \
+    --certificates CertificateArn=&lt;certificate-arn&gt; --ssl-policy ELBSecurityPolicy-TLS13-1-2-2021-06 \
+    --query 'Listeners[0].[Port,Protocol,SslPolicy]' --output text
+86	TLS	ELBSecurityPolicy-TLS13-1-2-2021-06
+
+# 변경 후 (15:16:14 UTC), 같은 조회 명령 세 개
+{"name":"0.0.0.0_8085","listener_filters_timeout":null,"listener_filters":[{"name":"envoy.filters.listener.proxy_protocol","allow_without_header":null}]}
+proxy_protocol_v2.enabled	true
+preserve_client_ip.enabled	false
+86	TLS	ELBSecurityPolicy-TLS13-1-2-2021-06
+
+# TCP로 복구 (15:23:44 UTC)
+$ aws elbv2 modify-listener --listener-arn &lt;listener-arn&gt; --protocol TCP \
+    --query 'Listeners[0].[Port,Protocol,SslPolicy]' --output text
+86	TCP	None
+
+# 복구 후 (15:25:26 UTC), 같은 조회 명령 세 개와 대기 0초, 16초 확인
+{"name":"0.0.0.0_8085","listener_filters_timeout":null,"listener_filters":[{"name":"envoy.filters.listener.proxy_protocol","allow_without_header":null}]}
+proxy_protocol_v2.enabled	true
+preserve_client_ip.enabled	false
+86	TCP	None
+$ scripts/run.sh s9-final-check gw-fix 0,16
+$ grep -v '^#' evidence/s9-final-check/client.jsonl | jq -c '{wait_s, result, status}'
+{"wait_s":0.0,"result":"ok","status":"HTTP/1.1 200 OK"}
+{"wait_s":16.0,"result":"connection reset","status":null}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>전환 기록: 프로토콜을 바꾸는 동안의 평문 클라이언트와 TLS 클라이언트</span></summary><div class="more-body prose">
+<p>리스너의 프로토콜을 바꾸는 동안 평문 클라이언트와 TLS 클라이언트가 같은 시각에 1초 간격으로 새 연결을 맺은 기록입니다. 변경은 45초 뒤에 첫 NLB 노드에 반영되기 시작해 84초 뒤에 두 노드 모두 끝났고 그 사이에는 같은 노드에서도 두 결과가 번갈아 나왔습니다. <code>WRONG_VERSION_NUMBER</code>는 TLS 클라이언트가 TLS가 아닌 응답을 받았을 때 TLS 라이브러리가 내는 오류입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 평문 클라이언트, 1초 간격의 새 연결. 시간 초과가 나면 다음 연결이 늦어져 횟수가 줄어듦
+$ scripts/fix-switch.sh s3-switch 150 20:s3
+$ scripts/watch-summary.py evidence/s3-switch
+change s3             15:14:02  (+19 s)
+NLB node 1
+      0-72    s  15:13:42   37  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     76-76    s  15:14:58    1  connection reset                   TCP peer seen by Envoy: -
+     80-84    s  15:15:02    2  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     88-88    s  15:15:10    1  timeout                            TCP peer seen by Envoy: -
+     94-98    s  15:15:16    2  connection reset                   TCP peer seen by Envoy: -
+    102-144   s  15:15:24    8  timeout                            TCP peer seen by Envoy: -
+NLB node 2
+      1-65    s  15:13:43   33  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     67-71    s  15:14:49    3  connection reset                   TCP peer seen by Envoy: -
+     73-147   s  15:14:55   15  timeout                            TCP peer seen by Envoy: -
+total 102 attempts, 72 with 200 OK, 30 failed
+
+# TLS 클라이언트, 같은 시각
+$ scripts/watch.sh s3-switch-tls 86 150 --tls
+$ scripts/watch-summary.py evidence/s3-switch-tls
+NLB node 1
+      0-80    s  15:13:42   40  tls error: WRONG_VERSION_NUMBER    TCP peer seen by Envoy: -
+     82-82    s  15:15:04    1  connection reset                   TCP peer seen by Envoy: -
+     84-84    s  15:15:06    1  tls error: WRONG_VERSION_NUMBER    TCP peer seen by Envoy: -
+     86-92    s  15:15:08    4  connection reset                   TCP peer seen by Envoy: -
+     94-94    s  15:15:16    1  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     96-100   s  15:15:18    3  connection reset                   TCP peer seen by Envoy: -
+    102-102   s  15:15:24    1  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+    104-104   s  15:15:26    1  connection reset                   TCP peer seen by Envoy: -
+    106-148   s  15:15:28   22  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+NLB node 2
+      1-63    s  15:13:43   32  tls error: WRONG_VERSION_NUMBER    TCP peer seen by Envoy: -
+     65-65    s  15:14:47    1  timeout                            TCP peer seen by Envoy: -
+     69-69    s  15:14:51    1  connection reset                   TCP peer seen by Envoy: -
+     71-73    s  15:14:53    2  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     75-75    s  15:14:57    1  connection reset                   TCP peer seen by Envoy: -
+     77-149   s  15:14:59   37  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+total 148 attempts, 63 with 200 OK, 85 failed</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>변경</th><th>클라이언트</th><th>새 연결의 결과</th></tr>
+</thead>
+<tbody>
+<tr><td>TCP에서 TLS</td><td>평문</td><td>102회 가운데 30회 실패. 변경이 반영된 뒤 <code>connection reset</code>이나 시간 초과</td></tr>
+<tr><td>TCP에서 TLS</td><td>TLS</td><td>148회 가운데 85회 실패. 변경이 반영되기 전에는 <code>WRONG_VERSION_NUMBER</code></td></tr>
+<tr><td>TLS에서 TCP</td><td>평문</td><td>62회 가운데 28회 실패. 변경이 반영되기 전에는 시간 초과</td></tr>
+<tr><td>TLS에서 TCP</td><td>TLS</td><td>100회 가운데 43회 실패. 변경 24초 뒤부터 시간 초과, 반영이 끝난 뒤에는 <code>WRONG_VERSION_NUMBER</code></td></tr>
+</tbody>
+</table></div>
+<p class="cap">프로토콜 변경 두 방향의 결과. 방향마다 1회 실행. TCP로 되돌린 변경은 24초 뒤에 반영되기 시작해 68초 뒤에 끝남</p>
+</div></details>
+<details class="more"><summary><span>전체 결과: 대기 시간 9단계 3회, keepalive, 늦은 TLS handshake</span></summary><div class="more-body prose">
+<p>TLS 클라이언트로 대기 시간 9단계를 3회 동시에 실행한 결과입니다. 클라이언트는 인증서의 체인과 이름을 검증했습니다. Envoy 쪽 TCP 연결의 상대 주소는 NLB이고 클라이언트 IP는 PPv2 헤더에서 얻었습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ scripts/fix-round.sh s3 --tls
+$ scripts/sweep-table.py s3
+wait     run 1              run 2              run 3              TCP peer seen by Envoy
+0 s      200 OK             200 OK             200 OK             NLB
+16 s     200 OK             200 OK             200 OK             NLB
+20 s     200 OK             200 OK             200 OK             NLB
+30 s     200 OK             200 OK             200 OK             NLB
+60 s     200 OK             200 OK             200 OK             NLB
+120 s    200 OK             200 OK             200 OK             NLB
+300 s    200 OK             200 OK             200 OK             NLB
+340 s    200 OK             200 OK             200 OK             NLB
+355 s    connection reset   connection reset   connection reset   -
+keepalive every 60 s, wait 400 s   wait 400 s  200 OK
+unfixed listener 80                wait 0 s    200 OK
+unfixed listener 80                wait 16 s   connection reset
+unfixed listener 80                wait 20 s   connection reset
+unfixed listener 80                wait 30 s   connection reset
+
+# TCP 연결을 맺고 20초, 60초, 120초 뒤에 TLS handshake를 시작한 연결 (tls_done_ms는 handshake가 끝난 시각)
+$ for w in 20 60 120; do scripts/run.sh s3-latehs-$w gw-fix 0 --tls --tls-wait $w; done
+$ grep -hv '^#' evidence/s3-latehs-*/client.jsonl | jq -c '{tag, tls_done_ms, sent_ms, status}'
+{"tag":"s3-latehs-120-w0","tls_done_ms":120114.6,"sent_ms":120114.7,"status":"HTTP/1.1 200 OK"}
+{"tag":"s3-latehs-20-w0","tls_done_ms":20036.8,"sent_ms":20036.8,"status":"HTTP/1.1 200 OK"}
+{"tag":"s3-latehs-60-w0","tls_done_ms":60078.3,"sent_ms":60078.4,"status":"HTTP/1.1 200 OK"}</code></pre></div>
+<p>Envoy 카운터는 테스트 시작 전, 시작 200초 뒤, 종료 뒤에 조회했습니다. 대기 중인 연결 10개는 헤더를 이미 받아 수락된 연결(<code>downstream_cx_active</code>)로 집계됐고 리스너 필터 단계에서 대기하는 소켓(<code>downstream_pre_cx_active</code>)은 없었습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 시작 전 (15:16:16 UTC)
+listener.0.0.0.0_8085.downstream_cx_active: 0
+listener.0.0.0.0_8085.downstream_pre_cx_active: 0
+listener.0.0.0.0_8085.downstream_pre_cx_timeout: 7
+# 시작 200초 뒤 (15:19:37 UTC)
+listener.0.0.0.0_8085.downstream_cx_active: 10
+listener.0.0.0.0_8085.downstream_pre_cx_active: 0
+listener.0.0.0.0_8085.downstream_pre_cx_timeout: 7
+# 종료 뒤 (15:23:23 UTC)
+listener.0.0.0.0_8085.downstream_cx_active: 3
+listener.0.0.0.0_8085.downstream_pre_cx_active: 0
+listener.0.0.0.0_8085.downstream_pre_cx_timeout: 7</code></pre></div>
+<p>종료 뒤의 <code>downstream_cx_active: 3</code>은 NLB 유휴 제한 시간을 넘긴 355초 연결 3개입니다. 클라이언트는 <code>connection reset</code>을 받았지만 Envoy에는 종료가 전달되지 않아 4분 뒤에 다시 조회했을 때도 3이었습니다. 클라이언트 IP 보존을 테스트한 뒤에도 같은 값이 남았고 리스너 필터 제한 시간을 360초로 설정한 테스트에서는 Envoy가 이 소켓을 제한 시간으로 정리했습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s7"><header class="sec-head"><h2>6. 구성 조건에 따른 해결책 선택과 먼저 확인할 곳</h2><p class="lede">세 해결책은 바꾸는 구성 요소가 서로 달라 클라이언트, NLB, 게이트웨이 가운데 바꿀 수 있는 것에 따라 선택합니다.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="nlb-proxy-protocol-v2-header-timing-envoy-timeout-assets/fig03-fix-positions.png" alt="해결책 세 가지가 바꾸는 구성 요소. 기본 구성에서는 NLB의 TCP 리스너가 PPv2 헤더를 클라이언트의 첫 데이터와 함께 보내고 게이트웨이는 헤더를 15초 기다린 뒤 연결을 종료한다. 해결책 1은 게이트웨이의 리스너 필터 제한 시간만 360초로 바꾸고 헤더 시점은 그대로다. 해결책 2는 NLB 대상 그룹에서 PPv2를 비활성화하고 클라이언트 IP 보존을 활성화하며 게이트웨이의 프록시 프로토콜 필터를 제거해 헤더가 없어진다. 해결책 3은 클라이언트가 TLS로 접속하고 NLB 리스너를 TLS로 바꿔 헤더가 대상 연결 직후에 도착하며 게이트웨이는 바꾸지 않는다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 3.</b> 해결책 세 가지가 바꾸는 구성 요소와 헤더가 도착하는 시점, 남는 제약</figcaption></figure>
+<p>세 해결책은 모두 NLB 유휴 제한 시간 안의 대기에서 첫 요청이 성공했으므로 결과만으로는 우열이 없습니다. 해결책마다 바꾸는 구성 요소와 적용한 뒤에 남는 제약이 다릅니다. 아래 표는 테스트에서 확인한 제약을 구성 조건별로 정리한 것입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구성 조건</th><th>맞는 해결책</th><th>적용하기 전에 확인할 것</th></tr>
+</thead>
+<tbody>
+<tr><td>클라이언트와 NLB는 그대로 두고 게이트웨이 설정만 바꿀 수 있다</td><td>리스너 필터 제한 시간 연장</td><td>요청을 보내지 않는 연결 수만큼 Envoy에 남는 소켓, Istio 버전을 올릴 때의 EnvoyFilter</td></tr>
+<tr><td>클라이언트가 클러스터 밖에만 있고 PPv2를 클라이언트 IP 확인에만 사용한다</td><td>클라이언트 IP 보존</td><td>전환 순서, 대상이 NLB와 같은 VPC에 있는지, PrivateLink나 Transit Gateway 경로가 있는지</td></tr>
+<tr><td>클러스터 안의 워크로드가 NLB 주소로 게이트웨이를 호출한다</td><td>리스너 필터 제한 시간 연장이나 TLS 리스너</td><td>클라이언트 IP 보존에서는 게이트웨이와 같은 노드의 Pod가 접속하지 못함</td></tr>
+<tr><td>클라이언트가 TLS로 접속할 수 있다</td><td>TLS 리스너</td><td>인증서, 클라이언트를 TLS 리스너로 옮기는 순서, 변경되지 않는 유휴 제한 시간</td></tr>
+<tr><td>첫 요청까지의 대기가 NLB 유휴 제한 시간보다 길다</td><td>클라이언트 IP 보존과 클라이언트의 TCP keepalive</td><td>PPv2를 사용하는 TCP 리스너에서는 keepalive 응답이 클라이언트에 돌아오지 않음</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 6.</b> 구성 조건별로 맞는 해결책과 적용하기 전에 확인할 것</p>
+<p>해결책을 적용하기 전까지는 클라이언트 쪽에서 증상을 줄입니다. 연결을 맺은 직후에 첫 요청을 보내거나 미리 맺어 둔 연결을 Envoy의 리스너 필터 제한 시간보다 오래 두지 않게 합니다. 클라이언트는 종료를 미리 알지 못하므로 다시 보내도 결과가 같은 요청은 <code>connection reset</code>을 받았을 때 새 연결로 재시도하게 합니다.</p>
+<p>같은 증상을 의심한다면 Envoy 리스너의 <code>downstream_pre_cx_timeout</code> 카운터부터 확인하는 것을 권고합니다. 이 카운터는 헤더를 받지 못해 종료한 연결마다 1씩 증가했습니다. 카운터가 증가하고 있으면 대상 그룹의 PPv2 속성과 클라이언트가 연결한 뒤 첫 요청을 보내기까지의 시간을 확인합니다.</p>
+<p>헤더 전달 시점을 바꾼다고 알려진 <code>header_placement</code> 속성은 API가 인식하지 않아 적용된 상태를 테스트하지 못했습니다. AWS가 요청을 받아 적용해 주는지도 공개 자료에서 찾지 못했습니다. NLB의 TCP 유휴 제한 시간과 Envoy의 제한 시간을 함께 늘리는 구성도 테스트하지 않았습니다. <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/update-idle-timeout.html" target="_blank" rel="noopener">문서</a>는 유휴 제한 시간을 기본값보다 길게 설정할 때 대상 네트워크 인터페이스의 연결 추적 제한 시간도 그 값 이상인지 확인하도록 안내합니다.</p>
+<details class="more"><summary><span>확인 명령: Envoy 카운터와 대상 그룹 속성</span></summary><div class="more-body prose">
+<p>게이트웨이 Pod의 Envoy에서 리스너별 카운터를 조회하고 NLB 대상 그룹의 두 속성을 조회하는 명령입니다. 출력은 수정하지 않은 리스너(TCP 80번 포트, Envoy 포트 8080)와 그 대상 그룹의 값이고 카운터 12는 이 글의 테스트에서 실패시킨 연결의 누적 수입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 헤더를 받지 못해 종료한 연결의 수(누적)와 지금 헤더를 기다리는 소켓의 수
+$ kubectl -n nlbpp exec deploy/ppgw -c istio-proxy -- pilot-agent request GET \
+    'stats?filter=listener\.0\.0\.0\.0_8080\.downstream_pre_cx_(timeout|active)'
+listener.0.0.0.0_8080.downstream_pre_cx_active: 0
+listener.0.0.0.0_8080.downstream_pre_cx_timeout: 12
+
+# 대상 그룹의 PPv2와 클라이언트 IP 보존 속성
+$ aws elbv2 describe-target-group-attributes --target-group-arn &lt;target-group-arn&gt; \
+    --query "Attributes[?Key=='proxy_protocol_v2.enabled'||Key=='preserve_client_ip.enabled'].[Key,Value]" --output text
+proxy_protocol_v2.enabled	true
+preserve_client_ip.enabled	false</code></pre></div>
+</div></details>
+<details class="more"><summary><span>테스트하지 않은 항목</span></summary><div class="more-body prose">
+<ul>
+<li><code>header_placement</code> 속성이 적용된 대상 그룹의 동작. API가 속성 키를 인식하지 않았습니다.</li>
+<li>NLB의 TCP 유휴 제한 시간을 기본값보다 길게 설정하고 Envoy의 리스너 필터 제한 시간을 그보다 길게 설정한 구성.</li>
+<li>Istio의 <code>gatewayTopology</code> 설정으로 프록시 프로토콜을 활성화한 게이트웨이. 이 테스트는 EnvoyFilter로 리스너 필터를 추가했습니다. Istio의 <a href="https://istio.io/latest/docs/ops/configuration/traffic-management/network-topologies/" target="_blank" rel="noopener">문서</a>가 설명하는 이 방법도 Envoy의 같은 리스너 필터를 사용하지만 제한 시간 값이 같은지는 확인하지 않았습니다.</li>
+<li>대상 그룹 프로토콜을 TLS로 설정해 NLB와 게이트웨이 사이를 암호화한 TLS 리스너.</li>
+<li>게이트웨이 Pod가 여러 개이거나 여러 노드에 있는 구성에서 같은 노드 접속의 실패 비율.</li>
+<li>다른 리전과 다른 계정. 모든 결과는 서울 리전의 계정 하나에서 얻었습니다.</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>Connection reset on the first request of a connection opened ahead of time</h2></header><div class="prose">
+<p>An Envoy-based gateway behind a Network Load Balancer (NLB) often learns the client's original IP address through PROXY protocol v2 (PPv2). With PPv2 the NLB writes the client's address and port as a header at the very start of the TCP connection it opens to the target, and Envoy handles the connection only after it has received that header.</p>
+<p>It is easy to assume that this header arrives the moment the connection is made, but on an NLB TCP listener it arrives together with the client's first data. Envoy waits only 15 seconds for the header by default, so a client that opens a connection ahead of time and sends its first request later than that sees the request end in a <code>connection reset</code>. If you run the same setup, first check how long your clients wait between connecting and sending their first request.</p>
+<p>I reproduced the symptom on an Amazon Elastic Kubernetes Service (EKS) cluster in the Seoul Region. The setup adds the Istio ingress gateway (Istio's entry gateway, which runs Envoy; "the gateway" below) behind an internal NLB. I connected while changing only the time between connecting and sending the first request ("the wait" below). In the output below <code>wait_s</code> is the wait: the four short connections got a response, and the three long ones were reset right after they sent the request.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Connect, send nothing for the given time, then send one GET request
+$ scripts/run.sh e1 gw-def 0,5,10,14,16,20,30
+$ grep -v '^#' evidence/e1-gw-def/client.jsonl | jq -c '{wait_s, result, status}'
+{"wait_s":0.0,"result":"ok","status":"HTTP/1.1 200 OK"}
+{"wait_s":5.0,"result":"ok","status":"HTTP/1.1 200 OK"}
+{"wait_s":10.0,"result":"ok","status":"HTTP/1.1 200 OK"}
+{"wait_s":14.0,"result":"ok","status":"HTTP/1.1 200 OK"}
+{"wait_s":16.0,"result":"connection reset","status":null}
+{"wait_s":20.0,"result":"connection reset","status":null}
+{"wait_s":30.0,"result":"connection reset","status":null}</code></pre></div>
+<figure class="fig"><div class="canvas wide"><img src="nlb-proxy-protocol-v2-header-timing-envoy-timeout-assets/fig01-setup-en.png" alt="Test setup. A client Pod in AZ d opens a TCP or TLS connection to a listener of the internal NLB and sends one request after the wait. The NLB listeners differ in one condition and use the same Pods as targets. TCP port 80 is PPv2 with the Envoy defaults, TLS port 443 is a TLS listener, TCP port 82 is client IP preservation, and TCP port 86 is the listener the fixes were applied to one at a time. The targets are the gateway (Envoy) and a TCP probe on the same node in AZ a" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Test setup. One internal NLB with listeners that differ in one condition, all using the same gateway Pod as the target</figcaption></figure>
+<p>Next I checked why the header does not arrive until then and how to remove the symptom in this setup. The three fixes were applied to the same listener one at a time and then undone.</p>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><h2>1. A PPv2 header that travels with the client's first data</h2><p class="lede">On a TCP listener the NLB opened the target connection right away but sent the PPv2 header only when the client's first data arrived.</p></header><div class="prose">
+<p>To see when the header arrives, I attached a TCP probe server to the same NLB in place of the gateway. The server records the time from accepting a connection to the arrival of the header and of the body. On the TCP listener the header arrived as late as the wait, and on the TLS listener it arrived right after the target connection opened.</p>
+<figure class="fig"><div class="canvas wide"><img src="nlb-proxy-protocol-v2-header-timing-envoy-timeout-assets/fig02-header-timing-en.png" alt="When the PPv2 header reaches the target. On the TCP listener the NLB opens the target connection after about 5 ms but sends no header. Envoy sends a FIN at 15.003 seconds, and the FIN is not forwarded to the client. When the client sends a GET request at 20.022 seconds, the NLB sends the 100-byte PPv2 header together with the request, Envoy answers with an RST, and the client receives the RST at 20.024 seconds. On the TLS listener the NLB opens the target connection after the TLS handshake and sends the header 37 microseconds later, and the request sent 20 seconds later gets 200 OK" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> When the PPv2 header reaches the target on a connection with a 20-second wait. TCP listener on the left, TLS listener on the right</figcaption></figure>
+<div class="scroll"><table>
+<thead>
+<tr><th>Listener</th><th>Wait</th><th>Target connection accepted</th><th>Header arrived</th></tr>
+</thead>
+<tbody>
+<tr><td>TCP</td><td>0 s</td><td class="num">4 ms</td><td class="num">2 ms</td></tr>
+<tr><td>TCP</td><td>5 s</td><td class="num">6 ms</td><td class="num">4,999 ms</td></tr>
+<tr><td>TCP</td><td>20 s</td><td class="num">5 ms</td><td class="num">20,013 ms</td></tr>
+<tr><td>TLS</td><td>5 s</td><td class="num">66 ms</td><td class="num">1 ms</td></tr>
+<tr><td>TLS</td><td>20 s</td><td class="num">63 ms</td><td class="num">0 ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> Arrival time of the PPv2 header by listener type and wait. "Target connection accepted" is measured from the client's connect, "Header arrived" from the target's accept; one measurement per condition</p>
+<p>In the 20-second row of the TCP listener the NLB opened the connection to the target within 5 ms and still sent the header 20,013 ms later. In the packets captured on the target, the 100-byte header and the client's first data also came together, 1 µs apart. On a TLS listener the NLB opens the target connection after the client's TLS handshake (the exchange that sets up the encrypted connection) and sends the header at once, so the target hardly waits for the header.</p>
+<p>The <a href="https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt" target="_blank" rel="noopener">PROXY protocol specification</a> has the sender send the header as soon as the connection is made, and says the receiver may close the connection if the header does not arrive within a few seconds. Envoy's behavior follows the specification.</p>
+<p>Envoy reads the header in a listener filter (a filter that runs right after a connection is accepted and before the connection object is created). The time given to listener filters is set with <code>listener_filters_timeout</code> ("the listener filter timeout" below). The default is 15 seconds, and if the header does not arrive within it, Envoy closes the socket.</p>
+<p>The client did not learn of this close in advance. When I captured a connection with a 20-second wait on both sides, Envoy sent a FIN at 15.003 seconds, but the NLB did not forward it to the client. The client sent its request at 20.022 seconds and received an RST 2 ms later. The <a href="https://docs.aws.amazon.com/transfer/latest/userguide/working-with-nlb.html" target="_blank" rel="noopener">AWS Transfer Family documentation</a> also explains that an NLB with PPv2 enabled does not forward data the server sends first until the client sends data.</p>
+<details class="more"><summary><span>Commands and output: the Envoy counter that rose by the number of failed connections</span></summary><div class="more-body prose">
+<p>This output compares the counters of the listener that showed the symptom (TCP port 80, Envoy port 8080) before and after the run. <code>downstream_pre_cx_timeout</code> counts sockets closed because listener filter processing exceeded the timeout, and it rose by the three failed connections. It is the first value to check when you suspect the same symptom.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ kubectl -n nlbpp exec deploy/ppgw -c istio-proxy -- pilot-agent request GET \
+    'stats?filter=listener\.0\.0\.0\.0_8080\.downstream_(pre_cx_timeout|cx_total)'
+# before (&lt;) and after (&gt;) the run
+&lt; listener.0.0.0.0_8080.downstream_cx_total: 11
+&gt; listener.0.0.0.0_8080.downstream_cx_total: 16
+&lt; listener.0.0.0.0_8080.downstream_pre_cx_timeout: 0
+&gt; listener.0.0.0.0_8080.downstream_pre_cx_timeout: 3</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Packet summary: the target side of a 5-second wait and both sides of a 20-second wait</span></summary><div class="more-body prose">
+<p>A connection with a 5-second wait, captured on the TCP probe server. Times are relative to the NLB's SYN.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Time</th><th>Direction</th><th>Packet</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">+0.000 s</td><td>NLB to target</td><td>SYN</td></tr>
+<tr><td class="num">+0.000 s</td><td>Target to NLB</td><td>SYN-ACK</td></tr>
+<tr><td class="num">+0.001 s</td><td>NLB to target</td><td>ACK. No packets for the next 5 seconds</td></tr>
+<tr><td class="num">+5.006 s</td><td>NLB to target</td><td>100 bytes, the PPv2 header</td></tr>
+<tr><td class="num">+5.006 s</td><td>NLB to target</td><td>23 bytes, the client's first data</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Target-side packets of a connection with a 5-second wait on the TCP listener. The header and the first data are 1 µs apart</p>
+<p>A connection with a 20-second wait on the gateway (TCP port 80), captured on the gateway Pod and the client Pod at the same time.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Captured on</th><th>Time</th><th>Direction</th><th>Packet</th></tr>
+</thead>
+<tbody>
+<tr><td>Gateway</td><td class="num">+0.000 s</td><td>NLB and Envoy</td><td>SYN, SYN-ACK, ACK</td></tr>
+<tr><td>Gateway</td><td class="num">+15.003 s</td><td>Envoy to NLB</td><td>FIN. Envoy closes the connection</td></tr>
+<tr><td>Gateway</td><td class="num">+15.220 s to +18.510 s</td><td>Envoy to NLB</td><td>5 FIN retransmissions. No ACK from the NLB</td></tr>
+<tr><td>Gateway</td><td class="num">+20.022 s</td><td>NLB to Envoy</td><td>100 bytes, the PPv2 header. Envoy answers with an RST</td></tr>
+<tr><td>Gateway</td><td class="num">+20.022 s</td><td>NLB to Envoy</td><td>73 bytes, the HTTP request. Envoy answers with an RST</td></tr>
+<tr><td>Client</td><td class="num">+0.000 s</td><td>Client and NLB</td><td>SYN, SYN-ACK, ACK. No packets received for the next 20 seconds</td></tr>
+<tr><td>Client</td><td class="num">+20.022 s</td><td>Client to NLB</td><td>73 bytes, the GET request</td></tr>
+<tr><td>Client</td><td class="num">+20.024 s</td><td>NLB to client</td><td>RST</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Packets on both sides of a connection with a 20-second wait on the TCP listener. Times are relative to the first SYN each Pod saw and include the clock difference between the two nodes (within a few ms)</p>
+</div></details>
+<details class="more"><summary><span>Full results: header arrival times on the TCP listener and the TLS listener</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Wait</th><th>Target connection accepted</th><th>Header arrived</th><th>Body arrived</th></tr>
+</thead>
+<tbody>
+<tr><td>0 s</td><td class="num">4 ms</td><td class="num">2 ms</td><td class="num">2 ms</td></tr>
+<tr><td>2 s</td><td class="num">6 ms</td><td class="num">1,995 ms</td><td class="num">1,995 ms</td></tr>
+<tr><td>5 s</td><td class="num">6 ms</td><td class="num">4,999 ms</td><td class="num">4,999 ms</td></tr>
+<tr><td>10 s</td><td class="num">7 ms</td><td class="num">10,003 ms</td><td class="num">10,003 ms</td></tr>
+<tr><td>20 s</td><td class="num">5 ms</td><td class="num">20,013 ms</td><td class="num">20,013 ms</td></tr>
+<tr><td>30 s</td><td class="num">8 ms</td><td class="num">30,020 ms</td><td class="num">30,020 ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap">TCP listener (TCP port 9000) and the TCP probe server. One run per condition</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Condition</th><th>Client TLS handshake done</th><th>Target connection accepted</th><th>Header arrived</th><th>Body arrived</th></tr>
+</thead>
+<tbody>
+<tr><td>Handshake right after connecting, 5-second wait</td><td class="num">61 ms</td><td class="num">66 ms</td><td class="num">1 ms</td><td class="num">4,998 ms</td></tr>
+<tr><td>Handshake right after connecting, 20-second wait</td><td class="num">60 ms</td><td class="num">63 ms</td><td class="num">0 ms</td><td class="num">20,017 ms</td></tr>
+<tr><td>Handshake 10 seconds after connecting, 5-second wait</td><td class="num">10,041 ms</td><td class="num">10,044 ms</td><td class="num">0 ms</td><td class="num">5,004 ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap">TLS listener (TLS port 9443) and the TCP probe server. One run per condition. The NLB opens the target connection after the client's TLS handshake and sends the header 37 µs later by the packet capture</p>
+</div></details>
+<details class="more"><summary><span>The 100 bytes of the PPv2 header and the header on health check connections</span></summary><div class="more-body prose">
+<p>The 100-byte header the NLB sent consists of a 16-byte fixed part, 12 bytes of IPv4 addresses and ports, a 7-byte CRC32C TLV (type 0x03) and a 65-byte NOOP TLV (type 0x04, padding to fill the length). A TLV is an extra item made of a type, a length and a value.</p>
+<p>On health check connections the NLB sent the header without waiting. A 23-byte header (the <code>LOCAL</code> command, no addresses, a CRC32C TLV) arrived 0.2 ms after the TCP health check connection was made, and Envoy's PROXY protocol filter handled the connection normally. That is why health checks pass while only the client's first request fails.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><h2>2. Settings that did not solve it</h2><p class="lede">I found no public setting that makes the header arrive earlier, and the Envoy setting that goes on without the header and TCP keepalive produced other errors.</p></header><div class="prose">
+<p>I first looked for a way to make the header arrive right after the connection. The <a href="https://pkg.go.dev/github.com/pires/go-proxyproto@v0.13.0" target="_blank" rel="noopener">README of the open-source library go-proxyproto</a> describes changing one target group attribute. It sets <code>proxy_protocol_v2.client_to_server.header_placement</code> to <code>on_first_ack</code>. The key is not in the AWS documentation or the API reference, and <code>ModifyTargetGroupAttributes</code> returned the same error as for a key I made up.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Setting tried</th><th>Result</th><th>Why it is not a fix</th></tr>
+</thead>
+<tbody>
+<tr><td>Target group attribute <code>header_placement=on_first_ack</code></td><td>The API returns a 400 <code>ValidationError</code></td><td>The public API does not recognize the key, so its behavior could not be checked</td></tr>
+<tr><td>Envoy <code>continue_on_listener_filters_timeout: true</code></td><td><code>400 Bad Request</code> for the request of a connection with a 20-second wait</td><td>The header that arrives after the timeout is parsed as an HTTP request</td></tr>
+<tr><td>Envoy listener filter timeout <code>0s</code> (no limit)</td><td><code>200 OK</code> for the request of a connection with a 60-second wait</td><td>The socket of a connection the NLB dropped was still in Envoy 8 minutes later</td></tr>
+<tr><td>TCP keepalive on the client</td><td>The client kernel closed the connection after 20 seconds with a 5-second interval and after 248 seconds with a 60-second interval</td><td>The replies to the keepalive probes do not come back to the client</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Settings that did not solve it, and why. One run per setting</p>
+<p>TCP keepalive (empty packets the kernel sends periodically to check that a connection is still alive) looks as if it would keep the connection alive, but it did the opposite. The keepalive probes reached the target, but their replies did not come back to the client from an NLB that had not sent the header yet. The client kernel closed the connection after three unanswered probes, so keepalive brings the close forward.</p>
+<p>Removing the timeout with <code>0s</code> makes the symptom go away, but Envoy then does not learn about connections the NLB dropped at its idle timeout (350 seconds by default). That is because the NLB does not notify the target when it drops a connection. So I tested raising the timeout to a finite value as the fix, without removing it.</p>
+<details class="more"><summary><span>API responses: errors by key and value of the target group attribute</span></summary><div class="more-body prose">
+<p>These are the results of sending <code>ModifyTargetGroupAttributes</code> to the same target group with different keys and values. The API returns different errors for an unsupported combination and for an invalid value, but for the <code>header_placement</code> key it returned the same error as for a key that does not exist. The key is also absent from the response of <code>DescribeTargetGroupAttributes</code> and from the API model of AWS CLI 2.43.2.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Key and value sent</th><th>Response</th></tr>
+</thead>
+<tbody>
+<tr><td><code>proxy_protocol_v2.client_to_server.header_placement=on_first_ack</code></td><td>400 <code>ValidationError</code>: Target group attribute key '...' is not recognized</td></tr>
+<tr><td>The same key, value <code>on_first_ack_with_payload</code></td><td>The same error as above</td></tr>
+<tr><td><code>proxy_protocol_v2.this_key_does_not_exist=on_first_ack</code> (a made-up key)</td><td>The same error as above</td></tr>
+<tr><td><code>slow_start.duration_seconds=30</code> (a key for Application Load Balancers)</td><td>400 <code>InvalidConfigurationRequest</code>: A target group with TCP protocol does not support the attribute</td></tr>
+<tr><td><code>proxy_protocol_v2.enabled=maybe</code> (an invalid value)</td><td>400 <code>ValidationError</code>: The value ... must be 'true' or 'false'</td></tr>
+<tr><td><code>proxy_protocol_v2.enabled=true</code></td><td>200</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Responses seen in one account in the Seoul Region on 2026-12-15</p>
+<p>The go-proxyproto README says the default is <code>on_first_ack_with_payload</code> and that changing it to <code>on_first_ack</code> requires contacting AWS Support, without naming a source. I could not confirm from public material whether AWS applies this value on request. The AWS re:Post posts about this key block automated access, so I could not read them.</p>
+</div></details>
+<details class="more"><summary><span>Run results: two Envoy settings and keepalive</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Setting</th><th>Result by wait</th><th>Also checked</th></tr>
+</thead>
+<tbody>
+<tr><td><code>continue_on_listener_filters_timeout: true</code></td><td><code>200 OK</code> at 0 and 14 seconds, <code>400 Bad Request</code> at 20 seconds</td><td>The <a href="https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/listener/v3/listener.proto" target="_blank" rel="noopener">Envoy documentation</a> also advises against using it with the PROXY protocol filter</td></tr>
+<tr><td><code>listener_filters_timeout: 0s</code></td><td><code>200 OK</code> at 0, 20 and 60 seconds, <code>connection reset</code> at 360 seconds</td><td>The connection with a 360-second wait was still there as <code>downstream_pre_cx_active: 1</code> 8 minutes after the client got its reset</td></tr>
+<tr><td><code>listener_filters_timeout: 30s</code></td><td><code>200 OK</code> at 0, 20 and 28 seconds, <code>connection reset</code> at 32 and 40 seconds</td><td>The configured value becomes the limit as it is</td></tr>
+<tr><td>Keepalive every 5 seconds, TCP probe server</td><td>The client kernel closed the connection at 20 seconds (<code>ETIMEDOUT</code>)</td><td>The keepalive probes reached the target at 5, 10 and 15 seconds</td></tr>
+<tr><td>Keepalive every 60 seconds, gateway with the timeout raised to 360 seconds</td><td>The client kernel closed the connection at 248 seconds, and the request 400 seconds in got a <code>broken pipe</code></td><td>The same result with a longer Envoy timeout</td></tr>
+</tbody>
+</table></div>
+<p class="cap">One run per setting. Keepalive used the same value for the idle time before the first probe and for the interval, with 3 retries</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><h2>3. A longer listener filter timeout, changing only the gateway</h2><p class="lede">With the timeout raised to 360 seconds every first request with a wait of up to 340 seconds succeeded, and no new connection failed while the setting was applied.</p></header><div class="prose">
+<p>The first fix keeps the PPv2 setup and makes Envoy wait longer for the header. The listener filter timeout is set on that listener of the gateway, and in Istio it is applied with an EnvoyFilter (the Istio resource that patches values straight into the Envoy configuration). An EnvoyFilter depends on Envoy's internal configuration structure, so check that the setting still applies whenever you upgrade Istio. I chose 360 seconds, 10 seconds longer than the NLB idle timeout.</p>
+<p>With this value Envoy does not close a connection the NLB still keeps. The socket of a connection the NLB dropped at its idle timeout is also cleaned up in Envoy 10 seconds later.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>What was checked</th><th>Result</th></tr>
+</thead>
+<tbody>
+<tr><td>Waits from 0 to 340 seconds in 8 steps, 3 runs per step</td><td><code>200 OK</code> in all 24 runs</td></tr>
+<tr><td>355-second wait, 3 runs</td><td><code>connection reset</code> in all 3 runs. The connections exceeded the NLB idle timeout</td></tr>
+<tr><td>The unchanged listener at the same time, waits of 16, 20 and 30 seconds</td><td><code>connection reset</code> in all of them</td></tr>
+<tr><td>40 new connections opened one second apart while the setting was applied</td><td><code>200 OK</code> in all 40</td></tr>
+<tr><td>16-second wait after the setting was undone</td><td><code>connection reset</code>. The symptom came back</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> Results on the listener (TCP port 86) with the listener filter timeout set to 360 seconds</p>
+<p>The trade-off is how long the socket of a connection that sends no request stays in Envoy. A socket that used to be cleaned up after 15 seconds by default now stays for up to 360 seconds, so in an environment with many clients that connect and send nothing, check the number of open sockets as well. When I looked during the test, 10 connections that had not sent a request yet were waiting at the listener filter stage.</p>
+<p>The failure of the 355-second connections comes from the NLB idle timeout, and this limit is common to all three fixes. According to the <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/update-idle-timeout.html" target="_blank" rel="noopener">documentation</a>, the idle timeout of a TCP listener can be changed to between 60 and 6,000 seconds, and that of a TLS listener is fixed at the default.</p>
+<details class="more"><summary><span>Configuration file: the EnvoyFilter that sets the listener filter timeout</span></summary><div class="more-body prose">
+<p>This EnvoyFilter sets the PROXY protocol filter together with the listener filter timeout on the port 8085 listener of the gateway. The setup before the change is the same file without the <code>listener_filters_timeout</code> line.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: ppgw-fix
+  namespace: nlbpp
+spec:
+  workloadSelector:
+    labels:
+      istio: ppgw
+  configPatches:
+    - applyTo: LISTENER
+      match: {context: GATEWAY, listener: {portNumber: 8085}}
+      patch:
+        operation: MERGE
+        value:
+          listener_filters_timeout: 360s
+          listener_filters:
+            - name: envoy.filters.listener.proxy_protocol
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Commands and output: state before, applying, state after</span></summary><div class="more-body prose">
+<p>I queried the listener configuration Envoy actually uses before and after applying. When <code>listener_filters_timeout</code> is <code>null</code>, the default of 15 seconds applies.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Before (2026-12-15 14:38:46 UTC)
+$ kubectl -n nlbpp exec deploy/ppgw -c istio-proxy -- pilot-agent request GET \
+    'config_dump?resource=dynamic_listeners&amp;name_regex=0.0.0.0_8085' |
+    jq -c '.configs[].active_state.listener | {name, listener_filters_timeout, listener_filters: [.listener_filters[]?.name]}'
+{"name":"0.0.0.0_8085","listener_filters_timeout":null,"listener_filters":["envoy.filters.listener.proxy_protocol"]}
+
+# Apply (14:38:58 UTC)
+$ kubectl apply -f k8s/fix-s1.yaml
+Warning: EnvoyFilter exposes internal implementation details that may change at any time. Prefer other APIs if possible, and exercise extreme caution, especially around upgrades.
+envoyfilter.networking.istio.io/ppgw-fix configured
+
+# After (14:39:02 UTC), the same query
+{"name":"0.0.0.0_8085","listener_filters_timeout":"360s","listener_filters":["envoy.filters.listener.proxy_protocol"]}</code></pre></div>
+<p>This is the record of new connections opened one second apart, each sending a request, while the setting was applied. The two NLB node IPs were used in turn.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ scripts/watch.sh s1-apply-watch 86 40
+$ scripts/watch-summary.py evidence/s1-apply-watch
+NLB node 1
+      0-38    s  14:38:49   20  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+NLB node 2
+      1-39    s  14:38:50   20  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+total 40 attempts, 40 with 200 OK, 0 failed</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Full results: 9 wait times run 3 times, and the Envoy counters</span></summary><div class="more-body prose">
+<p>These are the results of the 9 wait times run 3 times at once. The last five lines are the keepalive connection and the unchanged listener (TCP port 80), run at the same time.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ scripts/fix-round.sh s1
+$ scripts/sweep-table.py s1
+wait     run 1              run 2              run 3              TCP peer seen by Envoy
+0 s      200 OK             200 OK             200 OK             NLB
+16 s     200 OK             200 OK             200 OK             NLB
+20 s     200 OK             200 OK             200 OK             NLB
+30 s     200 OK             200 OK             200 OK             NLB
+60 s     200 OK             200 OK             200 OK             NLB
+120 s    200 OK             200 OK             200 OK             NLB
+300 s    200 OK             200 OK             200 OK             NLB
+340 s    200 OK             200 OK             200 OK             NLB
+355 s    connection reset   connection reset   connection reset   -
+keepalive every 60 s, wait 400 s   wait 400 s  broken pipe (client kernel gave up at 248 s)
+unfixed listener 80                wait 0 s    200 OK
+unfixed listener 80                wait 16 s   connection reset
+unfixed listener 80                wait 20 s   connection reset
+unfixed listener 80                wait 30 s   connection reset</code></pre></div>
+<p>The Envoy counters were read before the test, 200 seconds in, and after it. <code>downstream_pre_cx_active</code> is the number of sockets waiting at the listener filter stage. After the test <code>downstream_pre_cx_timeout</code> had risen by 3, the number of 355-second connections that exceeded the NLB idle timeout.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Before
+listener.0.0.0.0_8085.downstream_pre_cx_active: 0
+listener.0.0.0.0_8085.downstream_pre_cx_timeout: 3
+# 200 seconds in (14:43:00 UTC)
+listener.0.0.0.0_8085.downstream_pre_cx_active: 10
+listener.0.0.0.0_8085.downstream_pre_cx_timeout: 3
+# After
+listener.0.0.0.0_8085.downstream_pre_cx_active: 0
+listener.0.0.0.0_8085.downstream_pre_cx_timeout: 6</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><h2>4. Client IP preservation, which removes the header, and the switch order</h2><p class="lede">Using client IP preservation in place of PPv2 leaves no header to wait for, but new connections failed during the switch depending on the order in which the NLB and Envoy were changed.</p></header><div class="prose">
+<p>The second fix removes the header. Client IP preservation is a target group attribute that keeps the client's address as the source address of the packets the NLB sends to the target. The gateway gets the client IP from the peer address of the TCP connection, so PPv2 is not needed and there is no header to wait for. I disabled PPv2 and enabled client IP preservation on the target group, then removed the PROXY protocol filter from the gateway.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>What was checked</th><th>Result</th></tr>
+</thead>
+<tbody>
+<tr><td>9 wait times, 3 runs each</td><td><code>200 OK</code> in all 24 runs within the NLB idle timeout. The peer address of the TCP connection on the Envoy side is the client Pod IP</td></tr>
+<tr><td>TCP keepalive every 60 seconds, 400-second wait</td><td><code>200 OK</code></td></tr>
+<tr><td>6 connections from a Pod on the gateway's node</td><td>6 successes before the change, connection timeouts in all 6 after it</td></tr>
+<tr><td>Target group first, Envoy filter removed later</td><td>46 new connections got a <code>connection reset</code> while the two settings differed</td></tr>
+<tr><td>The same switch after making Envoy accept connections with and without the header</td><td><code>200 OK</code> for all 260 new connections</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 4.</b> Results on the listener (TCP port 86) with PPv2 disabled and client IP preservation enabled. The switches were observed with new connections one second apart</p>
+<p>The results by wait were the same as with the first fix, and only the connections that exceeded the NLB idle timeout failed. The keepalive result changed. With no period in which the NLB holds back replies, the keepalive replies came back to the client, and a connection that waited 400 seconds, longer than the idle timeout, also succeeded.</p>
+<p>The result depended on the switch order. The target group attributes took effect 38 to 71 seconds after the API responded, at a different time on each NLB node. When I changed the target group first and removed the Envoy filter later, there was a period in which the NLB sent no header while Envoy required one, and every new connection in that period failed. When I used the same order to go back, the header was parsed as an HTTP request this time, and 66 new connections got <code>400 Bad Request</code>.</p>
+<p>When I made Envoy accept connections both with and without the header before switching, nothing failed. The order is to enable <code>allow_requests_without_proxy_protocol</code> on the PROXY protocol filter first, change the target group, confirm that the change has taken effect, and then remove the filter. The <a href="https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/listener/proxy_protocol/v3/proxy_protocol.proto" target="_blank" rel="noopener">Envoy documentation</a> says this setting breaks conformance with the specification and should be enabled only if all traffic to the listener comes from a trusted source. So I used it only during the switch.</p>
+<p>A Pod on the same node as the gateway could not connect through this NLB. In a packet capture the gateway's reply went straight to the client Pod on the same node without passing through the NLB, and the client rejected with an RST a reply that came from somewhere other than the NLB address it had connected to. The <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/edit-target-group-attributes.html" target="_blank" rel="noopener">AWS documentation</a> says that a target connecting through the NLB it is registered with (hairpinning) is not supported with client IP preservation, and on EKS another Pod on the same node got the same result. If workloads inside the cluster call the gateway through this NLB address, this fix does not fit.</p>
+<p>The setups it can be applied to also have conditions. According to the same documentation the target has to be in the same VPC as the NLB or in a peered VPC in the same Region, and reaching targets through a transit gateway is not supported. Client IP preservation does not apply to traffic that comes in through AWS PrivateLink, so the source address stays the NLB's address.</p>
+<details class="more"><summary><span>Commands and output: changing the target group attributes and removing the Envoy filter</span></summary><div class="more-body prose">
+<p>I queried the filters of the Envoy listener, the target group attributes and the protocol of the NLB listener before and after the change. The query commands are written out in the first block only.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Before (2026-12-15 14:49:04 UTC)
+$ kubectl -n nlbpp exec deploy/ppgw -c istio-proxy -- pilot-agent request GET \
+    'config_dump?resource=dynamic_listeners&amp;name_regex=0.0.0.0_8085' |
+    jq -c '.configs[].active_state.listener | {name, listener_filters_timeout, listener_filters: [.listener_filters[]? | {name, allow_without_header: .typed_config.allow_requests_without_proxy_protocol}]}'
+{"name":"0.0.0.0_8085","listener_filters_timeout":null,"listener_filters":[{"name":"envoy.filters.listener.proxy_protocol","allow_without_header":null}]}
+$ aws elbv2 describe-target-group-attributes --target-group-arn &lt;target-group-arn&gt; \
+    --query "Attributes[?Key=='proxy_protocol_v2.enabled'||Key=='preserve_client_ip.enabled'].[Key,Value]" --output text
+proxy_protocol_v2.enabled	true
+preserve_client_ip.enabled	false
+$ aws elbv2 describe-listeners --listener-arns &lt;listener-arn&gt; \
+    --query 'Listeners[0].[Port,Protocol,SslPolicy]' --output text
+86	TCP	None
+
+# Change the target group attributes (14:49:46 UTC)
+$ aws elbv2 modify-target-group-attributes --target-group-arn &lt;target-group-arn&gt; \
+    --attributes Key=proxy_protocol_v2.enabled,Value=false Key=preserve_client_ip.enabled,Value=true \
+    --query "Attributes[?Key=='proxy_protocol_v2.enabled'||Key=='preserve_client_ip.enabled'].[Key,Value]" --output text
+proxy_protocol_v2.enabled	false
+preserve_client_ip.enabled	true
+
+# Remove Envoy's PROXY protocol filter (14:51:36 UTC)
+$ kubectl -n nlbpp delete envoyfilter ppgw-fix
+envoyfilter.networking.istio.io "ppgw-fix" deleted from nlbpp namespace
+
+# After (14:53:29 UTC), the same three queries
+{"name":"0.0.0.0_8085","listener_filters_timeout":null,"listener_filters":[]}
+proxy_protocol_v2.enabled	false
+preserve_client_ip.enabled	true
+86	TCP	None</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Switch records: results of new connections one second apart, by order</span></summary><div class="more-body prose">
+<p>These are the records of new connections opened one second apart, each sending a request, while the settings were changed. Periods with the same result are grouped per NLB node IP, and the last column says whether the peer address of the TCP connection on the Envoy side was the NLB or the client. In the first record the target group was changed first and the Envoy filter was removed 110 seconds later.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ scripts/fix-switch.sh s2-switch-a 240 20:s2-tg 130:s2-envoy
+$ scripts/watch-summary.py evidence/s2-switch-a
+change s2-tg          14:49:46  (+18 s)
+change s2-envoy       14:51:36  (+128 s)
+NLB node 1
+      0-58    s  14:49:28   30  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     60-62    s  14:50:28    2  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+     64-64    s  14:50:32    1  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     66-82    s  14:50:34    9  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+     84-128   s  14:50:52   23  connection reset                   TCP peer seen by Envoy: -
+    130-238   s  14:51:38   55  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+NLB node 2
+      1-81    s  14:49:29   41  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     83-127   s  14:50:51   23  connection reset                   TCP peer seen by Envoy: -
+    129-239   s  14:51:37   56  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+total 240 attempts, 194 with 200 OK, 46 failed</code></pre></div>
+<p>The 46 failures equal the increase of 46 in the Envoy counter <code>proxy_proto.not_found_disallowed</code>. In the period in which client IP preservation took effect before PPv2 was disabled (60 to 82 seconds on NLB node 1), the header kept coming, so the requests succeeded.</p>
+<p>In the second record Envoy was first made to accept connections with and without the header, and then the same switch was made.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ scripts/fix-switch.sh s2-switch-b 260 20:s2-both 50:s2-tg 190:s2-envoy
+$ scripts/watch-summary.py evidence/s2-switch-b
+change s2-both        15:05:02  (+19 s)
+change s2-tg          15:05:31  (+48 s)
+change s2-envoy       15:07:51  (+188 s)
+NLB node 1
+      0-104   s  15:04:42   53  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+    106-258   s  15:06:28   77  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+NLB node 2
+      1-85    s  15:04:43   43  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     87-89    s  15:06:09    2  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+     91-99    s  15:06:13    5  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+    101-259   s  15:06:23   80  HTTP/1.1 200 OK                    TCP peer seen by Envoy: client
+total 260 attempts, 260 with 200 OK, 0 failed</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Switch</th><th>Order</th><th>Result of new connections</th></tr>
+</thead>
+<tbody>
+<tr><td>Apply</td><td>Target group, Envoy filter removed 110 seconds later</td><td><code>connection reset</code> in 46 of 240</td></tr>
+<tr><td>Undo</td><td>Target group, Envoy filter added 120 seconds later</td><td><code>400 Bad Request</code> in 66 of 210</td></tr>
+<tr><td>Apply</td><td>Envoy accepts both, target group, Envoy filter removed</td><td><code>200 OK</code> in all 260</td></tr>
+<tr><td>Undo</td><td>Envoy accepts both, target group, Envoy filter back to the original setting</td><td><code>200 OK</code> in all 260</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Results of the four switch orders. One run per order. The number of failures depends on when the second step was run</p>
+</div></details>
+<details class="more"><summary><span>Configuration file: the EnvoyFilter used only during the switch</span></summary><div class="more-body prose">
+<p>This setting makes the PROXY protocol filter accept connections without a header too. On a connection without a header the peer address of the TCP connection is used as the client address. During the switch Envoy counts the connections it accepted without a header in the <code>proxy_proto.not_found_allowed</code> counter.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: ppgw-fix
+  namespace: nlbpp
+spec:
+  workloadSelector:
+    labels:
+      istio: ppgw
+  configPatches:
+    - applyTo: LISTENER
+      match: {context: GATEWAY, listener: {portNumber: 8085}}
+      patch:
+        operation: MERGE
+        value:
+          listener_filters:
+            - name: envoy.filters.listener.proxy_protocol
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol
+                allow_requests_without_proxy_protocol: true</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Full results: 9 wait times run 3 times, and keepalive</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ scripts/fix-round.sh s2
+$ scripts/sweep-table.py s2
+wait     run 1              run 2              run 3              TCP peer seen by Envoy
+0 s      200 OK             200 OK             200 OK             client
+16 s     200 OK             200 OK             200 OK             client
+20 s     200 OK             200 OK             200 OK             client
+30 s     200 OK             200 OK             200 OK             client
+60 s     200 OK             200 OK             200 OK             client
+120 s    200 OK             200 OK             200 OK             client
+300 s    200 OK             200 OK             200 OK             client
+340 s    200 OK             200 OK             200 OK             client
+355 s    connection reset   connection reset   connection reset   -
+keepalive every 60 s, wait 400 s   wait 400 s  200 OK
+unfixed listener 80                wait 0 s    200 OK
+unfixed listener 80                wait 16 s   connection reset
+unfixed listener 80                wait 20 s   connection reset
+unfixed listener 80                wait 30 s   connection reset</code></pre></div>
+<p>During the test <code>downstream_pre_cx_timeout</code> and <code>downstream_pre_cx_active</code> of port 8085 did not change. With no listener filter there are no waiting sockets either. According to the <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/network-load-balancers.html" target="_blank" rel="noopener">documentation</a>, TCP keepalive packets sent by the client or the target restart the idle timeout of the NLB.</p>
+</div></details>
+<details class="more"><summary><span>Packet summary: a connection from a Pod on the gateway's node</span></summary><div class="more-body prose">
+<p>These are the packets captured on both Pods when a Pod on the gateway's node connects to port 86 of the NLB with client IP preservation enabled. The same three packets repeated for each of the five SYN retransmissions, and the client ended in a connection timeout after 5 seconds.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Captured on</th><th>Direction</th><th>Packet</th></tr>
+</thead>
+<tbody>
+<tr><td>Client Pod</td><td>Client Pod to port 86 of the NLB</td><td>SYN</td></tr>
+<tr><td>Gateway Pod</td><td>Client Pod to port 8085 of the gateway</td><td>SYN. The source address is the client Pod IP</td></tr>
+<tr><td>Gateway Pod</td><td>Port 8085 of the gateway to the client Pod</td><td>SYN-ACK. Delivered inside the node without passing through the NLB</td></tr>
+<tr><td>Client Pod</td><td>Port 8085 of the gateway to the client Pod</td><td>SYN-ACK. A reply from somewhere other than the NLB address it connected to</td></tr>
+<tr><td>Client Pod</td><td>Client Pod to port 8085 of the gateway</td><td>RST</td></tr>
+</tbody>
+</table></div>
+<p class="cap">One connection at 2026-12-15 14:54:05 UTC. Before the change all 6 connections from the same Pod got <code>200 OK</code></p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><h2>5. A TLS listener, which opens the target connection after the TLS handshake</h2><p class="lede">With the listener changed to TLS the NLB opened the target connection after the TLS handshake and sent the header right away, so requests succeeded without changing the gateway.</p></header><div class="prose">
+<p>The third fix changes the protocol of the listener from TCP to TLS. As the header arrival measurements showed, on a TLS listener the NLB opens the target connection after it finishes the TLS handshake (the exchange that sets up the encrypted connection) with the client and sends the header right after that. I left the PPv2 attribute of the target group and the gateway configuration as they were and only gave the listener an AWS Certificate Manager (ACM) certificate and a security policy. The NLB terminates TLS, so in this setup, where the target group protocol is TCP, the traffic between the NLB and the gateway is plaintext.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>What was checked</th><th>Result</th></tr>
+</thead>
+<tbody>
+<tr><td>9 wait times, 3 runs each</td><td><code>200 OK</code> in all 24 runs within the NLB idle timeout. The gateway gets the client IP from the PPv2 header</td></tr>
+<tr><td>TLS handshake started 20, 60 and 120 seconds after the TCP connection</td><td><code>200 OK</code> in all 3</td></tr>
+<tr><td>TCP keepalive every 60 seconds, 400-second wait</td><td><code>200 OK</code></td></tr>
+<tr><td>6 connections from a Pod on the gateway's node</td><td><code>200 OK</code> in all 6</td></tr>
+<tr><td>Changing the protocol of a listener in use to TLS</td><td>Plaintext clients all fail once the change takes effect, and TLS clients all fail until it does</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 5.</b> Results on the listener with its protocol changed to TLS (TLS port 86). The target group and the gateway configuration were not changed</p>
+<p>Connections that started the TLS handshake late also succeeded. While a client has only made the TCP connection and has not started the handshake, the NLB does not open the target connection, so there is no connection on which Envoy waits for a header. Unlike with client IP preservation, a Pod on the same node could connect too, and a connection that used keepalive succeeded with a wait longer than the idle timeout.</p>
+<p>This fix requires clients to connect with TLS. Changing the protocol of a listener in use always fails either the plaintext clients or the TLS clients, so the procedure differs from the first two fixes, which end with a change of settings. As in this test environment, I recommend adding a TLS listener on another port of the same NLB, moving the clients, and then removing the TCP listener.</p>
+<p>The idle timeout of a TLS listener cannot be changed. According to the <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/network-load-balancers.html" target="_blank" rel="noopener">documentation</a>, the idle timeout of a TLS listener is fixed, and there is no setting to raise it as there is for a TCP listener. The same documentation explains that when a TLS listener receives a TCP keepalive packet from a client or a target, the NLB sends keepalive packets to both connections every 20 seconds.</p>
+<details class="more"><summary><span>Commands and output: changing the listener protocol, state before and after, and restoring</span></summary><div class="more-body prose">
+<p>Only the protocol of the listener was changed; the filters of the Envoy listener and the target group attributes are the same before and after. After restoring, a connection with a 16-second wait ended in a <code>connection reset</code> again, which confirmed that the original setup was back.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Before (2026-12-15 15:13:39 UTC)
+$ kubectl -n nlbpp exec deploy/ppgw -c istio-proxy -- pilot-agent request GET \
+    'config_dump?resource=dynamic_listeners&amp;name_regex=0.0.0.0_8085' |
+    jq -c '.configs[].active_state.listener | {name, listener_filters_timeout, listener_filters: [.listener_filters[]? | {name, allow_without_header: .typed_config.allow_requests_without_proxy_protocol}]}'
+{"name":"0.0.0.0_8085","listener_filters_timeout":null,"listener_filters":[{"name":"envoy.filters.listener.proxy_protocol","allow_without_header":null}]}
+$ aws elbv2 describe-target-group-attributes --target-group-arn &lt;target-group-arn&gt; \
+    --query "Attributes[?Key=='proxy_protocol_v2.enabled'||Key=='preserve_client_ip.enabled'].[Key,Value]" --output text
+proxy_protocol_v2.enabled	true
+preserve_client_ip.enabled	false
+$ aws elbv2 describe-listeners --listener-arns &lt;listener-arn&gt; \
+    --query 'Listeners[0].[Port,Protocol,SslPolicy]' --output text
+86	TCP	None
+
+# Change the protocol of the listener to TLS (15:14:02 UTC)
+$ aws elbv2 modify-listener --listener-arn &lt;listener-arn&gt; --protocol TLS \
+    --certificates CertificateArn=&lt;certificate-arn&gt; --ssl-policy ELBSecurityPolicy-TLS13-1-2-2021-06 \
+    --query 'Listeners[0].[Port,Protocol,SslPolicy]' --output text
+86	TLS	ELBSecurityPolicy-TLS13-1-2-2021-06
+
+# After (15:16:14 UTC), the same three queries
+{"name":"0.0.0.0_8085","listener_filters_timeout":null,"listener_filters":[{"name":"envoy.filters.listener.proxy_protocol","allow_without_header":null}]}
+proxy_protocol_v2.enabled	true
+preserve_client_ip.enabled	false
+86	TLS	ELBSecurityPolicy-TLS13-1-2-2021-06
+
+# Restore TCP (15:23:44 UTC)
+$ aws elbv2 modify-listener --listener-arn &lt;listener-arn&gt; --protocol TCP \
+    --query 'Listeners[0].[Port,Protocol,SslPolicy]' --output text
+86	TCP	None
+
+# After restoring (15:25:26 UTC), the same three queries and a check with waits of 0 and 16 seconds
+{"name":"0.0.0.0_8085","listener_filters_timeout":null,"listener_filters":[{"name":"envoy.filters.listener.proxy_protocol","allow_without_header":null}]}
+proxy_protocol_v2.enabled	true
+preserve_client_ip.enabled	false
+86	TCP	None
+$ scripts/run.sh s9-final-check gw-fix 0,16
+$ grep -v '^#' evidence/s9-final-check/client.jsonl | jq -c '{wait_s, result, status}'
+{"wait_s":0.0,"result":"ok","status":"HTTP/1.1 200 OK"}
+{"wait_s":16.0,"result":"connection reset","status":null}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Switch records: plaintext clients and TLS clients while the protocol changes</span></summary><div class="more-body prose">
+<p>These are the records of a plaintext client and a TLS client opening new connections one second apart at the same time while the protocol of the listener was changed. The change began to take effect on the first NLB node after 45 seconds and was complete on both nodes after 84 seconds, and in between the two results alternated even on the same node. <code>WRONG_VERSION_NUMBER</code> is the error a TLS library raises when a TLS client receives a reply that is not TLS.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Plaintext client, new connections one second apart. A timeout delays the next connection, so there are fewer attempts
+$ scripts/fix-switch.sh s3-switch 150 20:s3
+$ scripts/watch-summary.py evidence/s3-switch
+change s3             15:14:02  (+19 s)
+NLB node 1
+      0-72    s  15:13:42   37  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     76-76    s  15:14:58    1  connection reset                   TCP peer seen by Envoy: -
+     80-84    s  15:15:02    2  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     88-88    s  15:15:10    1  timeout                            TCP peer seen by Envoy: -
+     94-98    s  15:15:16    2  connection reset                   TCP peer seen by Envoy: -
+    102-144   s  15:15:24    8  timeout                            TCP peer seen by Envoy: -
+NLB node 2
+      1-65    s  15:13:43   33  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     67-71    s  15:14:49    3  connection reset                   TCP peer seen by Envoy: -
+     73-147   s  15:14:55   15  timeout                            TCP peer seen by Envoy: -
+total 102 attempts, 72 with 200 OK, 30 failed
+
+# TLS client, at the same time
+$ scripts/watch.sh s3-switch-tls 86 150 --tls
+$ scripts/watch-summary.py evidence/s3-switch-tls
+NLB node 1
+      0-80    s  15:13:42   40  tls error: WRONG_VERSION_NUMBER    TCP peer seen by Envoy: -
+     82-82    s  15:15:04    1  connection reset                   TCP peer seen by Envoy: -
+     84-84    s  15:15:06    1  tls error: WRONG_VERSION_NUMBER    TCP peer seen by Envoy: -
+     86-92    s  15:15:08    4  connection reset                   TCP peer seen by Envoy: -
+     94-94    s  15:15:16    1  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     96-100   s  15:15:18    3  connection reset                   TCP peer seen by Envoy: -
+    102-102   s  15:15:24    1  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+    104-104   s  15:15:26    1  connection reset                   TCP peer seen by Envoy: -
+    106-148   s  15:15:28   22  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+NLB node 2
+      1-63    s  15:13:43   32  tls error: WRONG_VERSION_NUMBER    TCP peer seen by Envoy: -
+     65-65    s  15:14:47    1  timeout                            TCP peer seen by Envoy: -
+     69-69    s  15:14:51    1  connection reset                   TCP peer seen by Envoy: -
+     71-73    s  15:14:53    2  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+     75-75    s  15:14:57    1  connection reset                   TCP peer seen by Envoy: -
+     77-149   s  15:14:59   37  HTTP/1.1 200 OK                    TCP peer seen by Envoy: NLB
+total 148 attempts, 63 with 200 OK, 85 failed</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Change</th><th>Client</th><th>Result of new connections</th></tr>
+</thead>
+<tbody>
+<tr><td>TCP to TLS</td><td>Plaintext</td><td>30 of 102 failed. <code>connection reset</code> or a timeout once the change took effect</td></tr>
+<tr><td>TCP to TLS</td><td>TLS</td><td>85 of 148 failed. <code>WRONG_VERSION_NUMBER</code> until the change took effect</td></tr>
+<tr><td>TLS to TCP</td><td>Plaintext</td><td>28 of 62 failed. Timeouts until the change took effect</td></tr>
+<tr><td>TLS to TCP</td><td>TLS</td><td>43 of 100 failed. Timeouts from 24 seconds after the change, then <code>WRONG_VERSION_NUMBER</code> once it was complete</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Results of the protocol change in both directions. One run per direction. The change back to TCP began to take effect after 24 seconds and was complete after 68 seconds</p>
+</div></details>
+<details class="more"><summary><span>Full results: 9 wait times run 3 times, keepalive, and late TLS handshakes</span></summary><div class="more-body prose">
+<p>These are the results of the 9 wait times run 3 times at once with a TLS client. The client verified the chain and the name of the certificate. The peer address of the TCP connection on the Envoy side is the NLB, and the client IP came from the PPv2 header.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ scripts/fix-round.sh s3 --tls
+$ scripts/sweep-table.py s3
+wait     run 1              run 2              run 3              TCP peer seen by Envoy
+0 s      200 OK             200 OK             200 OK             NLB
+16 s     200 OK             200 OK             200 OK             NLB
+20 s     200 OK             200 OK             200 OK             NLB
+30 s     200 OK             200 OK             200 OK             NLB
+60 s     200 OK             200 OK             200 OK             NLB
+120 s    200 OK             200 OK             200 OK             NLB
+300 s    200 OK             200 OK             200 OK             NLB
+340 s    200 OK             200 OK             200 OK             NLB
+355 s    connection reset   connection reset   connection reset   -
+keepalive every 60 s, wait 400 s   wait 400 s  200 OK
+unfixed listener 80                wait 0 s    200 OK
+unfixed listener 80                wait 16 s   connection reset
+unfixed listener 80                wait 20 s   connection reset
+unfixed listener 80                wait 30 s   connection reset
+
+# Connections that started the TLS handshake 20, 60 and 120 seconds after the TCP connection (tls_done_ms is when the handshake finished)
+$ for w in 20 60 120; do scripts/run.sh s3-latehs-$w gw-fix 0 --tls --tls-wait $w; done
+$ grep -hv '^#' evidence/s3-latehs-*/client.jsonl | jq -c '{tag, tls_done_ms, sent_ms, status}'
+{"tag":"s3-latehs-120-w0","tls_done_ms":120114.6,"sent_ms":120114.7,"status":"HTTP/1.1 200 OK"}
+{"tag":"s3-latehs-20-w0","tls_done_ms":20036.8,"sent_ms":20036.8,"status":"HTTP/1.1 200 OK"}
+{"tag":"s3-latehs-60-w0","tls_done_ms":60078.3,"sent_ms":60078.4,"status":"HTTP/1.1 200 OK"}</code></pre></div>
+<p>The Envoy counters were read before the test, 200 seconds in, and after it. The 10 waiting connections were counted as accepted connections that already had the header (<code>downstream_cx_active</code>), and no socket was waiting at the listener filter stage (<code>downstream_pre_cx_active</code>).</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Before (15:16:16 UTC)
+listener.0.0.0.0_8085.downstream_cx_active: 0
+listener.0.0.0.0_8085.downstream_pre_cx_active: 0
+listener.0.0.0.0_8085.downstream_pre_cx_timeout: 7
+# 200 seconds in (15:19:37 UTC)
+listener.0.0.0.0_8085.downstream_cx_active: 10
+listener.0.0.0.0_8085.downstream_pre_cx_active: 0
+listener.0.0.0.0_8085.downstream_pre_cx_timeout: 7
+# After (15:23:23 UTC)
+listener.0.0.0.0_8085.downstream_cx_active: 3
+listener.0.0.0.0_8085.downstream_pre_cx_active: 0
+listener.0.0.0.0_8085.downstream_pre_cx_timeout: 7</code></pre></div>
+<p>The <code>downstream_cx_active: 3</code> after the test is the three 355-second connections that exceeded the NLB idle timeout. The clients received a <code>connection reset</code>, but the close did not reach Envoy, and the value was still 3 when I read it again 4 minutes later. The same value remained after the client IP preservation test, and in the test with the listener filter timeout set to 360 seconds Envoy cleaned up these sockets through the timeout.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s7"><header class="sec-head"><h2>6. Choosing a fix by setup, and where to look first</h2><p class="lede">The three fixes change different components, so choose by which of the client, the NLB and the gateway you are able to change.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="nlb-proxy-protocol-v2-header-timing-envoy-timeout-assets/fig03-fix-positions-en.png" alt="The components the three fixes change. In the baseline the TCP listener of the NLB sends the PPv2 header with the client's first data, and the gateway waits 15 seconds for the header and then closes the connection. Fix 1 changes only the listener filter timeout of the gateway to 360 seconds, and the header timing stays the same. Fix 2 disables PPv2 and enables client IP preservation on the NLB target group and removes the PROXY protocol filter from the gateway, so there is no header. In fix 3 the client connects with TLS and the NLB listener is changed to TLS, so the header arrives right after the target connection opens, and the gateway is not changed" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 3.</b> The components the three fixes change, when the header arrives, and the limits that remain</figcaption></figure>
+<p>With all three fixes the first request succeeded for waits within the NLB idle timeout, so the results alone do not rank them. Each fix changes a different component and leaves a different limit once applied. The table below sorts the limits seen in the tests by setup.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Setup</th><th>Fix that fits</th><th>What to check before applying</th></tr>
+</thead>
+<tbody>
+<tr><td>The client and the NLB stay as they are and only the gateway configuration can change</td><td>Longer listener filter timeout</td><td>One socket left in Envoy for every connection that sends no request; the EnvoyFilter when upgrading Istio</td></tr>
+<tr><td>Clients are all outside the cluster and PPv2 is used only to learn the client IP</td><td>Client IP preservation</td><td>The switch order, whether the targets are in the same VPC as the NLB, and whether there is a PrivateLink or transit gateway path</td></tr>
+<tr><td>Workloads inside the cluster call the gateway through the NLB address</td><td>Longer listener filter timeout, or a TLS listener</td><td>With client IP preservation a Pod on the gateway's node cannot connect</td></tr>
+<tr><td>Clients are able to connect with TLS</td><td>TLS listener</td><td>The certificate, the order of moving clients to the TLS listener, and the idle timeout that cannot be changed</td></tr>
+<tr><td>The wait before the first request is longer than the NLB idle timeout</td><td>Client IP preservation with TCP keepalive on the client</td><td>On a TCP listener with PPv2 the keepalive replies do not come back to the client</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 6.</b> The fix that fits each setup and what to check before applying it</p>
+<p>Until a fix is applied, reduce the symptom on the client side. Send the first request right after connecting, or do not keep a connection opened ahead of time for longer than Envoy's listener filter timeout. The client does not learn of the close in advance, so have it retry on a new connection when a request that gives the same result when sent again gets a <code>connection reset</code>.</p>
+<p>If you suspect the same symptom, I recommend checking the <code>downstream_pre_cx_timeout</code> counter of the Envoy listener first. This counter rose by 1 for every connection closed without a header. If it is rising, check the PPv2 attribute of the target group and how long clients wait between connecting and sending their first request.</p>
+<p>The <code>header_placement</code> attribute, which is said to change when the header is sent, is not recognized by the API, so a target group with it applied could not be tested. I also found no public material on whether AWS applies it on request. A setup that raises both the TCP idle timeout of the NLB and the Envoy timeout was not tested either. The <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/update-idle-timeout.html" target="_blank" rel="noopener">documentation</a> says that when you set the idle timeout higher than the default, you should verify that the connection tracking timeout of the target's network interface is equal to or greater than that value.</p>
+<details class="more"><summary><span>Check commands: the Envoy counters and the target group attributes</span></summary><div class="more-body prose">
+<p>These commands read the per-listener counters from Envoy in the gateway Pod and the two attributes of the NLB target group. The output is from the unchanged listener (TCP port 80, Envoy port 8080) and its target group, and the counter value of 12 is the total number of connections made to fail in the tests of this post.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Connections closed without a header (cumulative) and sockets waiting for a header right now
+$ kubectl -n nlbpp exec deploy/ppgw -c istio-proxy -- pilot-agent request GET \
+    'stats?filter=listener\.0\.0\.0\.0_8080\.downstream_pre_cx_(timeout|active)'
+listener.0.0.0.0_8080.downstream_pre_cx_active: 0
+listener.0.0.0.0_8080.downstream_pre_cx_timeout: 12
+
+# The PPv2 and client IP preservation attributes of the target group
+$ aws elbv2 describe-target-group-attributes --target-group-arn &lt;target-group-arn&gt; \
+    --query "Attributes[?Key=='proxy_protocol_v2.enabled'||Key=='preserve_client_ip.enabled'].[Key,Value]" --output text
+proxy_protocol_v2.enabled	true
+preserve_client_ip.enabled	false</code></pre></div>
+</div></details>
+<details class="more"><summary><span>What was not tested</span></summary><div class="more-body prose">
+<ul>
+<li>A target group with the <code>header_placement</code> attribute applied. The API did not recognize the attribute key.</li>
+<li>A setup with the TCP idle timeout of the NLB set higher than the default and Envoy's listener filter timeout set higher than that.</li>
+<li>A gateway with PROXY protocol enabled through Istio's <code>gatewayTopology</code> setting. This test added the listener filter with an EnvoyFilter. The method described in the Istio <a href="https://istio.io/latest/docs/ops/configuration/traffic-management/network-topologies/" target="_blank" rel="noopener">documentation</a> uses the same Envoy listener filter, but I did not check whether the timeout value is the same.</li>
+<li>A TLS listener with the target group protocol set to TLS, which encrypts the traffic between the NLB and the gateway.</li>
+<li>The share of failed same-node connections in a setup with several gateway Pods or with gateway Pods on several nodes.</li>
+<li>Other Regions and other accounts. All results come from one account in the Seoul Region.</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/edit-target-group-attributes.html" target="_blank" rel="noopener">Edit target group attributes for your Network Load Balancer</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/network-load-balancers.html" target="_blank" rel="noopener">Network Load Balancers (Connection idle timeout)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/update-idle-timeout.html" target="_blank" rel="noopener">Update the TCP idle timeout for your Network Load Balancer listener</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/APIReference/API_TargetGroupAttribute.html" target="_blank" rel="noopener">TargetGroupAttribute (Elastic Load Balancing API Reference)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://docs.aws.amazon.com/transfer/latest/userguide/working-with-nlb.html" target="_blank" rel="noopener">Working with Network Load Balancers (AWS Transfer Family)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/listener/v3/listener.proto" target="_blank" rel="noopener">Listener configuration (proto)</a></td><td class="nowrap"><span class="l-ko">Envoy 문서</span><span class="l-en">Envoy docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://www.envoyproxy.io/docs/envoy/latest/configuration/listeners/stats" target="_blank" rel="noopener">Listener statistics</a></td><td class="nowrap"><span class="l-ko">Envoy 문서</span><span class="l-en">Envoy docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://www.envoyproxy.io/docs/envoy/latest/configuration/listeners/listener_filters/proxy_protocol" target="_blank" rel="noopener">Proxy Protocol listener filter</a></td><td class="nowrap"><span class="l-ko">Envoy 문서</span><span class="l-en">Envoy docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/listener/proxy_protocol/v3/proxy_protocol.proto" target="_blank" rel="noopener">Proxy Protocol Filter (proto)</a></td><td class="nowrap"><span class="l-ko">Envoy 문서</span><span class="l-en">Envoy docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt" target="_blank" rel="noopener">The PROXY protocol, versions 1 and 2</a></td><td class="nowrap"><span class="l-ko">규격</span><span class="l-en">Specification</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://istio.io/latest/docs/ops/configuration/traffic-management/network-topologies/" target="_blank" rel="noopener">Configuring Gateway Network Topology</a></td><td class="nowrap"><span class="l-ko">Istio 문서</span><span class="l-en">Istio docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-12"><td class="num"><b>12</b></td><td class="t"><a href="https://pkg.go.dev/github.com/pires/go-proxyproto@v0.13.0" target="_blank" rel="noopener">go-proxyproto v0.13.0 README</a></td><td class="nowrap"><span class="l-ko">오픈소스 문서</span><span class="l-en">Open-source docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">2026년 12월 15일(UTC)에 서울 리전(ap-northeast-2)의 EKS 클러스터(Kubernetes 1.37)에서 확인했습니다. 게이트웨이는 Istio 1.30.9의 ingress gateway(Envoy 1.38.10) Pod 1개입니다. 이 Pod를 AWS Load Balancer Controller v3.7.1의 TargetGroupBinding으로 내부용 NLB의 IP 유형 대상 그룹에 등록했습니다. 클라이언트는 다른 가용 영역의 노드에서 실행한 Pod이고 같은 노드 접속 테스트만 게이트웨이와 같은 노드의 Pod에서 실행했습니다.</span><span class="l-en">Checked on December 15, 2026 (UTC) on an EKS cluster (Kubernetes 1.37) in the Seoul Region (ap-northeast-2). The gateway was one Pod of the Istio 1.30.9 ingress gateway (Envoy 1.38.10). The Pod was registered in IP-type target groups of an internal NLB through a TargetGroupBinding of the AWS Load Balancer Controller v3.7.1. The client was a Pod on a node in another Availability Zone; only the same-node test ran from a Pod on the gateway's node.</span></p>
+<p><span class="l-ko">해결책은 리스너 하나(86번 포트)에 하나씩 적용하고 다음 해결책을 적용하기 전에 원래 설정으로 되돌렸습니다. 해결책마다 대기 시간 9단계(0초에서 355초)를 3회 반복했고 keepalive, 같은 노드 접속, 설정 전환은 조건마다 1회 실행했습니다. 전환 중에 실패한 횟수는 1초 간격의 새 연결로 센 값이어서 다음 단계를 실행한 시각과 NLB 노드에 설정이 반영된 시각에 따라 달라집니다.</span><span class="l-en">Each fix was applied to one listener (port 86) and the original settings were restored before the next fix. For each fix the 9 wait times (0 to 355 seconds) were run 3 times; the keepalive test, the same-node test and each switch were run once per condition. The number of failures during a switch was counted with one new connection per second, so it depends on when the next step was run and when the setting reached each NLB node.</span></p>
+<p><span class="l-ko">헤더가 도착한 시각은 대상 Pod가 기록한 값과 두 Pod의 패킷 캡처에서 얻었고 두 노드의 시계 차이(수 ms 이내)를 포함합니다. 응답 시간은 비교하지 않았습니다.</span><span class="l-en">Header arrival times come from the log of the target Pod and from packet captures on both Pods, and include the clock difference between the two nodes (within a few ms). Response times were not compared.</span></p>
+<p><span class="l-ko">대상 그룹 속성 header_placement는 API가 인식하지 않아 적용된 상태를 테스트하지 못했습니다. NLB의 TCP 유휴 제한 시간을 350초보다 길게 바꾼 구성, Istio의 gatewayTopology 설정으로 프록시 프로토콜을 활성화한 게이트웨이, 다른 리전과 다른 계정은 테스트하지 않았습니다. 문서의 내용은 2026년 12월 15일에 확인했습니다.</span><span class="l-en">The target group attribute header_placement is not recognized by the API, so a target group with it applied could not be tested. A TCP idle timeout longer than 350 seconds on the NLB, a gateway with PROXY protocol turned on through Istio's gatewayTopology setting, and other Regions and accounts were not tested. The documentation was checked on December 15, 2026.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  /* 접는 상자: 인쇄할 때는 모두 펼친다 */
+  window.addEventListener('beforeprint',function(){var ds=document.querySelectorAll('details.more');for(var i=0;i<ds.length;i++){ds[i].setAttribute('open','')}});
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
