@@ -1,0 +1,994 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NVIDIA GPU 구조로 읽는 Amazon EC2 GPU 인스턴스</title>
+<meta name="description" content="Amazon EC2 GPU 인스턴스의 스펙 표를 NVIDIA GPU의 구조에서 출발해 읽는 방법을 정리했습니다. GPU 한 장의 메모리, 인스턴스 안의 GPU 연결, 인스턴스 사이의 네트워크 가운데 내 워크로드의 속도를 정하는 항목을 선택하게 됩니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/aiml/nvidia-gpu-architecture-and-ec2-gpu-instances/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+/* 고지: 게시일 줄 아래에 한 줄을 통째로 쓴다. 옮겨 싣는 글에는 없다 */
+.meta-top .notice{flex-basis:100%}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:4px 0 0;font-size:17px;line-height:1.6;color:var(--ink)}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 맥 터미널 창 모양의 상자. 제목 줄에 창 버튼 셋, 언어 이름, 복사 버튼이 있고 두 테마에서 같은 어두운 창이다 */
+.snippet{border:1px solid #404754;border-radius:10px;background:#181d25;color:#edf1f7;overflow:hidden;min-width:0;color-scheme:dark}
+.snippet-bar{display:flex;align-items:center;gap:12px;min-height:40px;padding:6px 10px 6px 14px;background:linear-gradient(#343b46,#292f39);border-bottom:1px solid #141922}
+.snippet-bar::before{content:"";flex:0 0 auto;width:11px;height:11px;margin-right:36px;border-radius:50%;background:#ff5f57;box-shadow:18px 0 0 #febc2e,36px 0 0 #28c840}
+.snippet-bar .lang{flex:1 1 auto;min-width:0;font-family:var(--f-mono);font-size:12px;color:#aab7c8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent;color:inherit}
+button.copy{flex:0 0 auto;font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid #8d99a8;border-radius:6px;background:transparent;color:#e5e9ef;cursor:pointer}
+button.copy:hover{background:#414d5c;border-color:#e5e9ef}
+button.copy:focus-visible{outline:2px solid #e5e9ef;outline-offset:2px}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:#7fd6a1;color:#7fd6a1}
+/* 접는 상자: 명령, 로그, 전체 결과처럼 따라 하거나 검증하려는 독자가 펼쳐 보는 내용 */
+details.more{border:1px solid var(--line);border-radius:10px;background:var(--surface);min-width:0}
+details.more>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;font-size:13.5px;font-weight:700;color:var(--ink);cursor:pointer;list-style:none;border-radius:10px}
+details.more>summary::-webkit-details-marker{display:none}
+details.more>summary::before{content:"";flex:none;width:6px;height:6px;margin-left:2px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s}
+details.more[open]>summary::before{transform:rotate(45deg)}
+details.more>summary::after{content:"펼치기";margin-left:auto;font-size:12px;font-weight:400;color:var(--muted);white-space:nowrap}
+details.more[open]>summary::after{content:"접기"}
+html[data-lang="en"] details.more>summary::after{content:"Show"}
+html[data-lang="en"] details.more[open]>summary::after{content:"Hide"}
+details.more>summary:hover{color:var(--accent)}
+details.more[open]>summary{background:var(--soft);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.more-body{padding:16px 16px 18px}
+.more-body>:first-child{margin-top:0}
+.prose>details.more{margin-top:20px}
+.prose>details.more+*{margin-top:20px}
+.prose>details.more+details.more{margin-top:8px}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{font-weight:700;white-space:nowrap}
+.pill.good{color:var(--good)}
+.pill.warn{color:var(--warn)}
+.pill.bad{color:var(--bad)}
+.pill.info{color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy,details.more>summary::after{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  .snippet{background:#ffffff;color:#15202b;border-color:#d9e0e7}
+  .snippet-bar{background:none;border-bottom-color:#d9e0e7}
+  .snippet-bar::before{display:none}
+  .snippet-bar .lang{color:#5a6774}
+  details.more{break-inside:auto}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-15</span><span class="l-en">Published 2026-12-15</span></span><span>AIML</span><span><span class="l-ko">읽는 시간 7분</span><span class="l-en">7 min read</span></span><span class="wide basis" data-storyline="anatomy"><span class="l-ko">문서 정리: NVIDIA와 AWS의 공식 문서, 제품 페이지, 발표 글, 2026-12-15 확인, 직접 실행한 테스트 없음</span><span class="l-en">From the documentation: Official NVIDIA and AWS documentation, product pages and announcements, checked on 2026-12-15; nothing was run</span></span><span class="wide notice"><span class="l-ko">이 글은 AWS의 공식 입장과 무관하며 개인이 테스트한 환경과 결과입니다.</span><span class="l-en">This post does not represent the official position of AWS. It reports the environment and the results of the author's own tests.</span></span></div>
+<h1><span class="l-ko">NVIDIA GPU 구조로 읽는 Amazon EC2 GPU 인스턴스</span><span class="l-en">Reading Amazon EC2 GPU instances through NVIDIA GPU architecture</span></h1>
+<p class="thesis"><span class="l-ko">Amazon Elastic Compute Cloud(Amazon EC2, 이하 EC2)의 GPU 인스턴스에서 워크로드의 속도를 정하는 것은 세 가지 구조입니다. GPU 한 장의 메모리 용량과 메모리 대역폭(메모리에서 데이터를 읽고 쓰는 속도), 한 인스턴스 안에서 GPU끼리 연결하는 방식, 인스턴스 사이의 네트워크입니다. NVIDIA와 AWS의 공식 문서를 Turing부터 Rubin 세대까지 대조해 칩, 인스턴스, 클러스터의 3개 레이어로 정리했습니다. 같은 B200 GPU에서도 GPU 안의 메모리는 초당 8 TB를 읽고 쓰는데 인스턴스 사이의 네트워크는 GPU 한 장에 초당 50 GB를 보냅니다. 참조 문서의 값이 다른 곳은 본문에 밝혀두었습니다.</span><span class="l-en">On a GPU instance of Amazon Elastic Compute Cloud (Amazon EC2, EC2 below), three structures set the speed of a workload. They are the memory capacity and memory bandwidth of one GPU (the rate at which data is read from and written to the memory), the way the GPUs inside one instance are linked, and the network between instances. I compared the official NVIDIA and AWS documents from the Turing to the Rubin generation and arranged them in three layers: chip, instance and cluster. On the same B200 GPU, the memory inside the GPU reads and writes 8 TB per second, while the network between instances carries 50 GB per second for each GPU. The places where the reference documents give different values are named in the text.</span></p>
+<div class="tags"><span>#NVIDIA GPU</span><span>#Amazon EC2</span><span>#P instances</span><span>#G instances</span><span>#NVLink</span><span>#Elastic Fabric Adapter</span><span>#Capacity Blocks for ML</span><span>#Amazon FSx for Lustre</span></div>
+<ul class="facts"><li><span class="l-ko"><b>이름</b> <code>p5en.48xlarge</code>는 계열, 세대, 옵션, 크기 순서로 읽으며 P 계열에는 GPU 사이의 전용 연결인 NVLink가 있습니다.</span><span class="l-en"><b>Name</b> <code>p5en.48xlarge</code> reads as series, generation, options and size, and the P series has NVLink, a dedicated link between GPUs.</span></li><li><span class="l-ko"><b>칩</b> GPU 한 장은 연산 단위인 SM(Streaming Multiprocessor) 수백 개와 그 옆에 쌓은 메모리인 HBM(High Bandwidth Memory)을 한 패키지에 묶은 장치입니다.</span><span class="l-en"><b>Chip</b> One GPU is a few hundred compute units called SMs (streaming multiprocessors) and, next to them, stacked memory called HBM (high bandwidth memory).</span></li><li><span class="l-ko"><b>인스턴스</b> 한 인스턴스의 GPU 8장은 NVLink를 서로 이어 주는 스위치인 NVSwitch로 연결되며 P6 계열에서 GPU당 대역폭은 1.8 TB/s입니다.</span><span class="l-en"><b>Instance</b> The 8 GPUs of one instance are joined by NVSwitch, a switch that connects NVLink links, at 1.8 TB/s per GPU on the P6 series.</span></li><li><span class="l-ko"><b>클러스터</b> 인스턴스 사이는 OS 커널을 거치지 않는 네트워크 장치인 EFA(Elastic Fabric Adapter)로 연결하므로 통신이 잦은 병렬화는 한 인스턴스의 NVLink 안에 두는 것이 유리합니다.</span><span class="l-en"><b>Cluster</b> Instances are joined by EFA (Elastic Fabric Adapter), a network device that bypasses the OS kernel, so parallel work that exchanges data often is better kept inside the NVLink of one instance.</span></li><li><span class="l-ko"><b>구매</b> 서울 리전에서 Capacity Blocks for ML(기간을 정해 GPU 용량을 예약하는 구매 방법)로 예약하는 크기는 <code>p6-b300.48xlarge</code>와 <code>p5en.48xlarge</code>입니다.</span><span class="l-en"><b>Purchase</b> In the Seoul Region, the sizes that Capacity Blocks for ML (a way to reserve GPU capacity for a set period) offers are <code>p6-b300.48xlarge</code> and <code>p5en.48xlarge</code>.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">인스턴스 이름에 든 GPU 세대와 연결 구조</a><a href="#ko-s2">1. GPU 한 장의 내부: SM, Tensor Core, HBM</a><a href="#ko-s3">2. 세대마다 달라진 정밀도, 메모리, 연결</a><a href="#ko-s4">3. 한 인스턴스 안의 GPU 연결: NVSwitch, NVL72, PCIe</a><a href="#ko-s5">4. 스펙 표의 컬럼을 읽는 순서</a><a href="#ko-s6">5. 클러스터에서 학습 스텝 하나가 지나는 경로</a><a href="#ko-s7">6. 워크로드별로 먼저 볼 항목</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">GPU generation and link structure inside an instance name</a><a href="#en-s2">1. Inside one GPU: SMs, Tensor Cores, HBM</a><a href="#en-s3">2. Precision, memory and links across generations</a><a href="#en-s4">3. GPU links inside one instance: NVSwitch, NVL72, PCIe</a><a href="#en-s5">4. Order for reading the columns of a spec table</a><a href="#en-s6">5. Path of one training step through a cluster</a><a href="#en-s7">6. Items to read first for each workload</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>인스턴스 이름에 든 GPU 세대와 연결 구조</h2></header><div class="prose">
+<p>GPU 인스턴스를 선택하는 일은 대개 스펙 표에서 시작합니다. 그런데 GPU 메모리, NVLink, EFA 같은 컬럼이 어떤 구조에서 나온 값인지 모르면 표의 숫자는 가격을 비교하는 데에만 쓰입니다.</p>
+<p>스펙 표의 컬럼은 서로 다른 3개 레이어에서 나옵니다. GPU 메모리와 메모리 대역폭은 칩 한 장의 구조에서, NVLink는 한 인스턴스 안의 GPU 연결에서, EFA는 인스턴스 사이의 네트워크에서 나옵니다. 워크로드가 어느 레이어까지 쓰는지 알면 먼저 볼 컬럼이 정해집니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="nvidia-gpu-architecture-and-ec2-gpu-instances-assets/fig01-gpu-ec2-mapping.png" alt="NVIDIA GPU 세대와 EC2 P 계열, G 계열의 대응표, 인스턴스 이름을 계열과 세대와 옵션과 크기로 읽는 법, P 계열과 G 계열의 구조 차이를 정리한 인포그래픽" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> NVIDIA GPU 세대와 EC2 GPU 인스턴스 계열의 대응, 이름 읽는 법, P 계열과 G 계열의 구조 차이</figcaption></figure>
+<p>인스턴스 이름은 계열, 세대, 옵션, 크기 순서입니다. <code>p5en.48xlarge</code>에서 <code>p</code>는 GPU 가속 계열이고 <code>5</code>는 세대입니다. <code>e</code>는 GPU 메모리 확장, <code>n</code>은 네트워크와 블록 스토리지 서비스인 Amazon EBS의 최적화이며 <code>48xlarge</code>는 크기입니다. <code>p6-b200</code>처럼 하이픈 뒤에 GPU 이름을 붙인 계열도 있습니다.</p>
+<p>P 계열은 학습과 추론, 고성능 컴퓨팅에, G 계열은 추론과 그래픽에 주로 쓰입니다. 구조에서 가장 큰 차이는 GPU 사이의 전용 연결입니다. P 계열에서 GPU가 여러 장인 크기는 GPU끼리 NVLink로 연결됩니다. AWS 문서의 G 계열 항목에는 NVLink가 나오지 않습니다.</p>
+<p>이 글이 답할 질문은 스펙 표의 컬럼 가운데 어느 것이 내 워크로드의 속도를 정하는지입니다.</p>
+<details class="more"><summary><span>GPU 세대와 EC2 인스턴스 계열 대응표</span></summary><div class="more-body prose">
+<p>NVIDIA의 아키텍처 세대마다 EC2에서 쓰는 GPU와 인스턴스 계열입니다. 세대 이름과 GPU 이름은 NVIDIA 문서, 계열 이름은 <a href="https://docs.aws.amazon.com/ec2/latest/instancetypes/ac.html" target="_blank" rel="noopener">EC2 가속 컴퓨팅 인스턴스 스펙 문서</a>의 표기입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>아키텍처</th><th>GPU</th><th>P 계열</th><th>G 계열</th></tr>
+</thead>
+<tbody>
+<tr><td>Turing</td><td>T4, T4G</td><td>없음</td><td>G4dn, G5g</td></tr>
+<tr><td>Ampere</td><td>A100, A10G</td><td>P4d, P4de</td><td>G5</td></tr>
+<tr><td>Ada Lovelace</td><td>L4, L40S</td><td>없음</td><td>G6, Gr6, G6f, Gr6f, G6e</td></tr>
+<tr><td>Hopper</td><td>H100, H200</td><td>P5, P5e, P5en</td><td>없음</td></tr>
+<tr><td>Blackwell</td><td>B200, GB200, RTX PRO 6000과 4500 Blackwell Server Edition</td><td>P6-B200, P6e-GB200</td><td>G7e, G7</td></tr>
+<tr><td>Blackwell Ultra</td><td>B300, GB300</td><td>P6-B300, P6e-GB300</td><td>없음</td></tr>
+<tr><td>Rubin</td><td>Rubin</td><td>P7-Rubin, P7-VeraRubin, P7n-VeraRubin</td><td>없음</td></tr>
+</tbody>
+</table></div>
+<p class="cap">GPU 세대별 EC2 인스턴스 계열, 2026-12-15 문서 기준</p>
+<p>GB200과 GB300은 GPU 하나의 이름이 아닙니다. NVIDIA의 Arm 기반 CPU인 Grace 하나와 Blackwell GPU 두 장을 묶은 모듈과 그 모듈로 만든 시스템의 이름입니다. P7-VeraRubin도 같은 방식으로 Vera CPU와 Rubin GPU를 묶습니다.</p>
+</div></details>
+<details class="more"><summary><span>이름 규칙 문서의 표기와 그림 1의 차이</span></summary><div class="more-body prose">
+<p><a href="https://docs.aws.amazon.com/ec2/latest/instancetypes/instance-type-names.html" target="_blank" rel="noopener">인스턴스 타입 이름 규칙 문서</a>는 이름을 계열, 세대, 옵션의 세 자리로 설명합니다. GPU 인스턴스의 이름에 나오는 옵션을 문서의 표기대로 옮겼습니다.</p>
+<ul>
+<li><code>e</code>는 가속 컴퓨팅 계열에서 GPU 메모리 확장(extra GPU memory)입니다.</li>
+<li><code>n</code>은 "Network and EBS optimized"입니다. 그림 1은 "네트워크 최적화"로 줄여 적었습니다.</li>
+<li><code>b*00</code>과 <code>gb*00</code>은 NVIDIA Blackwell GPU를 쓴다는 표시입니다.</li>
+<li><code>d</code>는 인스턴스 스토어 볼륨, <code>g</code>는 AWS Graviton 프로세서입니다.</li>
+</ul>
+<p>이 문서에 없는 표기도 있습니다. G6f의 <code>f</code>, Gr6의 <code>Gr</code>, <code>rubin</code>과 <code>verarubin</code>은 옵션 목록에 없고 하이픈의 규칙을 적은 문장도 없습니다. G6f가 GPU를 나눠 쓰는 계열이라는 설명과 <code>gb200</code>, <code>verarubin</code>이 CPU와 GPU의 묶음이라는 설명은 계열별 제품 페이지에 있습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><h2>1. GPU 한 장의 내부: SM, Tensor Core, HBM</h2><p class="lede">GPU 한 장은 같은 연산 단위 수백 개와 메모리를 한 패키지에 묶은 장치이며 스펙 표의 GPU 메모리 컬럼은 이 메모리의 용량입니다.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="nvidia-gpu-architecture-and-ec2-gpu-instances-assets/fig02-gpu-chip-sm.png" alt="H100 칩의 구성, SM 한 개의 내부, Blackwell과 Rubin 세대의 변화, Tensor Core 세대별 정밀도를 네 구역으로 정리한 인포그래픽" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> H100 칩의 구성, SM 내부, Blackwell과 Rubin 세대의 변화, Tensor Core 세대별 정밀도</figcaption></figure>
+<p>P5 인스턴스의 GPU인 H100을 예로 들면, 서버용 형식 한 장에 SM이 132개 있습니다. SM은 GPU의 연산 단위이고 안에 처리 블록이 네 개 있습니다. 블록마다 정수와 부동소수점 연산기, 그리고 행렬 곱 전용 회로인 Tensor Core가 하나씩 있습니다. 딥러닝 연산의 대부분이 행렬 곱이어서 학습과 추론은 주로 Tensor Core에서 실행됩니다.</p>
+<p>SM 옆에는 HBM이 있습니다. 메모리 칩을 여러 층으로 쌓아 GPU와 같은 패키지에 넣은 메모리입니다. H100의 HBM은 용량이 80 GB이고 대역폭이 3.35 TB/s입니다.</p>
+<p>모델 파라미터와 중간 계산 결과가 모두 이 메모리에 올라갑니다. 그래서 용량은 올릴 모델의 크기를 정하고 대역폭은 Tensor Core에 데이터를 공급하는 속도의 상한이 됩니다.</p>
+<p>스펙 표에서 GPU 메모리는 두 값으로 읽습니다. GPU당 용량은 모델 하나가 GPU 한 장에 들어가는지를 알려 줍니다. 합계는 여러 GPU에 나눠 올릴 전체 크기를 알려 주는데, 나눠 올리면 GPU끼리 통신해야 하므로 GPU 사이의 연결 구조를 함께 봐야 합니다.</p>
+<details class="more"><summary><span>H100 칩의 수치</span></summary><div class="more-body prose">
+<p><a href="https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/" target="_blank" rel="noopener">NVIDIA의 Hopper 아키텍처 글</a>에서 NVLink를 쓰는 서버용 형식인 H100 SXM5의 값을 옮겼습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>값</th><th>비고</th></tr>
+</thead>
+<tbody>
+<tr><td>SM</td><td class="num">132개</td><td>전체 칩 설계는 144개, PCIe 형식은 114개</td></tr>
+<tr><td>GPC, TPC</td><td class="num">8개, 66개</td><td>SM을 묶는 상위 단위, TPC 하나에 SM 2개</td></tr>
+<tr><td>Tensor Core</td><td class="num">528개</td><td>SM마다 4개</td></tr>
+<tr><td>FP32 연산기</td><td class="num">16,896개</td><td>SM마다 128개</td></tr>
+<tr><td>L2 캐시</td><td class="num">50 MB</td><td>A100은 40 MB</td></tr>
+<tr><td>HBM</td><td class="num">80 GB</td><td>HBM3 스택 5개</td></tr>
+<tr><td>메모리 대역폭</td><td class="num">3.35 TB/s</td><td>H100 제품 페이지의 스펙 표 값</td></tr>
+<tr><td>NVLink</td><td class="num">18개</td><td>4세대 링크, 합계 대역폭은 표 1의 Hopper 값</td></tr>
+<tr><td>트랜지스터</td><td class="num">800억 개</td><td>TSMC 4N 공정</td></tr>
+</tbody>
+</table></div>
+<p class="cap">H100 SXM5의 칩 구성, NVIDIA 문서 기준</p>
+<p>그림 2의 "GPC당 TPC 9개"는 전체 칩 설계의 값입니다. H100 SXM5는 TPC가 66개여서 GPC마다 9개가 되지 않습니다.</p>
+</div></details>
+<details class="more"><summary><span>SM 한 개의 구성</span></summary><div class="more-body prose">
+<p>SM의 처리 블록 하나는 스레드 32개의 묶음인 warp 단위로 명령을 실행합니다. 블록의 구성은 Hopper 아키텍처 글의 SM 그림에 적힌 값입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구성 요소</th><th>블록마다</th><th>역할</th></tr>
+</thead>
+<tbody>
+<tr><td>Warp 스케줄러</td><td>1개</td><td>스레드 32개 묶음을 선택해 실행</td></tr>
+<tr><td>Register File</td><td>32비트 16,384개</td><td>스레드의 변수를 저장</td></tr>
+<tr><td>INT32, FP32, FP64 연산기</td><td>16개, 32개, 16개</td><td>정수와 부동소수점 연산</td></tr>
+<tr><td>Tensor Core</td><td>4세대 1개</td><td>행렬 곱</td></tr>
+<tr><td>LD/ST, SFU</td><td>있음</td><td>메모리 읽기와 쓰기, 지수와 삼각함수 같은 특수 함수</td></tr>
+</tbody>
+</table></div>
+<p class="cap">H100 SM의 처리 블록 하나, NVIDIA 문서 기준</p>
+<p>블록 네 개가 함께 쓰는 것은 L1 명령 캐시와 256 KB의 L1 데이터 캐시 겸 공유 메모리입니다. Hopper에서 더해진 TMA(Tensor Memory Accelerator)는 전역 메모리와 공유 메모리 사이에서 큰 데이터 블록을 옮기는 장치입니다. Thread Block Cluster는 여러 SM의 스레드가 서로의 공유 메모리에 직접 접근하게 합니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><h2>2. 세대마다 달라진 정밀도, 메모리, 연결</h2><p class="lede">세대가 바뀔 때 늘어난 것은 메모리 용량과 대역폭, GPU 간 연결 대역폭이며 줄어든 것은 연산에 쓰는 숫자의 비트 수입니다.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>Hopper (H200)</th><th>Blackwell</th><th>Blackwell Ultra</th><th>Rubin</th></tr>
+</thead>
+<tbody>
+<tr><td>GPU 메모리 최대</td><td>141 GB HBM3e</td><td>192 GB HBM3e</td><td>288 GB HBM3e</td><td>288 GB HBM4</td></tr>
+<tr><td>메모리 대역폭</td><td class="num">4.8 TB/s</td><td class="num">8 TB/s</td><td class="num">8 TB/s</td><td class="num">19.2 TB/s</td></tr>
+<tr><td>NVLink, GPU당</td><td class="num">900 GB/s</td><td class="num">1.8 TB/s</td><td class="num">1.8 TB/s</td><td class="num">3 TB/s</td></tr>
+<tr><td>가장 낮은 정밀도</td><td>FP8</td><td>FP4</td><td>FP4</td><td>FP4</td></tr>
+<tr><td>다이 수</td><td class="num">1</td><td class="num">2</td><td class="num">2</td><td class="num">2</td></tr>
+<tr><td>트랜지스터</td><td class="num">800억</td><td class="num">2,080억</td><td class="num">2,080억</td><td class="num">3,360억</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> NVIDIA 문서 기준 세대별 GPU 한 장의 값, 2026-12-15 확인. Rubin의 대역폭은 문서에 따라 22 TB/s와 3.6 TB/s로도 표기</p>
+<p>정밀도는 숫자 하나를 표현하는 비트 수입니다. FP8은 8비트, FP4는 4비트 부동소수점입니다. 비트 수가 줄면 같은 메모리에 더 많은 숫자가 들어가고 같은 대역폭으로 더 많은 숫자를 읽습니다. Tensor Core는 4세대(Hopper와 Ada Lovelace)에서 FP8을, 5세대(Blackwell)에서 FP4를 지원하기 시작했습니다.</p>
+<p>Blackwell부터는 GPU 한 장에 다이(실리콘 칩)가 두 개 들어갑니다. 두 다이는 10 TB/s의 전용 연결로 묶여 있고 소프트웨어에는 GPU 한 개로 보입니다.</p>
+<p>EC2에서는 이 세대가 P5(Hopper), P6(Blackwell과 Blackwell Ultra), P7(Rubin)의 숫자로 나타납니다. 다만 표 1의 메모리는 NVIDIA가 적은 세대별 최대값이고 EC2 인스턴스의 GPU당 용량은 이보다 작은 계열이 있습니다. 인스턴스별 값은 스펙 컬럼을 설명하는 챕터의 표 3에 있습니다.</p>
+<details class="more"><summary><span>Tensor Core 세대별 정밀도</span></summary><div class="more-body prose">
+<p>Tensor Core가 세대마다 더한 숫자 형식과 기능입니다. NVIDIA의 아키텍처 백서와 CUDA 문서를 대조했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Tensor Core</th><th>아키텍처</th><th>EC2에서 쓰는 GPU</th><th>더해진 형식과 기능</th></tr>
+</thead>
+<tbody>
+<tr><td>2세대</td><td>Turing</td><td>T4, T4G</td><td>INT8, INT4</td></tr>
+<tr><td>3세대</td><td>Ampere</td><td>A100, A10G</td><td>TF32, BF16, 2:4 희소 행렬, FP64(A100)</td></tr>
+<tr><td>4세대</td><td>Ada Lovelace, Hopper</td><td>L4, L40S, H100, H200</td><td>FP8, Transformer Engine</td></tr>
+<tr><td>5세대</td><td>Blackwell</td><td>B200, GB200, RTX PRO Blackwell</td><td>FP6, FP4, 2세대 Transformer Engine</td></tr>
+<tr><td>5세대</td><td>Blackwell Ultra</td><td>B300, GB300</td><td>FP4 연산 성능 1.5배, attention 연산 2배</td></tr>
+<tr><td>5세대</td><td>Rubin</td><td>Rubin</td><td>3세대 Transformer Engine</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Tensor Core 세대별로 더해진 형식, NVIDIA 문서 기준</p>
+<p>그림 2는 Turing에 "+FP16"을 적었는데 FP16은 그 앞 세대인 Volta에서 도입됐습니다. Turing 백서가 더했다고 적은 것은 INT8과 INT4입니다. Transformer Engine은 계층마다 정밀도를 선택해 적용하는 기능입니다. NVIDIA는 Hopper뿐 아니라 Ada Lovelace 세대의 L40S에도 이 이름을 적습니다.</p>
+</div></details>
+<details class="more"><summary><span>정밀도별 연산 성능과 NVIDIA 문서 사이의 차이</span></summary><div class="more-body prose">
+<p>GPU 한 장의 Tensor Core 연산 성능입니다. 단위 PFLOPS는 1초에 10<sup>15</sup>번의 부동소수점 연산입니다. 값은 희소 행렬 가속을 적용하지 않은 dense 기준입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>형식</th><th>Hopper (H200)</th><th>Blackwell</th><th>Blackwell Ultra</th><th>Rubin</th></tr>
+</thead>
+<tbody>
+<tr><td>FP8</td><td class="num">2</td><td class="num">5</td><td class="num">5</td><td class="num">17.5</td></tr>
+<tr><td>FP4 (NVFP4)</td><td>지원하지 않음</td><td class="num">10</td><td class="num">15</td><td class="num">35</td></tr>
+</tbody>
+</table></div>
+<p class="cap">GPU 한 장의 dense 연산 성능(PFLOPS), NVIDIA 문서 기준</p>
+<p>그림 2의 "B200: 5, 10 PFLOPS"는 NVIDIA 표의 "Blackwell" GPU 한 장의 값입니다. GPU 8장을 묶은 HGX B200 시스템은 FP4 dense가 72 PFLOPS로 적혀 있어 시스템 값과 혼동하지 않아야 합니다.</p>
+<p>Rubin은 NVIDIA 문서의 값이 서로 다릅니다. Vera Rubin NVL72 제품 페이지와 NVLink 페이지는 메모리 대역폭 19.2 TB/s, NVLink GPU당 3 TB/s로 적습니다. HGX 제품 페이지와 보도자료, 기술 블로그는 각각 22 TB/s와 3.6 TB/s로 적습니다. 이 글은 AWS의 P7 제품 페이지와 같은 앞쪽 값을 썼습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><h2>3. 한 인스턴스 안의 GPU 연결: NVSwitch, NVL72, PCIe</h2><p class="lede">P6-B200에서 GPU 한 장이 다른 GPU와 주고받는 대역폭은 같은 인스턴스 안에서 1.8 TB/s, 인스턴스 밖으로는 50 GB/s입니다.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="nvidia-gpu-architecture-and-ec2-gpu-instances-assets/fig03-gpu-interconnect.png" alt="NVSwitch로 GPU 8장을 연결한 인스턴스, NVLink 도메인 하나로 GPU 72장을 연결한 UltraServer, PCIe로 연결한 G 계열, 계층별 대역폭 비교를 정리한 인포그래픽" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 3.</b> 인스턴스 안의 GPU 연결 구조 세 가지와 계층별 대역폭</figcaption></figure>
+<p>P 계열의 8 GPU 인스턴스에서는 GPU 8장이 NVSwitch에 연결됩니다. 어느 GPU든 같은 인스턴스의 다른 GPU와 스위치 하나만 거쳐 통신합니다. GPU당 대역폭은 표 1의 NVLink 값과 같아서 P6 계열이 P5 계열의 두 배입니다.</p>
+<p>UltraServer는 이 범위를 인스턴스 여러 대로 넓힌 것입니다. <code>u-p6e-gb200x72</code>는 인스턴스 18대로 구성되고 인스턴스마다 GPU가 4장입니다. GPU 72장이 NVLink 도메인 하나에 들어가 서로 NVLink로 통신합니다.</p>
+<p>AWS 문서는 G 계열에 NVLink를 적지 않습니다. G7e와 G7에서 GPU가 둘 이상인 크기만 PCIe를 통한 GPU 간 직접 전송(GPUDirect P2P)을 지원한다고 적습니다. PCIe는 CPU와 GPU 같은 장치를 연결하는 범용 버스입니다. Gen5 x16의 대역폭은 NVLink 5의 약 14분의 1입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구간</th><th>연결</th><th>GPU 한 장 기준 대역폭</th></tr>
+</thead>
+<tbody>
+<tr><td>GPU 안, 메모리와 연산기 사이</td><td>HBM3e</td><td class="num">8 TB/s</td></tr>
+<tr><td>같은 인스턴스의 GPU 사이</td><td>NVLink 5, NVSwitch</td><td class="num">1.8 TB/s</td></tr>
+<tr><td>CPU와 GPU 사이</td><td>PCIe Gen5 x16</td><td class="num">128 GB/s (양방향 합계)</td></tr>
+<tr><td>다른 인스턴스의 GPU 사이</td><td>EFAv4</td><td class="num">400 Gbps (50 GB/s)</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> <code>p6-b200.48xlarge</code>의 구간별 대역폭. PCIe는 Gen5 x16 규격의 값이고 이 인스턴스의 PCIe 세대는 AWS 문서에서 확인하지 못함</p>
+<p>표 2에서 아래로 갈수록 대역폭이 줄어듭니다. 그래서 GPU끼리 데이터를 자주 주고받는 작업일수록 같은 NVLink 범위 안에 두는 것이 유리합니다. 인스턴스 경계를 넘는 통신은 횟수와 크기를 줄이는 쪽으로 설계합니다.</p>
+<details class="more"><summary><span>UltraServer의 구성과 수치</span></summary><div class="more-body prose">
+<p>UltraServer는 인스턴스 여러 대를 전용 가속기 연결로 묶은 단위입니다. AWS 제품 페이지와 Amazon EKS 문서의 값입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>UltraServer</th><th>구성</th><th>GPU</th><th>NVLink 합계</th></tr>
+</thead>
+<tbody>
+<tr><td><code>u-p6e-gb200x72</code></td><td><code>p6e-gb200.36xlarge</code> 18대</td><td>B200 72장</td><td class="num">130 TB/s</td></tr>
+<tr><td><code>u-p6e-gb200x36</code></td><td><code>p6e-gb200.36xlarge</code> 9대</td><td>B200 36장</td><td>표기 없음</td></tr>
+<tr><td><code>u-p7-verarubinx72</code></td><td><code>p7-verarubin.88xlarge</code> 18대</td><td>Rubin 72장</td><td class="num">216 TB/s</td></tr>
+</tbody>
+</table></div>
+<p class="cap">UltraServer의 구성, AWS 문서 기준</p>
+<p><code>p6e-gb200.36xlarge</code> 한 대는 Grace CPU 2개와 B200 GPU 4장이고 vCPU는 144개입니다. <code>p7-verarubin.88xlarge</code> 한 대는 Vera CPU 2개와 Rubin GPU 4장입니다. 두 타입 모두 UltraServer로만 제공됩니다. Rubin GPU 72개의 NVLink 합계는 NVIDIA 보도자료에 260 TB/s로도 적혀 있습니다.</p>
+<p>P6e-GB300 UltraServer는 2025년 12월에 출시가 발표됐고 제품 페이지는 GPU 메모리를 UltraServer당 20.7 TB로 적습니다. 그림 3과 그림 4의 "약 20TB"는 이 값을 줄여 적은 것입니다. 타입 이름과 GPU 수는 스펙 문서에 없습니다.</p>
+</div></details>
+<details class="more"><summary><span>G 계열의 GPU 분할과 직접 전송 지원 크기</span></summary><div class="more-body prose">
+<p>G6f와 Gr6f는 L4 GPU 한 장을 나눠 쓰는 계열입니다. <code>g6f.large</code>와 <code>g6f.xlarge</code>는 GPU의 8분의 1(3 GB), <code>g6f.2xlarge</code>는 4분의 1(6 GB), <code>g6f.4xlarge</code>와 <code>gr6f.4xlarge</code>는 2분의 1(12 GB)입니다.</p>
+<p>PCIe를 통한 GPU 간 직접 전송은 G7e의 <code>12xlarge</code> 이상과 G7의 <code>12xlarge</code>, <code>24xlarge</code>, <code>48xlarge</code>, <code>metal</code>에서 지원합니다. G6e, G6, G5, G4dn의 페이지에는 이 기능이 적혀 있지 않습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><h2>4. 스펙 표의 컬럼을 읽는 순서</h2><p class="lede">GPU당 메모리로 모델이 들어가는지 확인한 뒤 GPU 연결로 한 인스턴스 안의 병렬화를, 네트워크로 인스턴스 사이의 확장을 판단합니다.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="nvidia-gpu-architecture-and-ec2-gpu-instances-assets/fig04-instance-specs.png" alt="P 계열과 G 계열 인스턴스의 GPU 수, GPU 메모리, 메모리 대역폭, GPU 연결, 네트워크, 호스트 CPU를 비교한 스펙 표 인포그래픽" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 4.</b> P 계열과 G 계열의 인스턴스 스펙 비교</figcaption></figure>
+<div class="scroll"><table>
+<thead>
+<tr><th>인스턴스</th><th>GPU</th><th>GPU당 메모리</th><th>GPU 연결</th><th>네트워크</th></tr>
+</thead>
+<tbody>
+<tr><td><code>p5.48xlarge</code></td><td>H100 8장</td><td class="num">80 GB</td><td>NVSwitch, GPU당 900 GB/s</td><td>EFAv2 3.2 Tbps</td></tr>
+<tr><td><code>p5en.48xlarge</code></td><td>H200 8장</td><td class="num">141 GB</td><td>NVSwitch, GPU당 900 GB/s</td><td>EFAv3 3.2 Tbps</td></tr>
+<tr><td><code>p6-b200.48xlarge</code></td><td>B200 8장</td><td class="num">179 GB</td><td>NVLink 5, GPU당 1.8 TB/s</td><td>EFAv4 3.2 Tbps</td></tr>
+<tr><td><code>p6-b300.48xlarge</code></td><td>B300 8장</td><td class="num">268 GB</td><td>NVLink 5, GPU당 1.8 TB/s</td><td>EFAv4 6.4 Tbps</td></tr>
+<tr><td><code>p7-rubin.48xlarge</code></td><td>Rubin 8장</td><td class="num">252 GB</td><td>NVLink 6, 합계 24 TB/s</td><td>EFAv4 6.4 Tbps</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> P 계열 8 GPU 크기의 스펙, AWS 제품 페이지와 스펙 문서 기준, 2026-12-15 확인</p>
+<p>먼저 GPU당 메모리를 봅니다. 모델 파라미터와 추론 중에 쓰는 캐시가 GPU 한 장에 들어가면 GPU 사이의 통신이 필요 없습니다. 이때는 G 계열이나 <code>p5.4xlarge</code>처럼 GPU가 한 장인 크기가 후보가 됩니다.</p>
+<p>다음은 GPU 연결입니다. 모델을 여러 GPU에 나눠 올리면 GPU끼리 계산 단계마다 데이터를 주고받으므로 NVLink 대역폭이 처리량에 영향을 줍니다. 표 3에서 P6-B200과 P6-B300은 이 컬럼이 같고 GPU당 메모리와 네트워크가 다릅니다.</p>
+<p>마지막이 네트워크입니다. 인스턴스 한 대로 부족해 여러 대를 묶을 때 EFA의 대역폭과 세대를 봅니다. 호스트 CPU와 시스템 메모리는 데이터 전처리가 GPU의 속도를 따라가는지를 정합니다.</p>
+<details class="more"><summary><span>P 계열 전체 스펙</span></summary><div class="more-body prose">
+<p>P 계열에서 계열마다 가장 큰 크기의 값입니다. GPU 메모리는 GPU당 용량과 합계를 함께 적었습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>타입</th><th>GPU</th><th>GPU 메모리</th><th>GPU 연결</th><th>네트워크</th><th>호스트 CPU</th></tr>
+</thead>
+<tbody>
+<tr><td><code>p4d.24xlarge</code></td><td>A100 8장</td><td>40 GB, 합계 320 GB</td><td>NVSwitch 600 GB/s</td><td>EFA 400 Gbps</td><td>Intel Xeon (Cascade Lake)</td></tr>
+<tr><td><code>p4de.24xlarge</code></td><td>A100 8장</td><td>80 GB, 합계 640 GB</td><td>NVSwitch 600 GB/s</td><td>EFA 400 Gbps</td><td>Intel Xeon (Cascade Lake)</td></tr>
+<tr><td><code>p5.48xlarge</code></td><td>H100 8장</td><td>80 GB, 합계 640 GB</td><td>NVSwitch 900 GB/s</td><td>EFAv2 3.2 Tbps</td><td>AMD EPYC 7R13</td></tr>
+<tr><td><code>p5e.48xlarge</code></td><td>H200 8장</td><td>141 GB, 합계 1,128 GB</td><td>NVSwitch 900 GB/s</td><td>EFAv2 3.2 Tbps</td><td>AMD EPYC 7R13</td></tr>
+<tr><td><code>p5en.48xlarge</code></td><td>H200 8장</td><td>141 GB, 합계 1,128 GB</td><td>NVSwitch 900 GB/s</td><td>EFAv3 3.2 Tbps</td><td>Intel Xeon (Sapphire Rapids)</td></tr>
+<tr><td><code>p6-b200.48xlarge</code></td><td>B200 8장</td><td>179 GB, 합계 1,432 GB</td><td>NVLink 5, 1.8 TB/s</td><td>EFAv4 3.2 Tbps</td><td>Intel Xeon 5세대 (Emerald Rapids)</td></tr>
+<tr><td><code>p6-b300.48xlarge</code></td><td>B300 8장</td><td>268 GB, 합계 2,144 GB</td><td>NVLink 5, 1.8 TB/s</td><td>EFAv4 6.4 Tbps</td><td>Intel Xeon 5세대 (Emerald Rapids)</td></tr>
+<tr><td><code>p6e-gb200.36xlarge</code></td><td>B200 4장</td><td>185 GB, 합계 740 GB</td><td>NVLink 5, UltraServer 단위로 연결</td><td>EFAv4 3.2 Tbps</td><td>NVIDIA Grace (Arm)</td></tr>
+<tr><td><code>p7-rubin.48xlarge</code></td><td>Rubin 8장</td><td>252 GB, 합계 2,016 GB</td><td>NVLink 6, 합계 24 TB/s</td><td>EFAv4 6.4 Tbps</td><td>Intel Xeon 6 (Granite Rapids)</td></tr>
+<tr><td><code>p7-verarubin.88xlarge</code></td><td>Rubin 4장</td><td>288 GB, 합계 1,152 GB</td><td>NVLink 6, UltraServer 단위로 연결</td><td>600 Gbps</td><td>NVIDIA Vera (Arm)</td></tr>
+<tr><td><code>p7n-verarubin.88xlarge</code></td><td>Rubin 4장</td><td>288 GB, 합계 1,152 GB</td><td>NVLink 6, UltraServer 단위로 연결</td><td>EFAv5 6.4 Tbps</td><td>NVIDIA Vera (Arm)</td></tr>
+</tbody>
+</table></div>
+<p class="cap">P 계열의 스펙, AWS 제품 페이지와 스펙 문서 기준, 2026-12-15 확인</p>
+<p><code>p5.4xlarge</code>는 H100 한 장과 100 Gbps EFA를 가진 크기입니다. P 계열의 네트워크 하한을 그림 1은 400 Gbps로 적었는데 이 크기까지 넣으면 100 Gbps입니다.</p>
+<p>P7-Rubin의 메모리 대역폭과 NVLink는 그림 4에 "-"로 적혀 있습니다. AWS의 P7 제품 페이지는 GPU당 메모리 대역폭을 16 TB/s로, NVLink를 인스턴스 합계 24 TB/s로 적습니다.</p>
+</div></details>
+<details class="more"><summary><span>G 계열 전체 스펙과 EFA 지원 크기</span></summary><div class="more-body prose">
+<p>G 계열의 계열별 값입니다. 메모리 대역폭은 NVIDIA 제품 페이지의 값이고 나머지는 AWS 문서의 값입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>계열</th><th>GPU</th><th>최대 GPU 수</th><th>GPU당 메모리</th><th>메모리 대역폭</th><th>최대 네트워크</th><th>EFA</th><th>호스트 CPU</th></tr>
+</thead>
+<tbody>
+<tr><td>G7e</td><td>RTX PRO 6000 Blackwell Server Edition</td><td>8</td><td>96 GB</td><td>1,597 GB/s</td><td>1,600 Gbps</td><td>지원</td><td>Intel Xeon 5세대</td></tr>
+<tr><td>G7</td><td>RTX PRO 4500 Blackwell Server Edition</td><td>8</td><td>32 GB</td><td>800 GB/s</td><td>700 Gbps</td><td>지원</td><td>Intel Xeon 6 (커스텀)</td></tr>
+<tr><td>G6e</td><td>L40S</td><td>8</td><td>48 GB</td><td>864 GB/s</td><td>400 Gbps</td><td>지원</td><td>AMD EPYC 7R13</td></tr>
+<tr><td>G6</td><td>L4</td><td>8</td><td>24 GB</td><td>300 GB/s</td><td>100 Gbps</td><td><code>8xlarge</code> 이상</td><td>AMD EPYC 7R13</td></tr>
+<tr><td>Gr6</td><td>L4</td><td>1</td><td>24 GB</td><td>300 GB/s</td><td>25 Gbps</td><td><code>8xlarge</code></td><td>AMD EPYC 7R13</td></tr>
+<tr><td>G6f, Gr6f</td><td>L4 분할</td><td>2분의 1</td><td>3 GB에서 12 GB</td><td>표기 없음</td><td>최대 25 Gbps</td><td>지원하지 않음</td><td>AMD EPYC 7R13</td></tr>
+<tr><td>G5</td><td>A10G</td><td>8</td><td>24 GB</td><td>표기 없음</td><td>100 Gbps</td><td><code>8xlarge</code> 이상</td><td>AMD EPYC 7R32</td></tr>
+<tr><td>G5g</td><td>T4G</td><td>2</td><td>16 GB</td><td>표기 없음</td><td>최대 25 Gbps</td><td>지원하지 않음</td><td>AWS Graviton2</td></tr>
+<tr><td>G4dn</td><td>T4</td><td>8 (<code>metal</code>)</td><td>16 GB</td><td>320 GB/s 이상</td><td>100 Gbps (<code>metal</code>)</td><td><code>8xlarge</code> 이상</td><td>Intel Xeon (Cascade Lake)</td></tr>
+</tbody>
+</table></div>
+<p class="cap">G 계열의 스펙, AWS와 NVIDIA 문서 기준, 2026-12-15 확인</p>
+<p>그림 1과 그림 4는 EFA를 G7e, G7, G6e에만 적었습니다. AWS의 스펙 문서와 EFA 문서는 G6, Gr6, G5, G4dn도 위 표의 크기에서 EFA를 지원한다고 적습니다. EFA를 지원하지 않는 G 계열은 G5g, G6f, Gr6f입니다.</p>
+<p>그림 4에서 G6f와 Gr6f의 호스트 CPU는 "-"로 적혀 있는데 스펙 문서의 값은 AMD EPYC 7R13입니다. GPU 메모리에서 GPU 메모리로 바로 보내는 GPUDirect RDMA는 G 계열에서 G7과 G7e의 큰 크기만 지원합니다.</p>
+</div></details>
+<details class="more"><summary><span>AWS 문서의 값이 서로 다른 항목</span></summary><div class="more-body prose">
+<p>같은 항목을 AWS 페이지마다 다르게 적은 곳입니다. 이 글의 표는 제품 페이지의 값을 썼습니다.</p>
+<ul>
+<li>P6-B200의 GPU 메모리 합계는 제품 페이지와 스펙 문서가 1,432, 출시 발표 글이 1,440 GB입니다.</li>
+<li>P6-B300의 합계는 제품 페이지가 2,144 GB, 스펙 문서가 2,148 GiB입니다.</li>
+<li><code>p6e-gb200.36xlarge</code>의 네트워크는 P6 제품 페이지와 스펙 문서가 3.2 Tbps, 가속 컴퓨팅 제품 페이지가 1,600 Gbps입니다.</li>
+<li>GPU 메모리의 단위는 제품 페이지가 GB, 스펙 문서가 GiB입니다. G6e는 48 GB와 44 GiB로 숫자도 다릅니다.</li>
+<li><code>g7.metal</code>은 G7 제품 페이지와 발표 글에 있고 스펙 문서의 타입 목록에는 없습니다.</li>
+</ul>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><h2>5. 클러스터에서 학습 스텝 하나가 지나는 경로</h2><p class="lede">학습 스텝마다 반복되는 경로는 스토리지, 호스트, GPU 메모리, NVLink, EFA 순서이며 구간마다 대역폭과 배치 조건이 다릅니다.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="nvidia-gpu-architecture-and-ec2-gpu-instances-assets/fig05-training-cluster-detail.png" alt="서울 리전의 VPC 프라이빗 서브넷에서 S3, FSx for Lustre, 작업 스케줄러, Capacity Block으로 예약한 GPU 노드 두 대를 배치하고 학습 스텝의 경로를 번호 일곱 개로 표시한 상세 아키텍처" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 5.</b> P 계열 학습 클러스터의 상세 아키텍처. <code>p6-b300.48xlarge</code>를 Capacity Blocks for ML로 예약하는 참조 구성이고 직접 실행하지는 않았음</figcaption></figure>
+<p>그림 5는 GPU 노드 두 대로 줄여 표현한 학습 클러스터입니다. 회색 화살표는 작업마다 한 번이나 주기적으로 지나는 경로이고 주황 화살표는 학습 스텝마다 반복되는 경로입니다.</p>
+<p>스텝 하나는 호스트에서 시작합니다. 데이터 로더가 병렬 파일 시스템인 Amazon FSx for Lustre에서 데이터를 읽어 미니배치를 만들고 PCIe를 거쳐 GPU 메모리로 복사합니다. GPU 안에서는 Tensor Core가 HBM의 데이터를 읽어 계산합니다. 같은 노드의 GPU와는 NVLink로 중간 결과를 주고받습니다.</p>
+<p>다른 노드의 GPU와는 EFA로 통신합니다. GPUDirect RDMA를 사용하면 데이터를 호스트 메모리에 복사하지 않고 GPU 메모리에서 바로 보냅니다. <code>p6-b300.48xlarge</code>의 EFA 대역폭은 인스턴스 합계 6.4 Tbps여서 GPU 8장으로 나누면 한 장에 800 Gbps입니다.</p>
+<p>배치에도 조건이 있습니다. EFA 트래픽은 가용 영역과 VPC를 넘지 못합니다. 보안 그룹은 같은 보안 그룹과의 모든 트래픽을 허용해야 합니다. Capacity Block으로 예약한 인스턴스는 EC2 UltraCluster 안에 가깝게 자동으로 배치되고 배치 그룹은 지정하지 못합니다.</p>
+<details class="more"><summary><span>EFA와 배치 그룹의 조건</span></summary><div class="more-body prose">
+<p><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa.html" target="_blank" rel="noopener">EFA 문서</a>와 <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/placement-strategies.html" target="_blank" rel="noopener">배치 그룹 문서</a>의 내용입니다.</p>
+<ul>
+<li>EFA는 OS 커널을 거치지 않는 통신과 SRD(Scalable Reliable Datagram) 프로토콜을 쓰고 추가 요금이 없습니다.</li>
+<li>EFA 트래픽은 가용 영역과 VPC를 넘지 못하고 라우팅되지 않습니다.</li>
+<li>보안 그룹에 자기 자신을 대상으로 한 인바운드와 아웃바운드 전체 허용 규칙이 있어야 합니다.</li>
+<li>EFA 문서는 GPUDirect RDMA를 Accelerator Data Transfer라고 부르고 지원하는 타입을 표로 적습니다.</li>
+<li>클러스터 배치 그룹은 한 가용 영역 안에서 인스턴스를 가깝게 두는 설정이고 요금이 없습니다. Capacity Blocks는 배치 그룹을 지원하지 않습니다.</li>
+<li>네트워크 카드는 <code>p5.48xlarge</code>가 32개, <code>p5en.48xlarge</code>가 16개, <code>p6-b200.48xlarge</code>가 8개입니다.</li>
+</ul>
+</div></details>
+<details class="more"><summary><span>Capacity Blocks for ML의 예약 조건</span></summary><div class="more-body prose">
+<p><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-blocks.html" target="_blank" rel="noopener">Capacity Blocks for ML 문서</a>의 내용입니다.</p>
+<ul>
+<li>시작 시각은 최대 8주 뒤까지 정합니다.</li>
+<li>기간은 14일까지 1일 단위, 그 뒤로 182일까지 7일 단위입니다.</li>
+<li>블록 하나에 인스턴스 64대까지 예약합니다.</li>
+<li>요금은 예약할 때 선결제하고 예약은 취소하지 못합니다. Savings Plans와 예약 인스턴스 할인은 적용되지 않습니다.</li>
+<li>서울 리전에서 예약하는 크기는 <code>p6-b300.48xlarge</code>와 <code>p5en.48xlarge</code>입니다.</li>
+<li>UltraServer도 Capacity Blocks for ML로 예약합니다.</li>
+</ul>
+</div></details>
+<details class="more"><summary><span>스토리지 경로와 데이터 전송 요금</span></summary><div class="more-body prose">
+<p>Amazon FSx for Lustre는 Amazon S3 버킷과 연결하면 S3 객체를 파일로 보여 주고, 데이터 저장소 연결을 설정하면 변경된 파일을 S3로 자동으로 내보냅니다. EFA를 활성화한 파일 시스템은 스토리지에서 GPU 메모리로 바로 읽는 GPUDirect Storage를 지원합니다. 문서가 적은 클라이언트는 P5, P5e, P5en, P6-B200, P6-B300입니다. 파일 시스템과 클라이언트는 같은 가용 영역에 둡니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구간</th><th>요금</th></tr>
+</thead>
+<tbody>
+<tr><td>같은 가용 영역 안의 프라이빗 IP 통신</td><td>데이터 전송 요금 없음</td></tr>
+<tr><td>가용 영역을 넘는 통신</td><td>방향마다 GB당 0.01 USD</td></tr>
+<tr><td>S3 게이트웨이 엔드포인트</td><td>요금 없음</td></tr>
+<tr><td>NAT 게이트웨이</td><td>시간당 0.059 USD와 GB당 0.059 USD</td></tr>
+<tr><td>인터페이스 엔드포인트</td><td>가용 영역마다 시간당 0.013 USD와 GB당 0.01 USD</td></tr>
+</tbody>
+</table></div>
+<p class="cap">서울 리전의 네트워크 요금, 2026-12-15 AWS Price List API 기준</p>
+<p>노드가 S3에서 데이터를 직접 읽는 구성에서는 NAT 게이트웨이 대신 S3 게이트웨이 엔드포인트를 사용하면 데이터 처리 요금이 없습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s7"><header class="sec-head"><h2>6. 워크로드별로 먼저 볼 항목</h2><p class="lede">GPU 한 장에 들어가는 추론은 GPU당 메모리를, 여러 인스턴스에 걸친 학습은 GPU 연결과 네트워크와 예약 방법까지 함께 봅니다.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>워크로드</th><th>먼저 볼 항목</th><th>후보 계열</th></tr>
+</thead>
+<tbody>
+<tr><td>GPU 한 장에 들어가는 모델의 추론</td><td>GPU당 메모리, 메모리 대역폭</td><td>G 계열, <code>p5.4xlarge</code></td></tr>
+<tr><td>한 인스턴스의 여러 GPU에 나눈 추론과 학습</td><td>GPU 메모리 합계, NVLink 대역폭</td><td>P5, P5en, P6</td></tr>
+<tr><td>여러 인스턴스에 걸친 학습</td><td>EFA 대역폭과 세대, 배치, 예약 방법</td><td>P5en, P6-B300</td></tr>
+<tr><td>GPU 8장을 넘는 NVLink 범위가 필요한 학습</td><td>UltraServer의 GPU 수와 NVLink 합계</td><td>P6e-GB200, P7-VeraRubin</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 4.</b> 워크로드별로 먼저 볼 스펙 표의 항목과 후보 계열</p>
+<p>후보를 정한 다음에는 리전과 구매 방법을 확인합니다. 서울 리전의 문서 목록에는 P4d, P5, P5en, P6-B300과 G7을 뺀 G 계열이 있고 P6-B200과 P7 계열은 없습니다. 최신 세대의 P 계열은 기간을 정해 예약하는 Capacity Blocks for ML로 제공되는 경우가 많아 쓸 날짜와 기간을 먼저 정해야 합니다.</p>
+<p>이 글의 값은 모두 문서에서 가져왔고 직접 실행한 결과는 없습니다. 실제 처리량은 모델, 배치 크기, 데이터 로더에 따라 달라집니다. 후보를 둘로 좁힌 뒤 같은 작업을 짧게 실행해 비교하는 것을 권고합니다.</p>
+<p>새 계열이 나오면 같은 순서로 GPU당 메모리, 인스턴스 안의 GPU 연결, 인스턴스 사이의 네트워크부터 확인하면 됩니다.</p>
+<details class="more"><summary><span>서울 리전의 계열별 제공 여부와 구매 방법</span></summary><div class="more-body prose">
+<p><a href="https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-regions.html" target="_blank" rel="noopener">리전별 인스턴스 타입 문서</a>와 Capacity Blocks for ML 문서, 발표 글의 내용입니다.</p>
+<ul>
+<li>서울 리전의 가속 컴퓨팅 목록에 있는 GPU 계열은 G4dn, G5, G5g, G6, G6e, G6f, Gr6, Gr6f, G7e, P4d, P5, P5en, P6-B300입니다.</li>
+<li>P6-B300은 2026년 8월 20일에, G7e는 2026년 3월 9일에 서울 리전 제공이 발표됐습니다.</li>
+<li>G7은 2026년 11월 10일 발표 글의 리전 목록에 서울이 없습니다.</li>
+<li>P7-VeraRubin UltraServer는 버지니아 북부 리전에서, P7-Rubin은 오리건 리전에서 Capacity Blocks for ML로 제공됩니다.</li>
+<li>P6e-GB200 UltraServer는 댈러스 로컬 영역에서 Capacity Blocks for ML로 제공됩니다.</li>
+<li>스펙 문서에서 Spot을 지원하는 P 계열은 P4d부터 P6-B300까지이고 P6e-GB200과 P7 계열은 지원하지 않습니다.</li>
+<li>P6e-GB300 UltraServer는 발표 글이 AWS 영업 담당자에게 문의하라고 안내합니다.</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>GPU generation and link structure inside an instance name</h2></header><div class="prose">
+<p>Choosing a GPU instance usually starts from a spec table. Without knowing which structure a column such as GPU memory, NVLink or EFA comes from, the numbers in the table serve only to compare prices.</p>
+<p>The columns of a spec table come from three different layers. GPU memory and memory bandwidth come from the structure of one chip, NVLink from the GPU link inside one instance, and EFA from the network between instances. Once you know how far up these layers a workload reaches, the column to read first is settled.</p>
+<figure class="fig"><div class="canvas wide"><img src="nvidia-gpu-architecture-and-ec2-gpu-instances-assets/fig01-gpu-ec2-mapping-en.png" alt="Infographic that maps NVIDIA GPU generations to the EC2 P and G series, shows how to read an instance name as series, generation, options and size, and compares the structure of the P and G series" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> NVIDIA GPU generations and EC2 GPU instance families, how to read a name, and the structural difference between the P and G series</figcaption></figure>
+<p>An instance name is ordered as series, generation, options and size. In <code>p5en.48xlarge</code>, <code>p</code> is the GPU accelerated series and <code>5</code> is the generation. <code>e</code> stands for extra GPU memory, <code>n</code> for optimization of the network and of Amazon EBS, the block storage service, and <code>48xlarge</code> is the size. Some families add a GPU name after a hyphen, as in <code>p6-b200</code>.</p>
+<p>The P series is used mainly for training, inference and high performance computing, and the G series for inference and graphics. The largest structural difference is the dedicated link between GPUs. On P sizes with several GPUs, the GPUs are joined by NVLink. The G entries of the AWS documentation do not mention NVLink.</p>
+<p>The question this post answers is which column of the spec table sets the speed of your workload.</p>
+<details class="more"><summary><span>Map of GPU generations to EC2 instance families</span></summary><div class="more-body prose">
+<p>These are the GPUs and instance families that EC2 offers for each NVIDIA architecture generation. Generation and GPU names follow NVIDIA documents, and family names follow the <a href="https://docs.aws.amazon.com/ec2/latest/instancetypes/ac.html" target="_blank" rel="noopener">specifications page for EC2 accelerated computing instances</a>.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Architecture</th><th>GPU</th><th>P series</th><th>G series</th></tr>
+</thead>
+<tbody>
+<tr><td>Turing</td><td>T4, T4G</td><td>None</td><td>G4dn, G5g</td></tr>
+<tr><td>Ampere</td><td>A100, A10G</td><td>P4d, P4de</td><td>G5</td></tr>
+<tr><td>Ada Lovelace</td><td>L4, L40S</td><td>None</td><td>G6, Gr6, G6f, Gr6f, G6e</td></tr>
+<tr><td>Hopper</td><td>H100, H200</td><td>P5, P5e, P5en</td><td>None</td></tr>
+<tr><td>Blackwell</td><td>B200, GB200, RTX PRO 6000 and 4500 Blackwell Server Edition</td><td>P6-B200, P6e-GB200</td><td>G7e, G7</td></tr>
+<tr><td>Blackwell Ultra</td><td>B300, GB300</td><td>P6-B300, P6e-GB300</td><td>None</td></tr>
+<tr><td>Rubin</td><td>Rubin</td><td>P7-Rubin, P7-VeraRubin, P7n-VeraRubin</td><td>None</td></tr>
+</tbody>
+</table></div>
+<p class="cap">EC2 instance families by GPU generation, per the documentation on 2026-12-15</p>
+<p>GB200 and GB300 are not names of a single GPU. They name a module that joins one Grace CPU, the Arm-based CPU from NVIDIA, with two Blackwell GPUs, and the systems built from that module. P7-VeraRubin joins Vera CPUs and Rubin GPUs in the same way.</p>
+</div></details>
+<details class="more"><summary><span>Wording of the naming page and how Figure 1 differs</span></summary><div class="more-body prose">
+<p>The <a href="https://docs.aws.amazon.com/ec2/latest/instancetypes/instance-type-names.html" target="_blank" rel="noopener">instance type naming conventions page</a> describes a name in three positions: series, generation and options. The options that appear in GPU instance names are listed here in the wording of that page.</p>
+<ul>
+<li><code>e</code> means extra GPU memory for accelerated computing instance types.</li>
+<li><code>n</code> means "Network and EBS optimized". Figure 1 shortens it to network optimized.</li>
+<li><code>b*00</code> and <code>gb*00</code> mean that the type is accelerated by NVIDIA Blackwell GPUs.</li>
+<li><code>d</code> means instance store volumes, and <code>g</code> means AWS Graviton processors.</li>
+</ul>
+<p>Some parts are not on that page. The <code>f</code> of G6f, the <code>Gr</code> of Gr6, and <code>rubin</code> and <code>verarubin</code> are missing from the options list, and no sentence gives a rule for the hyphen. That G6f is a family with fractional GPUs, and that <code>gb200</code> and <code>verarubin</code> pair a CPU with GPUs, is stated on the product page of each family.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><h2>1. Inside one GPU: SMs, Tensor Cores, HBM</h2><p class="lede">One GPU is a package of a few hundred identical compute units and memory, and the GPU memory column of a spec table is the capacity of that memory.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="nvidia-gpu-architecture-and-ec2-gpu-instances-assets/fig02-gpu-chip-sm-en.png" alt="Infographic in four sections: the layout of the H100 chip, the inside of one SM, the changes in the Blackwell and Rubin generations, and Tensor Core precision by generation" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Layout of the H100 chip, inside an SM, changes in the Blackwell and Rubin generations, and Tensor Core precision by generation</figcaption></figure>
+<p>Take the H100, the GPU of P5 instances: one GPU in the server form factor has 132 SMs. An SM is the compute unit of a GPU and holds four processing blocks. Each block has integer and floating-point units and one Tensor Core, a circuit dedicated to matrix multiplication. Most deep learning computation is matrix multiplication, so training and inference run mainly on Tensor Cores.</p>
+<p>Next to the SMs sits the HBM. It is memory made of chips stacked in layers and placed in the same package as the GPU. The HBM of an H100 has a capacity of 80 GB and a bandwidth of 3.35 TB/s.</p>
+<p>Model parameters and intermediate results all live in this memory. Capacity therefore decides how large a model fits, and bandwidth is the upper bound on how fast data reaches the Tensor Cores.</p>
+<p>Read GPU memory in a spec table as two values. The capacity per GPU tells you whether one model fits on one GPU. The total tells you the size you can spread over several GPUs, and spreading a model makes the GPUs talk to each other, so the link between GPUs has to be read together with it.</p>
+<details class="more"><summary><span>Numbers of the H100 chip</span></summary><div class="more-body prose">
+<p>These values are for the H100 SXM5, the server form factor that uses NVLink, taken from <a href="https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/" target="_blank" rel="noopener">NVIDIA's post on the Hopper architecture</a>.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Value</th><th>Note</th></tr>
+</thead>
+<tbody>
+<tr><td>SMs</td><td class="num">132</td><td>144 in the full chip design, 114 in the PCIe form factor</td></tr>
+<tr><td>GPCs, TPCs</td><td class="num">8, 66</td><td>Units that group SMs, 2 SMs per TPC</td></tr>
+<tr><td>Tensor Cores</td><td class="num">528</td><td>4 per SM</td></tr>
+<tr><td>FP32 units</td><td class="num">16,896</td><td>128 per SM</td></tr>
+<tr><td>L2 cache</td><td class="num">50 MB</td><td>40 MB on the A100</td></tr>
+<tr><td>HBM</td><td class="num">80 GB</td><td>5 HBM3 stacks</td></tr>
+<tr><td>Memory bandwidth</td><td class="num">3.35 TB/s</td><td>Spec table of the H100 product page</td></tr>
+<tr><td>NVLink</td><td class="num">18 links</td><td>Fourth generation; the total bandwidth is the Hopper value in Table 1</td></tr>
+<tr><td>Transistors</td><td class="num">80 billion</td><td>TSMC 4N process</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Chip layout of the H100 SXM5, per NVIDIA documents</p>
+<p>The "9 TPCs per GPC" in Figure 2 is the value of the full chip design. The H100 SXM5 has 66 TPCs, which is fewer than 9 per GPC.</p>
+</div></details>
+<details class="more"><summary><span>Parts of one SM</span></summary><div class="more-body prose">
+<p>One processing block of an SM runs instructions on a warp, a group of 32 threads. The contents of a block are the values printed in the SM figure of the Hopper architecture post.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Part</th><th>Per block</th><th>Role</th></tr>
+</thead>
+<tbody>
+<tr><td>Warp scheduler</td><td>1</td><td>Picks a group of 32 threads and runs it</td></tr>
+<tr><td>Register file</td><td>16,384 entries of 32 bits</td><td>Holds the variables of the threads</td></tr>
+<tr><td>INT32, FP32, FP64 units</td><td>16, 32, 16</td><td>Integer and floating-point arithmetic</td></tr>
+<tr><td>Tensor Core</td><td>1, fourth generation</td><td>Matrix multiplication</td></tr>
+<tr><td>LD/ST, SFU</td><td>Present</td><td>Memory loads and stores; special functions such as exponent and trigonometry</td></tr>
+</tbody>
+</table></div>
+<p class="cap">One processing block of the H100 SM, per NVIDIA documents</p>
+<p>The four blocks share an L1 instruction cache and 256 KB of combined L1 data cache and shared memory. The TMA (Tensor Memory Accelerator), added in Hopper, moves large blocks of data between global memory and shared memory. A Thread Block Cluster lets the threads of several SMs access each other's shared memory directly.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><h2>2. Precision, memory and links across generations</h2><p class="lede">From one generation to the next, memory capacity, memory bandwidth and the bandwidth of the GPU link went up, and the number of bits per value used in computation went down.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Hopper (H200)</th><th>Blackwell</th><th>Blackwell Ultra</th><th>Rubin</th></tr>
+</thead>
+<tbody>
+<tr><td>Maximum GPU memory</td><td>141 GB HBM3e</td><td>192 GB HBM3e</td><td>288 GB HBM3e</td><td>288 GB HBM4</td></tr>
+<tr><td>Memory bandwidth</td><td class="num">4.8 TB/s</td><td class="num">8 TB/s</td><td class="num">8 TB/s</td><td class="num">19.2 TB/s</td></tr>
+<tr><td>NVLink per GPU</td><td class="num">900 GB/s</td><td class="num">1.8 TB/s</td><td class="num">1.8 TB/s</td><td class="num">3 TB/s</td></tr>
+<tr><td>Lowest precision</td><td>FP8</td><td>FP4</td><td>FP4</td><td>FP4</td></tr>
+<tr><td>Dies</td><td class="num">1</td><td class="num">2</td><td class="num">2</td><td class="num">2</td></tr>
+<tr><td>Transistors</td><td class="num">80 billion</td><td class="num">208 billion</td><td class="num">208 billion</td><td class="num">336 billion</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> Values of one GPU by generation per NVIDIA documents, checked on 2026-12-15. Some documents give the Rubin bandwidths as 22 TB/s and 3.6 TB/s</p>
+<p>Precision is the number of bits that represent one value. FP8 is 8-bit and FP4 is 4-bit floating point. With fewer bits, more values fit in the same memory and more values are read at the same bandwidth. Tensor Cores began to support FP8 in the fourth generation (Hopper and Ada Lovelace) and FP4 in the fifth (Blackwell).</p>
+<p>From Blackwell on, one GPU contains two dies (silicon chips). The two dies are joined by a dedicated 10 TB/s link and appear to software as one GPU.</p>
+<p>On EC2 these generations show up as the numbers in P5 (Hopper), P6 (Blackwell and Blackwell Ultra) and P7 (Rubin). The memory in Table 1 is the maximum NVIDIA states for each generation, however, and some EC2 families have a smaller capacity per GPU. The values per instance are in Table 3, in the chapter on the spec columns.</p>
+<details class="more"><summary><span>Tensor Core precision by generation</span></summary><div class="more-body prose">
+<p>These are the number formats and features that each Tensor Core generation added. I compared NVIDIA's architecture whitepapers with the CUDA documentation.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Tensor Core</th><th>Architecture</th><th>GPUs on EC2</th><th>Formats and features added</th></tr>
+</thead>
+<tbody>
+<tr><td>2nd generation</td><td>Turing</td><td>T4, T4G</td><td>INT8, INT4</td></tr>
+<tr><td>3rd generation</td><td>Ampere</td><td>A100, A10G</td><td>TF32, BF16, 2:4 sparsity, FP64 (A100)</td></tr>
+<tr><td>4th generation</td><td>Ada Lovelace, Hopper</td><td>L4, L40S, H100, H200</td><td>FP8, Transformer Engine</td></tr>
+<tr><td>5th generation</td><td>Blackwell</td><td>B200, GB200, RTX PRO Blackwell</td><td>FP6, FP4, second-generation Transformer Engine</td></tr>
+<tr><td>5th generation</td><td>Blackwell Ultra</td><td>B300, GB300</td><td>1.5 times the FP4 throughput, 2 times the attention throughput</td></tr>
+<tr><td>5th generation</td><td>Rubin</td><td>Rubin</td><td>Third-generation Transformer Engine</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Formats added by each Tensor Core generation, per NVIDIA documents</p>
+<p>Figure 2 prints "+FP16" on Turing, but FP16 arrived one generation earlier, with Volta. What the Turing whitepaper says it added is INT8 and INT4. The Transformer Engine is a feature that picks a precision for each layer. NVIDIA uses this name for the L40S of the Ada Lovelace generation as well as for Hopper.</p>
+</div></details>
+<details class="more"><summary><span>Throughput by precision and differences between NVIDIA documents</span></summary><div class="more-body prose">
+<p>This is the Tensor Core throughput of one GPU. The unit PFLOPS is 10<sup>15</sup> floating-point operations per second. The values are dense, that is, without sparse matrix acceleration.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Format</th><th>Hopper (H200)</th><th>Blackwell</th><th>Blackwell Ultra</th><th>Rubin</th></tr>
+</thead>
+<tbody>
+<tr><td>FP8</td><td class="num">2</td><td class="num">5</td><td class="num">5</td><td class="num">17.5</td></tr>
+<tr><td>FP4 (NVFP4)</td><td>Not supported</td><td class="num">10</td><td class="num">15</td><td class="num">35</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Dense throughput of one GPU (PFLOPS), per NVIDIA documents</p>
+<p>The "B200: 5, 10 PFLOPS" in Figure 2 is the value of one "Blackwell" GPU in NVIDIA's table. The HGX B200 system with 8 GPUs is listed at 72 PFLOPS for dense FP4, so keep the GPU value apart from the system value.</p>
+<p>NVIDIA documents disagree on Rubin. The Vera Rubin NVL72 product page and the NVLink page give a memory bandwidth of 19.2 TB/s and NVLink at 3 TB/s per GPU. The HGX product page, the press release and the technical blogs give 22 TB/s and 3.6 TB/s. This post uses the first set, which is also what the AWS product page for P7 states.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><h2>3. GPU links inside one instance: NVSwitch, NVL72, PCIe</h2><p class="lede">On P6-B200, the bandwidth one GPU exchanges with another GPU is 1.8 TB/s inside the same instance and 50 GB/s out of the instance.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="nvidia-gpu-architecture-and-ec2-gpu-instances-assets/fig03-gpu-interconnect-en.png" alt="Infographic of an instance that joins 8 GPUs through NVSwitch, an UltraServer that joins 72 GPUs in one NVLink domain, the G series joined through PCIe, and a comparison of bandwidth by layer" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 3.</b> Three GPU link structures inside an instance and the bandwidth of each layer</figcaption></figure>
+<p>On an 8-GPU instance of the P series, the 8 GPUs connect to NVSwitch. Any GPU reaches another GPU of the same instance through a single switch. The bandwidth per GPU equals the NVLink value in Table 1, so the P6 family has twice that of the P5 family.</p>
+<p>An UltraServer widens this range to several instances. <code>u-p6e-gb200x72</code> consists of 18 instances with 4 GPUs each. All 72 GPUs sit in one NVLink domain and talk to each other over NVLink.</p>
+<p>The AWS documentation does not list NVLink for the G series. It states that only G7e and G7 sizes with two or more GPUs support direct GPU-to-GPU transfer over PCIe (GPUDirect P2P). PCIe is the general-purpose bus that connects devices such as CPUs and GPUs. The bandwidth of Gen5 x16 is about one fourteenth of NVLink 5.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Segment</th><th>Link</th><th>Bandwidth for one GPU</th></tr>
+</thead>
+<tbody>
+<tr><td>Inside a GPU, between memory and compute units</td><td>HBM3e</td><td class="num">8 TB/s</td></tr>
+<tr><td>Between GPUs of the same instance</td><td>NVLink 5, NVSwitch</td><td class="num">1.8 TB/s</td></tr>
+<tr><td>Between CPU and GPU</td><td>PCIe Gen5 x16</td><td class="num">128 GB/s (both directions in total)</td></tr>
+<tr><td>Between GPUs of different instances</td><td>EFAv4</td><td class="num">400 Gbps (50 GB/s)</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Bandwidth by segment on <code>p6-b200.48xlarge</code>. The PCIe row is the value of the Gen5 x16 standard; I could not confirm the PCIe generation of this instance in the AWS documentation</p>
+<p>Bandwidth shrinks going down Table 2. The more often GPUs exchange data, the better it is to keep the work inside one NVLink range. Traffic that crosses an instance boundary is designed to be less frequent and smaller.</p>
+<details class="more"><summary><span>Composition and numbers of UltraServers</span></summary><div class="more-body prose">
+<p>An UltraServer is a unit that joins several instances through a dedicated accelerator interconnect. The values come from AWS product pages and the Amazon EKS documentation.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>UltraServer</th><th>Composition</th><th>GPUs</th><th>NVLink total</th></tr>
+</thead>
+<tbody>
+<tr><td><code>u-p6e-gb200x72</code></td><td>18 <code>p6e-gb200.36xlarge</code></td><td>72 B200</td><td class="num">130 TB/s</td></tr>
+<tr><td><code>u-p6e-gb200x36</code></td><td>9 <code>p6e-gb200.36xlarge</code></td><td>36 B200</td><td>Not stated</td></tr>
+<tr><td><code>u-p7-verarubinx72</code></td><td>18 <code>p7-verarubin.88xlarge</code></td><td>72 Rubin</td><td class="num">216 TB/s</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Composition of UltraServers, per AWS documents</p>
+<p>One <code>p6e-gb200.36xlarge</code> has 2 Grace CPUs, 4 B200 GPUs and 144 vCPUs. One <code>p7-verarubin.88xlarge</code> has 2 Vera CPUs and 4 Rubin GPUs. Both types are offered only as part of an UltraServer. An NVIDIA press release also gives the NVLink total of 72 Rubin GPUs as 260 TB/s.</p>
+<p>The P6e-GB300 UltraServer was announced as available in December 2025, and the product page gives its GPU memory as 20.7 TB per UltraServer. The "about 20TB" in Figures 3 and 4 is that value rounded. The specifications page has no type name or GPU count for it.</p>
+</div></details>
+<details class="more"><summary><span>Fractional GPUs and sizes with direct transfer on the G series</span></summary><div class="more-body prose">
+<p>G6f and Gr6f share one L4 GPU between instances. <code>g6f.large</code> and <code>g6f.xlarge</code> get one eighth of a GPU (3 GB), <code>g6f.2xlarge</code> one quarter (6 GB), and <code>g6f.4xlarge</code> and <code>gr6f.4xlarge</code> one half (12 GB).</p>
+<p>Direct GPU-to-GPU transfer over PCIe is supported on G7e from <code>12xlarge</code> up and on the G7 sizes <code>12xlarge</code>, <code>24xlarge</code>, <code>48xlarge</code> and <code>metal</code>. The pages for G6e, G6, G5 and G4dn do not mention this feature.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><h2>4. Order for reading the columns of a spec table</h2><p class="lede">Check with memory per GPU whether the model fits, then judge parallel work inside one instance by the GPU link and growth across instances by the network.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="nvidia-gpu-architecture-and-ec2-gpu-instances-assets/fig04-instance-specs-en.png" alt="Spec table infographic that compares GPU count, GPU memory, memory bandwidth, GPU link, network and host CPU of P and G series instances" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 4.</b> Instance specs of the P and G series compared</figcaption></figure>
+<div class="scroll"><table>
+<thead>
+<tr><th>Instance</th><th>GPUs</th><th>Memory per GPU</th><th>GPU link</th><th>Network</th></tr>
+</thead>
+<tbody>
+<tr><td><code>p5.48xlarge</code></td><td>8 H100</td><td class="num">80 GB</td><td>NVSwitch, 900 GB/s per GPU</td><td>EFAv2 3.2 Tbps</td></tr>
+<tr><td><code>p5en.48xlarge</code></td><td>8 H200</td><td class="num">141 GB</td><td>NVSwitch, 900 GB/s per GPU</td><td>EFAv3 3.2 Tbps</td></tr>
+<tr><td><code>p6-b200.48xlarge</code></td><td>8 B200</td><td class="num">179 GB</td><td>NVLink 5, 1.8 TB/s per GPU</td><td>EFAv4 3.2 Tbps</td></tr>
+<tr><td><code>p6-b300.48xlarge</code></td><td>8 B300</td><td class="num">268 GB</td><td>NVLink 5, 1.8 TB/s per GPU</td><td>EFAv4 6.4 Tbps</td></tr>
+<tr><td><code>p7-rubin.48xlarge</code></td><td>8 Rubin</td><td class="num">252 GB</td><td>NVLink 6, 24 TB/s in total</td><td>EFAv4 6.4 Tbps</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> Specs of the 8-GPU sizes of the P series, per AWS product pages and the specifications page, checked on 2026-12-15</p>
+<p>Read memory per GPU first. If the model parameters and the cache used during inference fit on one GPU, no traffic between GPUs is needed. The candidates are then the G series or a size with one GPU such as <code>p5.4xlarge</code>.</p>
+<p>The GPU link comes next. When a model is spread over several GPUs, the GPUs exchange data at every step of the computation, so NVLink bandwidth affects throughput. In Table 3, P6-B200 and P6-B300 have the same value in this column and differ in memory per GPU and in the network.</p>
+<p>The network comes last. When one instance is not enough and several are joined, look at the bandwidth and the generation of EFA. The host CPU and system memory decide whether data preprocessing keeps up with the GPUs.</p>
+<details class="more"><summary><span>Full specs of the P series</span></summary><div class="more-body prose">
+<p>These are the values of the largest size of each P family. GPU memory is given per GPU and in total.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Type</th><th>GPUs</th><th>GPU memory</th><th>GPU link</th><th>Network</th><th>Host CPU</th></tr>
+</thead>
+<tbody>
+<tr><td><code>p4d.24xlarge</code></td><td>8 A100</td><td>40 GB, 320 GB in total</td><td>NVSwitch 600 GB/s</td><td>EFA 400 Gbps</td><td>Intel Xeon (Cascade Lake)</td></tr>
+<tr><td><code>p4de.24xlarge</code></td><td>8 A100</td><td>80 GB, 640 GB in total</td><td>NVSwitch 600 GB/s</td><td>EFA 400 Gbps</td><td>Intel Xeon (Cascade Lake)</td></tr>
+<tr><td><code>p5.48xlarge</code></td><td>8 H100</td><td>80 GB, 640 GB in total</td><td>NVSwitch 900 GB/s</td><td>EFAv2 3.2 Tbps</td><td>AMD EPYC 7R13</td></tr>
+<tr><td><code>p5e.48xlarge</code></td><td>8 H200</td><td>141 GB, 1,128 GB in total</td><td>NVSwitch 900 GB/s</td><td>EFAv2 3.2 Tbps</td><td>AMD EPYC 7R13</td></tr>
+<tr><td><code>p5en.48xlarge</code></td><td>8 H200</td><td>141 GB, 1,128 GB in total</td><td>NVSwitch 900 GB/s</td><td>EFAv3 3.2 Tbps</td><td>Intel Xeon (Sapphire Rapids)</td></tr>
+<tr><td><code>p6-b200.48xlarge</code></td><td>8 B200</td><td>179 GB, 1,432 GB in total</td><td>NVLink 5, 1.8 TB/s</td><td>EFAv4 3.2 Tbps</td><td>5th generation Intel Xeon (Emerald Rapids)</td></tr>
+<tr><td><code>p6-b300.48xlarge</code></td><td>8 B300</td><td>268 GB, 2,144 GB in total</td><td>NVLink 5, 1.8 TB/s</td><td>EFAv4 6.4 Tbps</td><td>5th generation Intel Xeon (Emerald Rapids)</td></tr>
+<tr><td><code>p6e-gb200.36xlarge</code></td><td>4 B200</td><td>185 GB, 740 GB in total</td><td>NVLink 5, joined per UltraServer</td><td>EFAv4 3.2 Tbps</td><td>NVIDIA Grace (Arm)</td></tr>
+<tr><td><code>p7-rubin.48xlarge</code></td><td>8 Rubin</td><td>252 GB, 2,016 GB in total</td><td>NVLink 6, 24 TB/s in total</td><td>EFAv4 6.4 Tbps</td><td>Intel Xeon 6 (Granite Rapids)</td></tr>
+<tr><td><code>p7-verarubin.88xlarge</code></td><td>4 Rubin</td><td>288 GB, 1,152 GB in total</td><td>NVLink 6, joined per UltraServer</td><td>600 Gbps</td><td>NVIDIA Vera (Arm)</td></tr>
+<tr><td><code>p7n-verarubin.88xlarge</code></td><td>4 Rubin</td><td>288 GB, 1,152 GB in total</td><td>NVLink 6, joined per UltraServer</td><td>EFAv5 6.4 Tbps</td><td>NVIDIA Vera (Arm)</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Specs of the P series, per AWS product pages and the specifications page, checked on 2026-12-15</p>
+<p><code>p5.4xlarge</code> is a size with one H100 and 100 Gbps of EFA. Figure 1 gives 400 Gbps as the lower bound of the P network, and with this size included the lower bound is 100 Gbps.</p>
+<p>Figure 4 prints "-" for the memory bandwidth and the NVLink of P7-Rubin. The AWS product page for P7 gives a memory bandwidth of 16 TB/s per GPU and NVLink at 24 TB/s in total per instance.</p>
+</div></details>
+<details class="more"><summary><span>Full specs of the G series and sizes with EFA</span></summary><div class="more-body prose">
+<p>These are the values of each G family. Memory bandwidth comes from NVIDIA product pages and the rest from AWS documents.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Family</th><th>GPU</th><th>Maximum GPUs</th><th>Memory per GPU</th><th>Memory bandwidth</th><th>Maximum network</th><th>EFA</th><th>Host CPU</th></tr>
+</thead>
+<tbody>
+<tr><td>G7e</td><td>RTX PRO 6000 Blackwell Server Edition</td><td>8</td><td>96 GB</td><td>1,597 GB/s</td><td>1,600 Gbps</td><td>Supported</td><td>5th generation Intel Xeon</td></tr>
+<tr><td>G7</td><td>RTX PRO 4500 Blackwell Server Edition</td><td>8</td><td>32 GB</td><td>800 GB/s</td><td>700 Gbps</td><td>Supported</td><td>Intel Xeon 6 (custom)</td></tr>
+<tr><td>G6e</td><td>L40S</td><td>8</td><td>48 GB</td><td>864 GB/s</td><td>400 Gbps</td><td>Supported</td><td>AMD EPYC 7R13</td></tr>
+<tr><td>G6</td><td>L4</td><td>8</td><td>24 GB</td><td>300 GB/s</td><td>100 Gbps</td><td><code>8xlarge</code> and up</td><td>AMD EPYC 7R13</td></tr>
+<tr><td>Gr6</td><td>L4</td><td>1</td><td>24 GB</td><td>300 GB/s</td><td>25 Gbps</td><td><code>8xlarge</code></td><td>AMD EPYC 7R13</td></tr>
+<tr><td>G6f, Gr6f</td><td>Fraction of an L4</td><td>One half</td><td>3 GB to 12 GB</td><td>Not stated</td><td>Up to 25 Gbps</td><td>Not supported</td><td>AMD EPYC 7R13</td></tr>
+<tr><td>G5</td><td>A10G</td><td>8</td><td>24 GB</td><td>Not stated</td><td>100 Gbps</td><td><code>8xlarge</code> and up</td><td>AMD EPYC 7R32</td></tr>
+<tr><td>G5g</td><td>T4G</td><td>2</td><td>16 GB</td><td>Not stated</td><td>Up to 25 Gbps</td><td>Not supported</td><td>AWS Graviton2</td></tr>
+<tr><td>G4dn</td><td>T4</td><td>8 (<code>metal</code>)</td><td>16 GB</td><td>320 GB/s or more</td><td>100 Gbps (<code>metal</code>)</td><td><code>8xlarge</code> and up</td><td>Intel Xeon (Cascade Lake)</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Specs of the G series, per AWS and NVIDIA documents, checked on 2026-12-15</p>
+<p>Figures 1 and 4 mark EFA only on G7e, G7 and G6e. The AWS specifications page and the EFA documentation state that G6, Gr6, G5 and G4dn also support EFA on the sizes in the table above. The G families without EFA are G5g, G6f and Gr6f.</p>
+<p>Figure 4 prints "-" for the host CPU of G6f and Gr6f, and the specifications page gives AMD EPYC 7R13. GPUDirect RDMA, which sends data straight from one GPU memory to another, is supported on the G series only by the larger sizes of G7 and G7e.</p>
+</div></details>
+<details class="more"><summary><span>Items on which AWS pages disagree</span></summary><div class="more-body prose">
+<p>These are places where AWS pages print the same item differently. The tables in this post use the values of the product pages.</p>
+<ul>
+<li>The total GPU memory of P6-B200 is 1,432 on the product page and the specifications page and 1,440 GB in the launch announcements.</li>
+<li>The total of P6-B300 is 2,144 GB on the product page and 2,148 GiB on the specifications page.</li>
+<li>The network of <code>p6e-gb200.36xlarge</code> is 3.2 Tbps on the P6 product page and the specifications page and 1,600 Gbps on the accelerated computing product page.</li>
+<li>The unit of GPU memory is GB on product pages and GiB on the specifications page. For G6e the numbers differ too: 48 GB and 44 GiB.</li>
+<li><code>g7.metal</code> is on the G7 product page and in an announcement but not in the type list of the specifications page.</li>
+</ul>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><h2>5. Path of one training step through a cluster</h2><p class="lede">The path repeated in every training step runs through storage, host, GPU memory, NVLink and EFA, and each segment has its own bandwidth and placement conditions.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="nvidia-gpu-architecture-and-ec2-gpu-instances-assets/fig05-training-cluster-detail-en.png" alt="Detailed architecture of a training cluster in a private subnet of a VPC in the Seoul Region with S3, FSx for Lustre, a job scheduler and two GPU nodes reserved as a Capacity Block, with the path of a training step marked by seven numbers" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 5.</b> Detailed architecture of a P-family training cluster. A reference configuration that reserves <code>p6-b300.48xlarge</code> through Capacity Blocks for ML; it was not run</figcaption></figure>
+<p>Figure 5 shows a training cluster reduced to two GPU nodes. Gray arrows are paths taken once per job or periodically, and orange arrows are paths repeated in every training step.</p>
+<p>A step starts on the host. The data loader reads data from Amazon FSx for Lustre, a parallel file system, builds a mini-batch and copies it to GPU memory over PCIe. Inside the GPU, Tensor Cores read the data from HBM and compute. GPUs of the same node exchange intermediate results over NVLink.</p>
+<p>GPUs of other nodes are reached over EFA. With GPUDirect RDMA, data is sent straight from GPU memory without a copy to host memory. The EFA bandwidth of <code>p6-b300.48xlarge</code> is 6.4 Tbps in total per instance, which is 800 Gbps for each of the 8 GPUs.</p>
+<p>Placement has conditions too. EFA traffic cannot cross Availability Zones or VPCs. The security group must allow all traffic to and from itself. Instances reserved as a Capacity Block are placed close together inside an EC2 UltraCluster automatically, and a placement group cannot be set for them.</p>
+<details class="more"><summary><span>Conditions of EFA and placement groups</span></summary><div class="more-body prose">
+<p>These points come from the <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa.html" target="_blank" rel="noopener">EFA documentation</a> and the <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/placement-strategies.html" target="_blank" rel="noopener">placement group documentation</a>.</p>
+<ul>
+<li>EFA uses OS-bypass communication and the SRD (Scalable Reliable Datagram) protocol and has no additional charge.</li>
+<li>EFA traffic cannot cross Availability Zones or VPCs and is not routable.</li>
+<li>The security group needs rules that allow all inbound and outbound traffic to and from the group itself.</li>
+<li>The EFA documentation calls GPUDirect RDMA Accelerator Data Transfer and lists the supported types in a table.</li>
+<li>A cluster placement group keeps instances close together inside one Availability Zone and has no charge. Capacity Blocks do not support placement groups.</li>
+<li><code>p5.48xlarge</code> has 32 network cards, <code>p5en.48xlarge</code> 16 and <code>p6-b200.48xlarge</code> 8.</li>
+</ul>
+</div></details>
+<details class="more"><summary><span>Reservation conditions of Capacity Blocks for ML</span></summary><div class="more-body prose">
+<p>These points come from the <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-blocks.html" target="_blank" rel="noopener">Capacity Blocks for ML documentation</a>.</p>
+<ul>
+<li>The start time can be set up to 8 weeks ahead.</li>
+<li>The duration is set in 1-day steps up to 14 days and in 7-day steps from there up to 182 days.</li>
+<li>One block reserves up to 64 instances.</li>
+<li>The price is paid up front at reservation and a reservation cannot be canceled. Savings Plans and Reserved Instance discounts do not apply.</li>
+<li>The sizes offered in the Seoul Region are <code>p6-b300.48xlarge</code> and <code>p5en.48xlarge</code>.</li>
+<li>UltraServers are reserved through Capacity Blocks for ML as well.</li>
+</ul>
+</div></details>
+<details class="more"><summary><span>Storage path and data transfer charges</span></summary><div class="more-body prose">
+<p>Linked to an Amazon S3 bucket, Amazon FSx for Lustre presents S3 objects as files, and with a data repository association it exports changed files to S3 automatically. A file system with EFA enabled supports GPUDirect Storage, which reads from storage straight into GPU memory. The clients the documentation lists are P5, P5e, P5en, P6-B200 and P6-B300. The file system and its clients go in the same Availability Zone.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Segment</th><th>Charge</th></tr>
+</thead>
+<tbody>
+<tr><td>Private IP traffic inside one Availability Zone</td><td>No data transfer charge</td></tr>
+<tr><td>Traffic across Availability Zones</td><td>0.01 USD per GB in each direction</td></tr>
+<tr><td>S3 gateway endpoint</td><td>No charge</td></tr>
+<tr><td>NAT gateway</td><td>0.059 USD per hour and 0.059 USD per GB</td></tr>
+<tr><td>Interface endpoint</td><td>0.013 USD per hour per Availability Zone and 0.01 USD per GB</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Network charges in the Seoul Region, per the AWS Price List API on 2026-12-15</p>
+<p>In a configuration where the nodes read data from S3 directly, an S3 gateway endpoint in place of a NAT gateway removes the data processing charge.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s7"><header class="sec-head"><h2>6. Items to read first for each workload</h2><p class="lede">For inference that fits on one GPU, read memory per GPU; for training across instances, read the GPU link, the network and the way to reserve together.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Workload</th><th>Items to read first</th><th>Candidate families</th></tr>
+</thead>
+<tbody>
+<tr><td>Inference with a model that fits on one GPU</td><td>Memory per GPU, memory bandwidth</td><td>G series, <code>p5.4xlarge</code></td></tr>
+<tr><td>Inference and training spread over the GPUs of one instance</td><td>Total GPU memory, NVLink bandwidth</td><td>P5, P5en, P6</td></tr>
+<tr><td>Training across several instances</td><td>EFA bandwidth and generation, placement, way to reserve</td><td>P5en, P6-B300</td></tr>
+<tr><td>Training that needs an NVLink range of more than 8 GPUs</td><td>GPU count and NVLink total of the UltraServer</td><td>P6e-GB200, P7-VeraRubin</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 4.</b> Items of the spec table to read first and candidate families for each workload</p>
+<p>After the candidates are set, check the Region and the purchase option. The documentation list for the Seoul Region has P4d, P5, P5en, P6-B300 and the G series except G7, and it does not have P6-B200 or the P7 families. The newest P generations are often offered through Capacity Blocks for ML, which reserve for a set period, so the dates and the duration have to be decided first.</p>
+<p>Every value in this post comes from documents, and nothing was run. Real throughput varies with the model, the batch size and the data loader. I recommend narrowing the candidates to two and comparing them with a short run of the same job.</p>
+<p>When a new family comes out, check it in the same order: memory per GPU, the GPU link inside an instance, and the network between instances.</p>
+<details class="more"><summary><span>Availability by family in the Seoul Region and purchase options</span></summary><div class="more-body prose">
+<p>These points come from the <a href="https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-regions.html" target="_blank" rel="noopener">instance types by Region page</a>, the Capacity Blocks for ML documentation and announcements.</p>
+<ul>
+<li>The GPU families in the accelerated computing list of the Seoul Region are G4dn, G5, G5g, G6, G6e, G6f, Gr6, Gr6f, G7e, P4d, P5, P5en and P6-B300.</li>
+<li>P6-B300 was announced for the Seoul Region on August 20, 2026, and G7e on March 9, 2026.</li>
+<li>The Region list in the G7 announcement of November 10, 2026, does not include Seoul.</li>
+<li>P7-VeraRubin UltraServers are offered in the N. Virginia Region and P7-Rubin in the Oregon Region, both through Capacity Blocks for ML.</li>
+<li>P6e-GB200 UltraServers are offered in the Dallas Local Zone through Capacity Blocks for ML.</li>
+<li>On the specifications page, the P families with Spot support run from P4d to P6-B300; P6e-GB200 and the P7 families do not support Spot.</li>
+<li>For P6e-GB300 UltraServers, the announcement tells you to contact your AWS sales representative.</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/" target="_blank" rel="noopener">NVIDIA Hopper Architecture In-Depth</a></td><td class="nowrap"><span class="l-ko">NVIDIA 기술 블로그</span><span class="l-en">NVIDIA technical blog</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://developer.nvidia.com/blog/inside-nvidia-blackwell-ultra-the-chip-powering-the-ai-factory-era/" target="_blank" rel="noopener">Inside NVIDIA Blackwell Ultra: The Chip Powering the AI Factory Era</a></td><td class="nowrap"><span class="l-ko">NVIDIA 기술 블로그</span><span class="l-en">NVIDIA technical blog</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://developer.nvidia.com/blog/inside-the-nvidia-rubin-platform-six-new-chips-one-ai-supercomputer/" target="_blank" rel="noopener">Inside the NVIDIA Vera Rubin Platform: Six New Chips, One AI Supercomputer</a></td><td class="nowrap"><span class="l-ko">NVIDIA 기술 블로그</span><span class="l-en">NVIDIA technical blog</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/" target="_blank" rel="noopener">Inside NVIDIA Rubin GPU Architecture: Powering the Era of Agentic AI</a></td><td class="nowrap"><span class="l-ko">NVIDIA 기술 블로그</span><span class="l-en">NVIDIA technical blog</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/" target="_blank" rel="noopener">NVIDIA Vera Rubin NVL72</a></td><td class="nowrap"><span class="l-ko">NVIDIA 제품 페이지</span><span class="l-en">NVIDIA product page</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://www.nvidia.com/en-us/data-center/gb200-nvl72/" target="_blank" rel="noopener">NVIDIA GB200 NVL72</a></td><td class="nowrap"><span class="l-ko">NVIDIA 제품 페이지</span><span class="l-en">NVIDIA product page</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://www.nvidia.com/en-us/data-center/hgx/" target="_blank" rel="noopener">NVIDIA HGX Platform</a></td><td class="nowrap"><span class="l-ko">NVIDIA 제품 페이지</span><span class="l-en">NVIDIA product page</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://www.nvidia.com/en-us/data-center/nvlink/" target="_blank" rel="noopener">NVLink and NVLink Switch</a></td><td class="nowrap"><span class="l-ko">NVIDIA 제품 페이지</span><span class="l-en">NVIDIA product page</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://www.nvidia.com/en-us/data-center/h100/" target="_blank" rel="noopener">NVIDIA H100 GPU</a></td><td class="nowrap"><span class="l-ko">NVIDIA 제품 페이지</span><span class="l-en">NVIDIA product page</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://www.nvidia.com/en-us/data-center/h200/" target="_blank" rel="noopener">NVIDIA H200 GPU</a></td><td class="nowrap"><span class="l-ko">NVIDIA 제품 페이지</span><span class="l-en">NVIDIA product page</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://images.nvidia.com/aem-dam/en-zz/Solutions/design-visualization/technologies/turing-architecture/NVIDIA-Turing-Architecture-Whitepaper.pdf" target="_blank" rel="noopener">NVIDIA Turing GPU Architecture (whitepaper)</a></td><td class="nowrap"><span class="l-ko">NVIDIA 백서</span><span class="l-en">NVIDIA whitepaper</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-12"><td class="num"><b>12</b></td><td class="t"><a href="https://images.nvidia.com/aem-dam/en-zz/Solutions/data-center/nvidia-ampere-architecture-whitepaper.pdf" target="_blank" rel="noopener">NVIDIA A100 Tensor Core GPU Architecture (whitepaper)</a></td><td class="nowrap"><span class="l-ko">NVIDIA 백서</span><span class="l-en">NVIDIA whitepaper</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-13"><td class="num"><b>13</b></td><td class="t"><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html" target="_blank" rel="noopener">CUDA Programming Guide: Compute Capabilities</a></td><td class="nowrap"><span class="l-ko">NVIDIA 문서</span><span class="l-en">NVIDIA docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-14"><td class="num"><b>14</b></td><td class="t"><a href="https://developer.nvidia.com/gpudirect" target="_blank" rel="noopener">NVIDIA GPUDirect</a></td><td class="nowrap"><span class="l-ko">NVIDIA 문서</span><span class="l-en">NVIDIA docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-15"><td class="num"><b>15</b></td><td class="t"><a href="https://docs.aws.amazon.com/ec2/latest/instancetypes/ac.html" target="_blank" rel="noopener">Specifications for Amazon EC2 accelerated computing instances</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-16"><td class="num"><b>16</b></td><td class="t"><a href="https://docs.aws.amazon.com/ec2/latest/instancetypes/instance-type-names.html" target="_blank" rel="noopener">Amazon EC2 instance type naming conventions</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-17"><td class="num"><b>17</b></td><td class="t"><a href="https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-regions.html" target="_blank" rel="noopener">Amazon EC2 instance types by Region</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-18"><td class="num"><b>18</b></td><td class="t"><a href="https://aws.amazon.com/ec2/instance-types/accelerated-computing/" target="_blank" rel="noopener">Accelerated computing Amazon EC2 instance types</a></td><td class="nowrap"><span class="l-ko">AWS 제품 페이지</span><span class="l-en">AWS product page</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-19"><td class="num"><b>19</b></td><td class="t"><a href="https://aws.amazon.com/ec2/instance-types/p7/" target="_blank" rel="noopener">Amazon EC2 P7-VeraRubin UltraServers and P7-Rubin instances</a></td><td class="nowrap"><span class="l-ko">AWS 제품 페이지</span><span class="l-en">AWS product page</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-20"><td class="num"><b>20</b></td><td class="t"><a href="https://aws.amazon.com/ec2/instance-types/p6/" target="_blank" rel="noopener">Amazon EC2 P6e UltraServers and P6 instances</a></td><td class="nowrap"><span class="l-ko">AWS 제품 페이지</span><span class="l-en">AWS product page</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-21"><td class="num"><b>21</b></td><td class="t"><a href="https://aws.amazon.com/ec2/instance-types/p5/" target="_blank" rel="noopener">Amazon EC2 P5 instances</a></td><td class="nowrap"><span class="l-ko">AWS 제품 페이지</span><span class="l-en">AWS product page</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-22"><td class="num"><b>22</b></td><td class="t"><a href="https://aws.amazon.com/ec2/instance-types/g7e/" target="_blank" rel="noopener">Amazon EC2 G7e instances</a></td><td class="nowrap"><span class="l-ko">AWS 제품 페이지</span><span class="l-en">AWS product page</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-23"><td class="num"><b>23</b></td><td class="t"><a href="https://aws.amazon.com/ec2/instance-types/g6/" target="_blank" rel="noopener">Amazon EC2 G6 Instances</a></td><td class="nowrap"><span class="l-ko">AWS 제품 페이지</span><span class="l-en">AWS product page</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-24"><td class="num"><b>24</b></td><td class="t"><a href="https://docs.aws.amazon.com/eks/latest/userguide/ml-eks-nvidia-ultraserver.html" target="_blank" rel="noopener">Use P6e-GB200 UltraServers with Amazon EKS</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-25"><td class="num"><b>25</b></td><td class="t"><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa.html" target="_blank" rel="noopener">Elastic Fabric Adapter for AI/ML and HPC workloads on Amazon EC2</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-26"><td class="num"><b>26</b></td><td class="t"><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa-start-nccl.html" target="_blank" rel="noopener">Get started with EFA and NCCL for ML workloads on Amazon EC2</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-27"><td class="num"><b>27</b></td><td class="t"><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/placement-strategies.html" target="_blank" rel="noopener">Placement strategies for your placement groups</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-28"><td class="num"><b>28</b></td><td class="t"><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-blocks.html" target="_blank" rel="noopener">Capacity Blocks for ML</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-29"><td class="num"><b>29</b></td><td class="t"><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-blocks-purchase.html" target="_blank" rel="noopener">Find and purchase Capacity Blocks</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-30"><td class="num"><b>30</b></td><td class="t"><a href="https://docs.aws.amazon.com/fsx/latest/LustreGuide/efa-file-systems.html" target="_blank" rel="noopener">Working with EFA-enabled file systems (Amazon FSx for Lustre)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-31"><td class="num"><b>31</b></td><td class="t"><a href="https://docs.aws.amazon.com/fsx/latest/LustreGuide/overview-dra-data-repo.html" target="_blank" rel="noopener">Overview of data repositories (Amazon FSx for Lustre)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-32"><td class="num"><b>32</b></td><td class="t"><a href="https://aws.amazon.com/about-aws/whats-new/2026/12/amazon-ec2-p7-verarubin-rubin-available/" target="_blank" rel="noopener">Amazon EC2 P7-VeraRubin UltraServers and P7-Rubin instances are now generally available</a></td><td class="nowrap"><span class="l-ko">AWS 발표</span><span class="l-en">AWS announcement</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-33"><td class="num"><b>33</b></td><td class="t"><a href="https://aws.amazon.com/about-aws/whats-new/2026/08/amazon-ec2-p6-b300/" target="_blank" rel="noopener">Amazon EC2 P6-B300 instances are now available in the Asia Pacific (Seoul) Region</a></td><td class="nowrap"><span class="l-ko">AWS 발표</span><span class="l-en">AWS announcement</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-34"><td class="num"><b>34</b></td><td class="t"><a href="https://aws.amazon.com/about-aws/whats-new/2026/03/amazon-ec2-g7e-seoul-spain-regions/" target="_blank" rel="noopener">Amazon EC2 G7e instances now available in Asia Pacific (Seoul) and Europe (Spain) regions</a></td><td class="nowrap"><span class="l-ko">AWS 발표</span><span class="l-en">AWS announcement</span></td><td class="nowrap num">2026-12-15</td></tr>
+<tr id="src-35"><td class="num"><b>35</b></td><td class="t"><a href="https://aws.amazon.com/vpc/pricing/" target="_blank" rel="noopener">Amazon VPC pricing</a></td><td class="nowrap"><span class="l-ko">AWS 요금 페이지</span><span class="l-en">AWS pricing page</span></td><td class="nowrap num">2026-12-15</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">이 글은 문서 정리 글입니다. 2026년 12월 15일에 NVIDIA와 AWS의 공식 문서, 제품 페이지, 발표 글을 열어 값을 문장 단위로 대조했고 인스턴스를 실행한 테스트는 없습니다. 그림 5의 학습 클러스터도 실행하지 않은 참조 구성입니다.</span><span class="l-en">This post is a summary of documents. On December 15, 2026, I opened the official NVIDIA and AWS documentation, product pages and announcements and compared the values sentence by sentence. No instance was run. The training cluster in Figure 5 is a reference configuration that was not run either.</span></p>
+<p><span class="l-ko">그림 1부터 그림 4까지는 미리 만들어 둔 인포그래픽을 그대로 실었습니다. 대조하면서 그림과 공식 문서가 다른 곳을 찾았고 본문과 표에는 공식 문서의 값을 썼습니다.</span><span class="l-en">Figures 1 to 4 are infographics prepared earlier and are used as they are. The comparison found places where a figure and an official document differ, and the text and the tables use the official values.</span></p>
+<p><span class="l-ko">Tensor Core의 FP16 지원은 그림과 달리 Volta 세대에서 시작했습니다. G6, Gr6, G5, G4dn도 큰 크기에서 EFA를 지원합니다. P6e-GB300 UltraServer의 GPU 메모리는 20.7 TB입니다.</span><span class="l-en">FP16 support on Tensor Cores began with the Volta generation, not with Turing as the figure shows. G6, Gr6, G5 and G4dn also support EFA on their larger sizes. The GPU memory of a P6e-GB300 UltraServer is 20.7 TB.</span></p>
+<p><span class="l-ko">참조 문서의 값이 다른 곳도 있습니다. Rubin GPU의 메모리 대역폭과 NVLink 대역폭은 NVIDIA 문서에 따라 19.2 TB/s와 22 TB/s, 3 TB/s와 3.6 TB/s로 적혀 있습니다. AWS 문서는 GPU 메모리를 페이지에 따라 GB와 GiB로 적습니다. 이 글은 제품 페이지의 표기를 따랐습니다.</span><span class="l-en">The reference documents also give different values in places. NVIDIA documents give the memory bandwidth and the NVLink bandwidth of the Rubin GPU as 19.2 TB/s or 22 TB/s and as 3 TB/s or 3.6 TB/s. AWS pages print GPU memory in GB on some pages and in GiB on others. This post follows the product pages.</span></p>
+<p><span class="l-ko">요금은 2026년 12월 15일의 AWS Price List API 값이고 리전 제공 여부는 같은 날의 문서 기준입니다. 새 계열과 리전은 자주 추가되므로 예약하기 전에 Capacity Blocks for ML 문서의 표를 다시 확인하는 것을 권고합니다.</span><span class="l-en">Prices are values from the AWS Price List API on December 15, 2026, and Region availability follows the documentation of the same day. New families and Regions are added often, so check the table in the Capacity Blocks for ML documentation again before you reserve.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  /* 접는 상자: 인쇄할 때는 모두 펼친다 */
+  window.addEventListener('beforeprint',function(){var ds=document.querySelectorAll('details.more');for(var i=0;i<ds.length;i++){ds[i].setAttribute('open','')}});
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
