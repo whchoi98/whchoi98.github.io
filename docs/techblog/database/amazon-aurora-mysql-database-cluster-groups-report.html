@@ -1,0 +1,1530 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Amazon Aurora MySQL 데이터베이스 클러스터 그룹의 라우팅과 데이터 이동</title>
+<meta name="description" content="Amazon Aurora MySQL 데이터베이스 클러스터 그룹(프리뷰)을 도쿄 리전에서 테스트했습니다. 접속 주소 하나로 테넌트가 있는 클러스터에 문장이 전달되고 테넌트를 다른 클러스터로 옮기는 동안 쓰기가 실패한 구간은 0.4초였습니다. 하지만 두 클러스터에 걸친 문장은 거부되고 장애 조치의 오류 구간은 직접 접속할 때보다 길었습니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/database/amazon-aurora-mysql-database-cluster-groups/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+/* 고지: 게시일 줄 아래에 한 줄을 통째로 쓴다. 옮겨 싣는 글에는 없다 */
+.meta-top .notice{flex-basis:100%}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:4px 0 0;font-size:17px;line-height:1.6;color:var(--ink)}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 맥 터미널 창 모양의 상자. 제목 줄에 창 버튼 셋, 언어 이름, 복사 버튼이 있고 두 테마에서 같은 어두운 창이다 */
+.snippet{border:1px solid #404754;border-radius:10px;background:#181d25;color:#edf1f7;overflow:hidden;min-width:0;color-scheme:dark}
+.snippet-bar{display:flex;align-items:center;gap:12px;min-height:40px;padding:6px 10px 6px 14px;background:linear-gradient(#343b46,#292f39);border-bottom:1px solid #141922}
+.snippet-bar::before{content:"";flex:0 0 auto;width:11px;height:11px;margin-right:36px;border-radius:50%;background:#ff5f57;box-shadow:18px 0 0 #febc2e,36px 0 0 #28c840}
+.snippet-bar .lang{flex:1 1 auto;min-width:0;font-family:var(--f-mono);font-size:12px;color:#aab7c8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent;color:inherit}
+button.copy{flex:0 0 auto;font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid #8d99a8;border-radius:6px;background:transparent;color:#e5e9ef;cursor:pointer}
+button.copy:hover{background:#414d5c;border-color:#e5e9ef}
+button.copy:focus-visible{outline:2px solid #e5e9ef;outline-offset:2px}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:#7fd6a1;color:#7fd6a1}
+/* 접는 상자: 명령, 로그, 전체 결과처럼 따라 하거나 검증하려는 독자가 펼쳐 보는 내용 */
+details.more{border:1px solid var(--line);border-radius:10px;background:var(--surface);min-width:0}
+details.more>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;font-size:13.5px;font-weight:700;color:var(--ink);cursor:pointer;list-style:none;border-radius:10px}
+details.more>summary::-webkit-details-marker{display:none}
+details.more>summary::before{content:"";flex:none;width:6px;height:6px;margin-left:2px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s}
+details.more[open]>summary::before{transform:rotate(45deg)}
+details.more>summary::after{content:"펼치기";margin-left:auto;font-size:12px;font-weight:400;color:var(--muted);white-space:nowrap}
+details.more[open]>summary::after{content:"접기"}
+html[data-lang="en"] details.more>summary::after{content:"Show"}
+html[data-lang="en"] details.more[open]>summary::after{content:"Hide"}
+details.more>summary:hover{color:var(--accent)}
+details.more[open]>summary{background:var(--soft);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.more-body{padding:16px 16px 18px}
+.more-body>:first-child{margin-top:0}
+.prose>details.more{margin-top:20px}
+.prose>details.more+*{margin-top:20px}
+.prose>details.more+details.more{margin-top:8px}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{font-weight:700;white-space:nowrap}
+.pill.good{color:var(--good)}
+.pill.warn{color:var(--warn)}
+.pill.bad{color:var(--bad)}
+.pill.info{color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy,details.more>summary::after{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  .snippet{background:#ffffff;color:#15202b;border-color:#d9e0e7}
+  .snippet-bar{background:none;border-bottom-color:#d9e0e7}
+  .snippet-bar::before{display:none}
+  .snippet-bar .lang{color:#5a6774}
+  details.more{break-inside:auto}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-18</span><span class="l-en">Published 2026-12-18</span></span><span>Database</span><span><span class="l-ko">읽는 시간 10분</span><span class="l-en">10 min read</span></span><span class="wide basis" data-storyline="scenario" data-kind="feature"><span class="l-ko">직접 테스트: 도쿄 리전, Aurora MySQL 8.4.900(프리뷰), 멤버 클러스터 3개, 데이터 이동 3회(1회는 사전 점검에서 실패), 장애 조치 3회, 그룹 시점 복원 1회</span><span class="l-en">Tested first-hand: Tokyo Region, Aurora MySQL 8.4.900 (preview), 3 member clusters, 3 data movements (1 failed at the precheck), 3 failovers, 1 group point-in-time restore</span></span><span class="wide notice"><span class="l-ko">이 글은 AWS의 공식 입장과 무관하며 개인이 테스트한 환경과 결과입니다.</span><span class="l-en">This post does not represent the official position of AWS. It reports the environment and the results of the author's own tests.</span></span></div>
+<h1><span class="l-ko">Amazon Aurora MySQL 데이터베이스 클러스터 그룹의 라우팅과 데이터 이동</span><span class="l-en">Routing and data movement in Amazon Aurora MySQL database cluster groups</span></h1>
+<p class="thesis"><span class="l-ko">Amazon Aurora MySQL 데이터베이스 클러스터 그룹은 Aurora MySQL 클러스터 여러 개를 묶어 라우팅 엔드포인트 하나로 접속하게 하고 데이터 이동과 그룹 단위 백업을 제공하는 프리뷰 기능입니다. 데이터가 어느 클러스터에 있는지가 데이터베이스의 매핑 테이블에 기록되므로 테넌트를 다른 클러스터로 옮겨도 애플리케이션의 접속 주소와 쿼리는 그대로입니다. 프리뷰 기능으로 현재 서울 리전에서는 지원되지 않기 때문에 도쿄 리전에서 멤버 클러스터 3개로 테스트한 결과 약 300만 행인 데이터베이스를 옮기는 동안 쓰기가 실패한 구간은 0.4초였습니다. 하지만 두 멤버에 걸친 조인과 트랜잭션은 거부되고 멤버의 장애 조치에서는 라우팅 엔드포인트를 거친 연결의 오류 구간이 최대 9.7초로 직접 접속할 때보다 길었습니다. 데이터를 나누는 기준과 오류 뒤의 재시도는 여전히 애플리케이션이 정해야 할 것으로 보입니다.</span><span class="l-en">Amazon Aurora MySQL database cluster groups put several Aurora MySQL clusters into one group, give them a single routing endpoint, and add data movement between the clusters and backup and restore of the whole group (preview). Which cluster holds the data is recorded in a mapping table in the database, so the address and the queries of the application stay the same when a tenant moves to another cluster. Because the preview is not supported in the Seoul Region at this time, I tested with three member clusters in the Tokyo Region, and writes failed for 0.4 s while a database of about 3 million rows moved. But joins and transactions across two members are refused, and in a member failover the error interval through the routing endpoint was up to 9.7 s, longer than on a direct connection. How to split the data and how to retry after an error still appear to be decisions of the application.</span></p>
+<div class="tags"><span>#Amazon Aurora</span><span>#Aurora MySQL</span><span>#Database cluster groups</span><span>#Sharding</span><span>#Multi-tenant</span></div>
+<ul class="facts"><li><span class="l-ko"><b>라우팅</b>: 매핑 한 행을 추가하면 테넌트 데이터베이스가 라우팅 엔드포인트에 나타나고 테이블 권한은 멤버 클러스터에 따로 만든 같은 이름의 사용자가 결정합니다.</span><span class="l-en"><b>Routing</b>: one mapping row makes a tenant database appear at the routing endpoint, and table privileges come from a user of the same name that you create on each member cluster.</span></li><li><span class="l-ko"><b>멤버를 넘는 문장</b>: 두 멤버에 걸친 조인과 트랜잭션은 오류 1235로 거부되고 거부된 뒤에 <code>COMMIT</code>을 보내면 앞에서 성공한 문장만 반영됩니다.</span><span class="l-en"><b>Statements across members</b>: joins and transactions across two members are refused with error 1235, and a <code>COMMIT</code> sent after the refusal applies only the statements that had succeeded.</span></li><li><span class="l-ko"><b>데이터 이동</b>: 컷오버에서 쓰기가 실패한 구간은 두 번 모두 0.4초였고 이름 패턴으로 부여한 권한 때문에 첫 시도는 시작 6분 50초 뒤 사전 점검에서 실패했습니다.</span><span class="l-en"><b>Data movement</b>: writes failed for 0.4 s at the cutover in both moves, and the first attempt failed at the precheck 6 min 50 s after it started, because of a grant on a database name pattern.</span></li><li><span class="l-ko"><b>장애 조치</b>: writer 장애 조치에서 성공한 쓰기가 없던 구간은 라우팅 엔드포인트를 거친 연결이 최대 9.7초, 직접 접속한 연결이 최대 2.5초였습니다.</span><span class="l-en"><b>Failover</b>: in a writer failover the interval without a successful write was up to 9.7 s through the routing endpoint and up to 2.5 s on a direct connection.</span></li><li><span class="l-ko"><b>그룹 시점 복원</b>: 복원된 두 멤버에는 복원 시각까지의 행만 있었고 복원 뒤에는 멤버마다 보안 그룹을 바꾸고 인스턴스를 추가해야 접속됐습니다.</span><span class="l-en"><b>Group point-in-time restore</b>: the two restored members held rows only up to the restore time, and each one needed its security group changed and an instance added before it accepted connections.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">라우팅 엔드포인트에 맡기는 일과 애플리케이션에 남는 일</a><a href="#ko-s2">1. 그룹, 멤버 클러스터, 인스턴스의 생성 순서</a><a href="#ko-s3">2. 데이터베이스 단위 매핑과 쿼리 라우팅</a><a href="#ko-s4">3. 멤버를 넘는 문장과 scaleout 테이블의 제약</a><a href="#ko-s5">4. 관리형 데이터 이동과 컷오버 구간</a><a href="#ko-s6">5. 멤버 장애 조치와 그룹 시점 복원</a><a href="#ko-s7">6. 상황별 판단 기준과 사용 사례</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">What the routing endpoint takes over and what stays with the application</a><a href="#en-s2">1. Creation order of the group, member clusters and instances</a><a href="#en-s3">2. Database-level mappings and query routing</a><a href="#en-s4">3. Statements across members and the limits of scaleout tables</a><a href="#en-s5">4. Managed data movement and the cutover window</a><a href="#en-s6">5. Member failover and group point-in-time restore</a><a href="#en-s7">6. Criteria by situation and use cases</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>라우팅 엔드포인트에 맡기는 일과 애플리케이션에 남는 일</h2></header><div class="prose">
+<p>MySQL 클러스터 하나로 감당하기 어려운 서비스는 테넌트나 샤드 단위로 데이터를 여러 클러스터에 나눠 둡니다. 그러면 어느 데이터가 어느 클러스터에 있는지를 애플리케이션이 알아야 하고 테넌트를 다른 클러스터로 옮기는 절차도 직접 만들어야 했습니다.</p>
+<p>Amazon Aurora MySQL 데이터베이스 클러스터 그룹(이하 클러스터 그룹)은 Aurora MySQL 클러스터 여러 개를 그룹 하나로 묶는 기능이고 리인벤트 2026, 2026년 12월 2일에 프리뷰로 발표됐습니다. 그룹에 속한 클러스터(멤버 클러스터)는 각자의 엔드포인트와 장애 조치를 그대로 유지하고 그룹은 멤버 사이의 데이터 이동과 그룹 단위의 백업과 복원을 제공합니다. 라우팅을 활성화하면 AWS가 운영하는 라우팅 계층이 라우팅 엔드포인트 하나로 SQL 문장을 받아 데이터 매핑에 적힌 멤버 클러스터로 전달합니다. 데이터의 위치가 데이터베이스의 매핑 테이블에 기록되므로 테넌트를 다른 클러스터로 옮겨도 애플리케이션의 접속 주소와 쿼리는 그대로입니다.</p>
+<p>도쿄 리전에서 직접 테스트해 보니 그룹에 맡겨도 되는 일과 애플리케이션에 남는 일이 나뉘었습니다. 접속 주소 하나로 테넌트가 있는 클러스터에 문장을 전달하는 일, 테넌트를 다른 클러스터로 옮기는 일, 여러 클러스터를 같은 시점으로 복원하는 일은 그룹이 맡습니다. 두 멤버에 걸친 조인과 트랜잭션은 거부되고 이동의 마지막 단계와 멤버의 장애 조치에서는 오류가 애플리케이션까지 전달됩니다. 그래서 데이터를 나누는 기준과 오류 뒤의 재시도는 여전히 애플리케이션이 정해야 할 것으로 보입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>상황</th><th>그룹이 맡는 일</th><th>애플리케이션에 남는 일</th></tr>
+</thead>
+<tbody>
+<tr><td>테넌트별 데이터베이스에 접속</td><td>매핑에 따라 문장을 멤버 하나로 전달</td><td>멤버마다 같은 이름의 사용자와 권한 준비, 늘어나는 지연 시간의 측정</td></tr>
+<tr><td>한 테이블을 여러 멤버에 분산</td><td>라우팅 키의 값으로 멤버 선택</td><td>모든 문장에 라우팅 키 포함, 집계와 범위 조회는 멤버별로 실행</td></tr>
+<tr><td>두 멤버에 걸친 문장과 트랜잭션</td><td>없음, 오류로 거부</td><td>문장과 트랜잭션을 멤버 하나 안에 두는 설계, 거부된 뒤의 롤백</td></tr>
+<tr><td>테넌트를 다른 멤버로 이동</td><td>복제, 컷오버, 매핑 변경, 원본 정리</td><td>대상 멤버의 사용자와 권한 준비, 컷오버 구간의 재시도</td></tr>
+<tr><td>멤버의 writer 장애 조치</td><td>새 writer로 문장 전달</td><td>끊긴 연결의 재연결과 재시도</td></tr>
+<tr><td>여러 멤버를 같은 시점으로 복원</td><td>새 그룹, 멤버 클러스터, 라우팅 설정의 복원</td><td>보안 그룹 변경, 인스턴스 추가, 접속 주소 전환</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> 이 글에서 확인한 상황과 상황마다 나뉜 역할</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-aurora-mysql-database-cluster-groups-assets/fig01-setup.png" alt="테스트 구성. 클라이언트 Pod가 라우팅 엔드포인트에 TLS로 접속하고 라우팅 엔드포인트가 데이터 매핑에 따라 멤버 클러스터 3개 가운데 하나로 문장을 전달한다. tenant_a는 멤버 1, tenant_b는 멤버 2에 있고 shop.orders는 customer_id를 2로 나눈 나머지로 멤버 1과 2에 나뉜다. 멤버 3은 데이터 이동의 대상이다. 비교를 위해 클러스터 엔드포인트에 직접 접속하는 경로도 사용했다." width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 테스트 구성과 확인한 상황, 측정한 것. 주황색은 데이터 이동 테스트에서 옮긴 데이터베이스와 그 대상 멤버</figcaption></figure>
+<p>각 상황에서 어떤 오류가 얼마나 오래 나오는지와 문서의 절차가 그대로 동작하는지를 상황마다 직접 실행해 확인했습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><h2>1. 그룹, 멤버 클러스터, 인스턴스의 생성 순서</h2><p class="lede">프리뷰 버전에서는 인스턴스 없는 클러스터를 그룹에 먼저 추가해야 하고 라우팅을 활성화한 그룹은 생성에 17분이 걸렸습니다.</p></header><div class="prose">
+<p>프리뷰는 전용 엔진 버전인 Aurora MySQL 8.4.900에서만 동작합니다. 이 버전의 클러스터에는 그룹에 속한 뒤에만 DB 인스턴스를 추가할 수 있어서 인스턴스 없이 클러스터를 만들고 그룹에 추가한 뒤 인스턴스를 만드는 순서로 진행했습니다. 순서를 바꿔 그룹에 추가하기 전에 인스턴스를 만들면 <code>InvalidDBClusterStateFault</code>로 거부됩니다. 이미 인스턴스가 있는 운영 클러스터를 그대로 그룹에 추가하는 방법은 프리뷰에 없습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>단계</th><th>걸린 시간</th><th>확인한 것</th></tr>
+</thead>
+<tbody>
+<tr><td>그룹 생성 (라우팅 활성화)</td><td class="num">1,017초</td><td>RDS 이벤트 없음, VPC에 인터페이스 엔드포인트 2개 생성</td></tr>
+<tr><td>멤버 클러스터 3개 생성 (인스턴스 없음)</td><td class="num">33초</td><td>그룹 생성과 동시에 진행 가능</td></tr>
+<tr><td>클러스터를 그룹에 추가</td><td class="num">3~4초</td><td>업그레이드 순서(wave)를 함께 지정</td></tr>
+<tr><td>Serverless v2 writer 인스턴스 생성</td><td class="num">약 7분 30초</td><td>그룹에 추가한 뒤에만 가능</td></tr>
+<tr><td>라우팅 엔드포인트에 멤버 별칭 등록</td><td class="num">22초~3분 30초</td><td>writer가 사용 가능해진 뒤 자동 등록</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> 그룹을 사용할 수 있게 되기까지의 단계와 걸린 시간. 도쿄 리전, 2026-12-18</p>
+<p>라우팅을 활성화하면 그룹을 생성하는 동안 내 VPC에 인터페이스 VPC 엔드포인트 2개가 생깁니다. 지정한 서브넷 3곳에 엔드포인트마다 네트워크 인터페이스가 하나씩 생겼고 라우팅 엔드포인트의 DNS 이름을 조회하면 그 가운데 한 엔드포인트의 주소 3개가 나왔습니다. 이 엔드포인트에는 AWS PrivateLink 요금이 따로 부과됩니다.</p>
+<details class="more"><summary><span>명령과 출력: 그룹 생성, 멤버 클러스터 추가, 인스턴스 생성</span></summary><div class="more-body prose">
+<p>그룹의 관리자 비밀번호는 명령줄에 남지 않도록 JSON 파일로 전달했습니다. 서브넷과 보안 그룹의 ID는 가렸습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 1) 라우팅을 활성화한 그룹 생성
+aws rds create-db-cluster-group \
+  --db-cluster-group-identifier dbcg-lab-group \
+  --engine aurora-mysql \
+  --enable-routing \
+  --admin-username dbcgadmin \
+  --routing-endpoint-configuration '{"VpcSubnetIds":["subnet-a","subnet-c","subnet-d"],"VpcSecurityGroupIds":["sg-router"],"NetworkType":"IPV4"}' \
+  --backup-retention-period 1 \
+  --preferred-backup-window 16:00-16:30 \
+  --preferred-maintenance-window sun:18:00-sun:18:30 \
+  --cli-input-json file://group-admin-password.json    # {"AdminUserPassword": "..."}
+
+# 2) 인스턴스 없는 멤버 클러스터 생성 (m1, m2, m3)
+aws rds create-db-cluster --db-cluster-identifier dbcg-lab-m1 \
+  --engine aurora-mysql --engine-version 8.4.mysql_aurora.8.4.900 \
+  --storage-type aurora-iopt1 --storage-encrypted \
+  --master-username admin --manage-master-user-password \
+  --db-subnet-group-name dbcg-lab-subnets --vpc-security-group-ids sg-member \
+  --serverless-v2-scaling-configuration MinCapacity=0.5,MaxCapacity=8 \
+  --backup-retention-period 1 \
+  --preferred-backup-window 17:00-17:30 \
+  --preferred-maintenance-window sat:19:00-sat:19:30
+
+# 3) 그룹에 추가한 뒤 인스턴스 생성
+aws rds add-db-cluster-to-db-cluster-group \
+  --db-cluster-group-identifier dbcg-lab-group \
+  --db-cluster-identifier dbcg-lab-m1 \
+  --db-cluster-group-upgrade-wave 1
+aws rds create-db-instance --db-instance-identifier dbcg-lab-m1-w1 \
+  --db-cluster-identifier dbcg-lab-m1 \
+  --engine aurora-mysql --db-instance-class db.serverless</code></pre></div>
+<p>그룹의 백업 기간(16:00-16:30)과 멤버의 유지 관리 기간이 겹치지 않게 설정했습니다. 아래는 스크립트가 남긴 시각입니다(UTC).</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>[2026-12-17T18:36:39Z] create-db-cluster-group dbcg-lab-group (routing enabled)
+[2026-12-17T18:36:40Z] create call returned: status=creating
+[2026-12-17T18:53:37Z] group=available routing=available elapsed=1017s
+[2026-12-17T18:53:46Z] add-db-cluster-to-db-cluster-group dbcg-lab-m1 wave=1
+[2026-12-17T18:53:50Z] dbcg-lab-m1 joined after 4s
+[2026-12-17T18:53:50Z] create-db-instance dbcg-lab-m1-w1 (db.serverless)
+[2026-12-17T18:53:55Z] dbcg-lab-m2 joined after 3s</code></pre></div>
+</div></details>
+<details class="more"><summary><span>오류 메시지: 그룹에 추가하기 전의 인스턴스 생성</span></summary><div class="more-body prose">
+<p>그룹에 속하지 않은 8.4.900 클러스터에 인스턴스를 만들려고 하자 다음 오류가 나왔습니다. 문서에 적힌 제약과 같습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>An error occurred (InvalidDBClusterStateFault) when calling the CreateDBInstance operation:
+You can't create a DB instance in DB cluster dbcg-lab-m1 because it doesn't belong to a DB cluster group.
+On engine version 8.4.mysql_aurora.8.4.900, you can create DB instances only in DB clusters that belong
+to a DB cluster group. Add the DB cluster to a DB cluster group, and try again after it joins the group.</code></pre></div>
+</div></details>
+<details class="more"><summary><span>VPC에 생긴 엔드포인트와 네트워크 인터페이스</span></summary><div class="more-body prose">
+<p>그룹을 만드는 동안 VPC의 엔드포인트 목록에 인터페이스 엔드포인트 2개가 나타났습니다. 소유자는 내 계정이고 내가 지정한 라우터용 보안 그룹이 연결됐습니다. ID와 주소는 가렸습니다.</p>
+<p>멤버 클러스터의 보안 그룹에는 클라이언트 Pod에서 오는 3306 포트만 허용하고 라우팅 계층을 위한 규칙은 설정하지 않았는데도 라우팅이 동작했습니다. 라우팅 계층에서 멤버로 가는 경로는 내 보안 그룹의 규칙을 거치지 않는 것으로 추정합니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>Type       Service                                              State      Subnets  SecurityGroup
+Interface  com.amazonaws.vpce.ap-northeast-1.vpce-svc-&lt;id&gt;      available  3        dbcg-lab-router-sg
+Interface  com.amazonaws.vpce.ap-northeast-1.vpce-svc-&lt;id&gt;      available  3        dbcg-lab-router-sg
+
+Az               Description                         Type          Status
+ap-northeast-1a  VPC Endpoint Interface vpce-&lt;id-1&gt;  vpc_endpoint  in-use
+ap-northeast-1a  VPC Endpoint Interface vpce-&lt;id-2&gt;  vpc_endpoint  in-use
+ap-northeast-1c  VPC Endpoint Interface vpce-&lt;id-1&gt;  vpc_endpoint  in-use
+ap-northeast-1c  VPC Endpoint Interface vpce-&lt;id-2&gt;  vpc_endpoint  in-use
+ap-northeast-1d  VPC Endpoint Interface vpce-&lt;id-1&gt;  vpc_endpoint  in-use
+ap-northeast-1d  VPC Endpoint Interface vpce-&lt;id-2&gt;  vpc_endpoint  in-use</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><h2>2. 데이터베이스 단위 매핑과 쿼리 라우팅</h2><p class="lede">매핑 한 행을 추가하면 테넌트 데이터베이스가 라우팅 엔드포인트에 나타나고 테이블 권한은 멤버 클러스터의 같은 이름 사용자가 결정합니다.</p></header><div class="prose">
+<p>라우팅 엔드포인트에 로그인하는 라우터 사용자와 멤버 클러스터의 사용자는 서로 다른 계정이고 이름이 같은 사용자끼리 대응합니다. 라우터 사용자를 만들어도 멤버에는 복사되지 않습니다. 멤버에 같은 이름의 사용자가 없는 상태에서 세션을 멤버에 고정하자 오류 1045가 나왔고 멤버 쪽 사용자에게 테이블 권한이 없을 때는 라우팅된 문장이 오류 1142로 거부됐습니다. 라우터 사용자에게는 <code>USAGE</code>만 있어도 충분했습니다.</p>
+<p>세션은 문장마다 대상 멤버를 정하는 쿼리 라우팅 모드로 시작하고 <code>SET SESSION router_cluster_pin</code>으로 멤버 하나에 고정할 수 있습니다. <code>CREATE DATABASE</code>와 <code>CREATE TABLE</code> 같은 DDL은 쿼리 라우팅 모드에서 오류 1235로 거부되므로 고정한 세션에서 실행했습니다. 멤버에 데이터베이스를 만든 것만으로는 라우팅 엔드포인트에 보이지 않습니다. <code>dbclustergroup_sys.data_mappings</code> 테이블에 데이터베이스 이름, 멤버 별칭, collocation 그룹 이름을 한 행으로 추가하면 그때부터 문장이 그 멤버로 전달됩니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>쿼리 라우팅 모드에서 실행한 문장</th><th>결과</th></tr>
+</thead>
+<tbody>
+<tr><td>매핑된 데이터베이스의 <code>SELECT</code>, <code>INSERT</code>, <code>UPDATE</code></td><td>매핑된 멤버에서 실행</td></tr>
+<tr><td>한 멤버 안의 트랜잭션</td><td>커밋</td></tr>
+<tr><td><code>USE</code>, <code>SHOW TABLES</code>, <code>SHOW CREATE TABLE</code></td><td>동작</td></tr>
+<tr><td><code>EXPLAIN</code></td><td>첫 행에 대상 멤버, 라우터의 처리 시간, 멤버로 보낸 문장 표시</td></tr>
+<tr><td><code>CREATE DATABASE</code>, <code>CREATE TABLE</code>, <code>ALTER TABLE</code></td><td>오류 1235</td></tr>
+<tr><td>매핑이 없는 데이터베이스의 테이블 조회</td><td>오류 1146</td></tr>
+<tr><td><code>GET_LOCK</code>, <code>LOCK TABLES</code></td><td>오류 1370, 1044</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> 라우팅 엔드포인트의 쿼리 라우팅 모드에서 실행한 문장과 결과</p>
+<p>collocation 그룹은 함께 옮길 데이터의 묶음이고 뒤에 나오는 데이터 이동이 이 단위로 동작합니다.</p>
+<h3>라우팅 계층이 더하는 지연 시간</h3>
+<p>기본 키로 한 행을 읽는 쿼리를 연결 하나에서 2,000번 반복해 지연 시간을 측정했습니다. 클러스터 엔드포인트에 직접 접속한 연결과 비교하면 라우팅 엔드포인트를 거친 연결은 p50이 0.5 ms에서 3.8 ms 더 길었습니다. 값은 연결이 어느 라우터 호스트에 연결됐는지에 따라 두 무리로 나뉘었고 엔드포인트의 AZ별 주소를 지정해도 같은 경향이었습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>경로</th><th>p50</th><th>p99</th></tr>
+</thead>
+<tbody>
+<tr><td>클러스터 엔드포인트에 직접 접속</td><td class="num">1.09 ms</td><td class="num">1.50 ms</td></tr>
+<tr><td>라우팅 엔드포인트, 라우터 호스트 A에 연결된 3개</td><td class="num">1.62~2.73 ms</td><td class="num">2.86~4.80 ms</td></tr>
+<tr><td>라우팅 엔드포인트, 라우터 호스트 B에 연결된 5개</td><td class="num">3.75~4.94 ms</td><td class="num">5.18~6.56 ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 4.</b> 기본 키 조회 한 건의 지연 시간. 연결마다 2,000건, 클라이언트는 AZ c, 멤버의 writer는 AZ d</p>
+<p>라우터 호스트가 어느 AZ에 있는지는 확인할 방법이 없었고 AZ를 여러 번 넘는 연결이 느린 쪽이라고 추정합니다. 지연 시간에 민감한 서비스라면 운영 구성과 같은 AZ 배치에서 연결 여러 개로 측정해 보는 것을 권고합니다.</p>
+<details class="more"><summary><span>명령과 출력: 첫 접속, TLS와 문자 집합</span></summary><div class="more-body prose">
+<p>멤버가 하나도 준비되지 않은 상태에서도 라우팅 엔드포인트에 접속됩니다. 관리자 사용자에게는 <code>DBCLUSTERGROUP_SUPER_ADMIN</code> 역할 하나가 부여되어 있고 호스트 이름의 그룹 리소스 ID는 가렸습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>mysql&gt; SELECT VERSION();
+8.4.12
+mysql&gt; SELECT CURRENT_USER(), @@hostname;
+dbcgadmin@%    clustergroup-&lt;resource-id&gt;-1484
+mysql&gt; SHOW DATABASES;
+dbclustergroup_data_movement
+dbclustergroup_sys
+mysql&gt; SHOW GRANTS;
+GRANT DBCLUSTERGROUP_SUPER_ADMIN ON *.* TO `dbcgadmin`@`%` WITH GRANT OPTION</code></pre></div>
+<p>TLS를 비활성화한 접속과 <code>latin1</code> 문자 집합으로 시작한 접속은 거부됩니다. 문서에는 TLS 없이 접속하면 오류 3159가 나온다고 되어 있지만 mysql 8.4 클라이언트에서는 인증 플러그인이 먼저 실패해 오류 2061이 나왔습니다. 인증서는 공인 인증 기관이 발급한 것이어서 운영체제의 신뢰 저장소만으로 검증됐습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ mysql --ssl-mode=DISABLED ...
+ERROR 2061 (HY000): Authentication plugin 'caching_sha2_password' reported error: Authentication requires secure connection.
+$ mysql --default-character-set=latin1 ...
+ERROR 1115 (42000): Unknown character set: 'latin1'
+
+verified_with_system_trust_store=True tls=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384
+issuer: countryName=US, organizationName=Amazon, commonName=Amazon RSA 2048 ...</code></pre></div>
+</div></details>
+<details class="more"><summary><span>명령과 출력: 멤버 사용자 생성과 세션 고정</span></summary><div class="more-body prose">
+<p>멤버에 같은 이름의 사용자가 없을 때 세션을 고정한 결과입니다. 오류 메시지에 나온 호스트는 라우터가 아닌 클라이언트 Pod의 IP였습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>mysql&gt; SET SESSION router_cluster_pin = 'dbcg-lab-m1';
+ERROR 1045 (28000): Access denied for user 'dbcgadmin'@'&lt;client IP&gt;' (no matching account on cluster)
+mysql&gt; SET SESSION router_cluster_pin = DEFAULT;
+ERROR 1192 (HY000): The session is not pinned</code></pre></div>
+<p>멤버마다 마스터 사용자로 직접 접속해 같은 이름의 사용자를 만들었습니다. 비밀번호는 서로 달라도 됩니다. 그 뒤에는 고정이 되고 <code>@@hostname</code>이 멤버의 호스트로 바뀝니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>-- 멤버 클러스터에서 (클러스터 엔드포인트, 마스터 사용자)
+CREATE USER IF NOT EXISTS 'dbcgadmin'@'%' IDENTIFIED BY RANDOM PASSWORD;
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER, CREATE TEMPORARY TABLES,
+      LOCK TABLES, EXECUTE, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER, PROCESS
+      ON *.* TO 'dbcgadmin'@'%';
+CREATE USER IF NOT EXISTS 'app'@'%' IDENTIFIED BY RANDOM PASSWORD;
+
+-- 라우팅 엔드포인트에서 (관리자 사용자)
+CREATE USER IF NOT EXISTS 'app'@'%' IDENTIFIED BY '...';
+
+mysql&gt; SET SESSION router_cluster_pin = 'dbcg-lab-m1';
+mysql&gt; SELECT @@hostname, CURRENT_USER(), @@aurora_version, @@sql_mode, @@time_zone;
+ip-10-x-x-x    dbcgadmin@%    8.4.900    (empty)    +00:00
+mysql&gt; SET SESSION router_cluster_pin = DEFAULT;</code></pre></div>
+<p>고정한 세션에서 <code>GRANT</code>를 실행하면 멤버 쪽 사용자 <code>dbcgadmin</code>에게 권한을 부여할 권한이 없어 오류 1044가 나왔습니다. 애플리케이션 사용자의 권한은 멤버에 직접 접속해 부여했습니다.</p>
+</div></details>
+<details class="more"><summary><span>명령과 출력: 매핑 작성, 라우팅된 문장, EXPLAIN</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>-- 고정한 세션에서 멤버 1에 데이터베이스와 테이블 생성 (멤버 2에는 tenant_b를 같은 방법으로)
+SET SESSION router_cluster_pin = 'dbcg-lab-m1';
+CREATE DATABASE tenant_a;
+CREATE TABLE tenant_a.orders (id BIGINT PRIMARY KEY, k INT NOT NULL, pad CHAR(120) NOT NULL, KEY ix_k (k));
+SET SESSION router_cluster_pin = DEFAULT;
+
+-- 매핑이 없을 때
+mysql&gt; SELECT * FROM tenant_a.orders;
+ERROR 1146 (42S02): Table 'tenant_a.orders' doesn't exist
+
+-- 데이터베이스 단위 매핑 (자동 커밋으로, 트랜잭션 밖에서)
+INSERT INTO dbclustergroup_sys.data_mappings
+  (cluster_db_name, router_db_name, member_cluster_alias, router_collocation_group)
+VALUES ('tenant_a', 'tenant_a', 'dbcg-lab-m1', 'cg_tenant_a');
+INSERT INTO dbclustergroup_sys.data_mappings
+  (cluster_db_name, router_db_name, member_cluster_alias, router_collocation_group)
+VALUES ('tenant_b', 'tenant_b', 'dbcg-lab-m2', 'cg_tenant_b');
+
+mysql&gt; SHOW DATABASES;
+dbclustergroup_data_movement
+dbclustergroup_sys
+tenant_a
+tenant_b</code></pre></div>
+<p>라우터 사용자 <code>app</code>으로 실행한 문장입니다. 멤버 쪽 <code>app</code>에게 권한을 부여하기 전에는 거부됐고 부여한 뒤에는 실행됐습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>mysql&gt; SELECT * FROM tenant_a.orders;
+ERROR 1142 (42000): SELECT command denied to user 'app'@'&lt;client IP&gt;' for table 'orders'
+
+-- 멤버 1에서 (마스터 사용자). 데이터 이동에 쓰려면 이름의 밑줄을 이스케이프해야 한다 (4장)
+GRANT SELECT, INSERT, UPDATE, DELETE ON `tenant\_a`.* TO 'app'@'%';
+
+mysql&gt; INSERT INTO tenant_a.orders VALUES (2, 11, 'written through the routing endpoint');
+Query OK, 1 row affected (0.01 sec)
+mysql&gt; EXPLAIN SELECT * FROM tenant_a.orders WHERE id = 1\G
+*************************** 1. row ***************************
+  select_type: ROUTER
+        table: router
+        Extra: Router Timing: 1.861 ms; Routing Classification: SINGLE_MEMBER_CLUSTER;
+               Target Member Clusters: dbcg-lab-m1; Alias Mapping: tenant_a -&gt; tenant_a;
+               Object Resolution: DATA_MAPPING;
+               Pushdown Query: EXPLAIN SELECT * FROM `tenant_a`.`orders` WHERE id = 1
+*************************** 2. row ***************************
+  select_type: SIMPLE
+        table: orders
+         type: const
+          key: PRIMARY</code></pre></div>
+</div></details>
+<details class="more"><summary><span>측정 방법과 연결별 값: 기본 키 조회의 지연 시간</span></summary><div class="more-body prose">
+<p>20만 행 테이블에서 임의의 기본 키로 한 행을 읽는 쿼리를 PyMySQL 연결 하나로 보냈습니다. 예열 200건 뒤의 2,000건을 측정했고 연결을 8번 새로 만들어 반복했습니다. <code>node</code>는 <code>@@hostname</code>의 끝자리로 구분한 라우터 호스트입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>연결</th><th>연결된 주소의 AZ</th><th>라우터 호스트</th><th>p50 (ms)</th><th>p99 (ms)</th></tr>
+</thead>
+<tbody>
+<tr><td>라우팅 1</td><td>c</td><td>A</td><td class="num">2.141</td><td class="num">4.610</td></tr>
+<tr><td>라우팅 2</td><td>d</td><td>A</td><td class="num">2.732</td><td class="num">4.797</td></tr>
+<tr><td>라우팅 3</td><td>a</td><td>B</td><td class="num">3.938</td><td class="num">5.602</td></tr>
+<tr><td>라우팅 4</td><td>c</td><td>A</td><td class="num">1.622</td><td class="num">2.855</td></tr>
+<tr><td>라우팅 5</td><td>a</td><td>B</td><td class="num">3.832</td><td class="num">6.232</td></tr>
+<tr><td>라우팅 6</td><td>c</td><td>B</td><td class="num">3.752</td><td class="num">5.517</td></tr>
+<tr><td>라우팅 7</td><td>a</td><td>B</td><td class="num">3.819</td><td class="num">5.184</td></tr>
+<tr><td>라우팅 8</td><td>d</td><td>B</td><td class="num">4.936</td><td class="num">6.556</td></tr>
+<tr><td>직접 접속</td><td>d</td><td>해당 없음</td><td class="num">1.091</td><td class="num">1.495</td></tr>
+</tbody>
+</table></div>
+<p class="cap">연결별 지연 시간. 도쿄 리전, 2026-12-18, 연결마다 2,000건</p>
+<p><code>EXPLAIN</code>의 첫 행에 나오는 라우터의 처리 시간(Router Timing)은 0.6 ms에서 1.9 ms였습니다. AZ별 주소를 하나씩 지정해 3회씩 측정했을 때도 호스트 A에 연결된 경우가 2.5~3.9 ms, 호스트 B에 연결된 경우가 4.0~4.8 ms로 같은 순서였습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><h2>3. 멤버를 넘는 문장과 scaleout 테이블의 제약</h2><p class="lede">두 멤버에 걸친 문장과 트랜잭션은 오류 1235로 거부되고 거부된 뒤에 COMMIT을 보내면 앞에서 성공한 문장은 그대로 반영됩니다.</p></header><div class="prose">
+<p>라우팅 계층은 문장을 멤버 하나로 전달할 뿐 여러 멤버의 결과를 합치지 않습니다. 멤버 1의 <code>tenant_a</code>와 멤버 2의 <code>tenant_b</code>를 함께 읽는 <code>JOIN</code>, <code>UNION ALL</code>, <code>INSERT ... SELECT</code>는 모두 오류 1235로 거부됐습니다.</p>
+<p>트랜잭션은 첫 문장이 전달된 멤버에 고정됩니다. 멤버 1의 행을 수정한 뒤 같은 트랜잭션에서 멤버 2의 행을 수정하자 둘째 문장이 거부됐습니다. 이 상태에서 <code>COMMIT</code>을 보내니 오류 없이 성공했고 멤버 1의 수정만 반영됐습니다. 두 데이터베이스를 함께 바꾸려던 작업이 절반만 적용된 것이므로 이 오류를 받은 애플리케이션은 직접 <code>ROLLBACK</code>을 보내야 합니다.</p>
+<p>한 테이블을 여러 멤버에 나누는 scaleout 테이블도 같은 규칙을 따릅니다. 멤버마다 같은 구조의 테이블을 만들고 테이블 단위 매핑, 라우팅 함수, scaleout 테이블을 차례로 정의하면 라우팅 엔드포인트에서 테이블 하나로 보입니다. 테스트에서는 <code>customer_id</code>를 2로 나눈 나머지로 멤버를 정하는 <code>MOD</code> 함수를 사용했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>scaleout 테이블에 실행한 문장</th><th>결과</th></tr>
+</thead>
+<tbody>
+<tr><td>라우팅 키가 하나인 <code>INSERT</code>, <code>SELECT</code>, <code>UPDATE</code></td><td>키에 해당하는 멤버에서 실행</td></tr>
+<tr><td>키가 여럿이지만 모두 같은 멤버인 <code>IN (42, 44)</code>와 여러 행 <code>INSERT</code></td><td>실행</td></tr>
+<tr><td>라우팅 키가 없는 <code>SELECT</code>, <code>COUNT(*)</code>, <code>DELETE</code></td><td>오류 1235, <code>insufficient routing information</code></td></tr>
+<tr><td>키가 두 멤버로 나뉘는 <code>IN (42, 7)</code>, <code>OR</code>, 여러 행 <code>INSERT</code></td><td>오류 1235, <code>Statements across member clusters are not supported</code></td></tr>
+<tr><td><code>BETWEEN</code> 범위 조건</td><td>오류 1235, 범위 조건에는 <code>COLUMN</code> 라우팅 함수 필요</td></tr>
+<tr><td>라우팅 키 컬럼의 <code>UPDATE</code></td><td>오류 1235</td></tr>
+<tr><td><code>ALTER TABLE</code></td><td>오류 1235, 쿼리 라우팅 모드에서 미지원</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 5.</b> scaleout 테이블 <code>shop.orders</code>에 실행한 문장과 결과</p>
+<p>전체 행 수를 세는 쿼리도 라우팅 엔드포인트에서는 실행되지 않습니다. 집계와 배치 작업은 멤버별로 나눠 실행한 뒤 애플리케이션에서 합쳐야 하고 스키마 변경도 멤버마다 따로 적용해야 합니다. 여러 샤드에 쿼리를 보내고 결과를 합쳐 주는 프록시를 기대했다면 이 기능은 그 역할을 하지 않습니다.</p>
+<details class="more"><summary><span>명령과 출력: 멤버를 넘는 문장과 트랜잭션</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>mysql&gt; SELECT a.id, b.id FROM tenant_a.orders a JOIN tenant_b.orders b ON a.id = b.id;
+ERROR 1235 (42000): Statements across member clusters are not supported. Ensure the statement targets a single member cluster.
+
+mysql&gt; BEGIN;
+mysql&gt; UPDATE tenant_a.orders SET k = k + 1 WHERE id = 1;      -- 멤버 1
+Query OK, 1 row affected (0.02 sec)
+mysql&gt; UPDATE tenant_b.orders SET k = k + 1 WHERE id = 1;      -- 멤버 2
+ERROR 1235 (42000): Transactions across member clusters are not supported
+mysql&gt; COMMIT;
+Query OK, 0 rows affected (0.01 sec)
+
+mysql&gt; SELECT id, k FROM tenant_a.orders WHERE id = 1;         -- 10에서 11로 반영됨
+1    11
+mysql&gt; SELECT id, k FROM tenant_b.orders WHERE id = 1;         -- 그대로
+1    21</code></pre></div>
+</div></details>
+<details class="more"><summary><span>명령과 출력: scaleout 테이블의 정의</span></summary><div class="more-body prose">
+<p>멤버 1과 멤버 2에 같은 구조의 테이블 <code>shop.orders_phys</code>를 만든 뒤 라우팅 엔드포인트에서 실행한 문장입니다. 테이블 단위 매핑은 멤버의 테이블마다 라우터에서 쓸 이름을 따로 줍니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>INSERT INTO dbclustergroup_sys.data_mappings
+  (cluster_db_name, cluster_table_name, router_db_name, router_table_name, member_cluster_alias, router_collocation_group)
+VALUES ('shop', 'orders_phys', 'shop', 'orders_s1', 'dbcg-lab-m1', 'cg_shop_0'),
+       ('shop', 'orders_phys', 'shop', 'orders_s2', 'dbcg-lab-m2', 'cg_shop_1');
+
+CREATE SCALEOUT ROUTING FUNCTION shop_mod_fn(customer_id INT)
+  AS PARTITION BY MOD(customer_id, 2)
+  IN TARGET COLLOCATION (
+    cg_shop_0 VALUES IN (0),
+    cg_shop_1 VALUES IN (1)
+  );
+
+USE shop;
+CREATE SCALEOUT TABLE orders (
+  ROUTE BY KEY(customer_id POSITION(1)) USING ROUTING FUNCTION shop_mod_fn
+)
+MEMBERS (
+  MEMBER shop.orders_s1,
+  MEMBER shop.orders_s2
+);
+
+mysql&gt; SHOW SCALEOUT TABLES;
+orders
+mysql&gt; SHOW TABLES;
+orders_s1
+orders_s2</code></pre></div>
+<p><code>SHOW TABLES</code>에는 scaleout 테이블 <code>orders</code>가 나오지 않고 멤버 테이블의 라우터 이름만 나옵니다. 테이블 목록으로 스키마를 읽는 도구를 쓴다면 먼저 확인해야 합니다.</p>
+</div></details>
+<details class="more"><summary><span>명령과 출력: scaleout 테이블이 받은 문장과 거부한 문장</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>mysql&gt; INSERT INTO shop.orders (customer_id, order_id, amount) VALUES (42, 1, 100);
+Query OK, 1 row affected (0.01 sec)
+mysql&gt; SELECT * FROM shop.orders WHERE customer_id IN (42, 44) ORDER BY customer_id, order_id;
+3 rows in set (0.01 sec)
+mysql&gt; EXPLAIN SELECT * FROM shop.orders WHERE customer_id = 7\G
+        Extra: Router Timing: 0.610 ms; Routing Classification: SINGLE_MEMBER_CLUSTER;
+               Routing Function: shop_mod_fn(customer_id); Target Member Clusters: dbcg-lab-m2;
+               Object Resolution: SCALEOUT_TABLE;
+               Pushdown Query: EXPLAIN SELECT * FROM `shop`.`orders_phys` WHERE customer_id = 7
+
+mysql&gt; SELECT COUNT(*) FROM shop.orders;
+ERROR 1235 (42000): Cannot resolve routing target: insufficient routing information
+mysql&gt; SELECT * FROM shop.orders WHERE customer_id IN (42, 7);
+ERROR 1235 (42000): Statements across member clusters are not supported. Ensure the statement targets a single member cluster.
+mysql&gt; UPDATE shop.orders SET customer_id = 43 WHERE customer_id = 42 AND order_id = 1;
+ERROR 1235 (42000): UPDATE of routing key column 'customer_id' is not allowed
+mysql&gt; SELECT * FROM shop.orders WHERE customer_id BETWEEN 42 AND 43;
+ERROR 1235 (42000): Range predicate on table 'orders' is not supported: range predicates require a COLUMN routing function
+mysql&gt; ALTER TABLE shop.orders ADD COLUMN note VARCHAR(10);
+ERROR 1235 (42000): This operation is not supported in query routing mode. Use the cluster endpoint directly or pin the session to a member cluster.</code></pre></div>
+<p>멤버별 행은 멤버 테이블의 라우터 이름으로 읽습니다. <code>shop.orders_s1</code>에는 나머지가 0인 고객의 3행이, <code>shop.orders_s2</code>에는 나머지가 1인 고객의 1행이 있었습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><h2>4. 관리형 데이터 이동과 컷오버 구간</h2><p class="lede">약 300만 행인 데이터베이스를 다른 멤버로 옮기는 동안 쓰기가 실패한 구간은 두 번 모두 0.4초였습니다.</p></header><div class="prose">
+<p><code>ALTER DBCLUSTERGROUP MOVE COLLOCATION</code> 문장 하나가 collocation 그룹의 데이터를 다른 멤버로 옮깁니다. 문장은 작업 ID를 바로 돌려주고 작업은 백그라운드에서 진행됩니다. 대상 멤버에 데이터를 복사하고 그동안의 변경을 복제하고 쓰기를 잠시 막은 채 매핑을 대상 멤버로 바꾼 뒤 원본의 데이터베이스를 삭제하는 순서입니다. 진행 상태는 <code>dbclustergroup_data_movement.move_info</code> 테이블과 RDS 이벤트에 기록됩니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-aurora-mysql-database-cluster-groups-assets/fig02-data-movement.png" alt="데이터 이동의 단계와 쓰기 실패 구간. 준비 4분 1초, 사전 점검 1초, 데이터 복사 43초, 변경 복제 5초, 컷오버 약 0.5초, 원본 정리 4.6초 순서로 진행됐다. 이동하는 데이터베이스에 보낸 쓰기는 컷오버 단계에서만 3건, 0.4초 동안 실패했고 그 뒤에는 같은 세션에서 멤버 3으로 전달됐다. 다른 멤버의 데이터베이스에 보낸 쓰기 3,542건은 모두 성공했다." width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 자동 컷오버로 실행한 데이터 이동의 단계별 시간과 100 ms 간격 쓰기 프로브의 결과. 구간 길이는 실제 비율이 아님</figcaption></figure>
+<p>컷오버의 결과는 두 번의 이동에서 같았습니다. 쓰기 프로브에서 3건이 오류 63927로 거부됐고 문서는 이 오류를 받은 문장을 다시 실행하라고 안내합니다. 연결은 끊기지 않았고 같은 세션의 다음 문장부터 새 멤버에서 실행됐습니다. 성공 응답을 받은 쓰기는 대상 멤버에 모두 있었고 다른 멤버의 <code>tenant_b</code>에 보낸 쓰기는 한 건도 실패하지 않았습니다.</p>
+<p><code>MANUAL_CUTOVER = 1</code>로 시작한 작업은 변경 복제 단계에서 기다리다가 <code>ALTER DBCLUSTERGROUP CUTOVER JOB</code>을 실행하자 약 2초 뒤에 끝났습니다. 트래픽이 적은 시간에 전환하려는 경우에 쓰는 방식입니다. 기다리는 동안 다른 이동을 시작하면 오류 1221로 거부됐습니다. 그룹에서 이동은 한 번에 하나만 진행됩니다.</p>
+<p>첫 시도는 사전 점검에서 실패했습니다. 권한을 함께 옮기도록 <code>PRESERVE_GRANTS_FOR</code>에 지정한 사용자에게 <code>`tenant_a`.*</code> 형태로 권한을 부여해 두었는데 MySQL은 이 이름의 밑줄을 임의의 한 글자로 해석합니다. 작업은 이런 권한을 옮기지 못한다는 오류로 끝났고 밑줄을 이스케이프한 <code>`tenant\_a`.*</code>로 다시 부여한 뒤에 통과했습니다. 이동 전에 실행한 <code>EXPLAIN</code> 미리 검사는 이 문제를 알려 주지 않았고 오류는 시작 6분 50초 뒤에 나왔습니다.</p>
+<p>걸린 시간의 대부분은 준비 단계였습니다. 데이터 복사는 두 번 모두 40초대였지만 준비에는 4분에서 6분이 걸렸으므로 작은 테넌트를 옮길 때도 이 시간을 계획에 포함해야 합니다. 재시도 조건을 오류 번호로 작성한다면 사용하는 드라이버가 이 번호를 어떻게 돌려주는지 먼저 확인해야 합니다. 테스트에 쓴 PyMySQL은 오류 번호 63927을 -1609로 보고했습니다.</p>
+<details class="more"><summary><span>명령과 출력: 미리 검사, 이동 시작, 진행 상태 조회</span></summary><div class="more-body prose">
+<p>라우팅 엔드포인트에 관리자 사용자로 접속해 실행했습니다. 라우터 사용자 <code>app</code>으로 같은 문장을 실행하면 <code>DBCLUSTERGROUP_MOVE_ADMIN</code> 권한이 필요하다는 오류 1227이 나옵니다. 작업 ID는 가렸습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>mysql&gt; EXPLAIN ALTER DBCLUSTERGROUP MOVE COLLOCATION cg_tenant_a FROM `dbcg-lab-m1` TO `dbcg-lab-m3`
+    -&gt;   PRESERVE_GRANTS_FOR = ('app')\G
+EXPLAIN ALTER DBCLUSTERGROUP MOVE COLLOCATION: Status: Success (1 warning)
+Collocation: cg_tenant_a
+Cutover Type: AUTOMATIC
+Database data mapping updates: 1
+Table data mapping updates: 0
+Warnings:
+  Binary logging is disabled on the source 'dbcg-lab-m1'; the data-movement job will enable it dynamically
+  for the duration of the move, and will check the binlog filter lists then. Long-running transactions on
+  the source can delay the start of the move.
+
+mysql&gt; ALTER DBCLUSTERGROUP MOVE COLLOCATION cg_tenant_a FROM `dbcg-lab-m1` TO `dbcg-lab-m3`
+    -&gt;   PRESERVE_GRANTS_FOR = ('app');
++----------+
+| JOB_ID   |
++----------+
+| &lt;job-id&gt; |
++----------+</code></pre></div>
+<p>진행 상태는 <code>move_info</code> 테이블을 0.5초마다 읽어 기록했습니다. 아래는 수동 컷오버 작업이 변경 복제 단계에서 기다리던 때의 값입니다. 이 테이블은 <code>WHERE</code>와 <code>LIMIT</code>은 받지만 <code>ORDER BY</code>는 거부하므로 최근 작업을 찾으려면 클라이언트에서 정렬해야 합니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>mysql&gt; SELECT status, phase, cleanup_status, progress_details
+    -&gt;   FROM dbclustergroup_data_movement.move_info WHERE job_id = '&lt;job-id&gt;'\G
+          status: Running
+           phase: Cdc
+  cleanup_status: NotStarted
+progress_details: {"PRECHECKS":{"started_at":"2026-12-17T19:50:15Z","checks_total":15,"checks_failed":0,"checks_passed":15},
+                   "SEEDING":{"started_at":"2026-12-17T19:50:16Z","tables_total":2,"records_migrated":3018932,
+                              "tables_completed":2,"estimated_records":2993797},
+                   "CDC":{"started_at":"2026-12-17T19:50:57Z","iud_replicated":1911,"replication_lag_seconds":0}}
+
+mysql&gt; SELECT job_id, status FROM dbclustergroup_data_movement.move_info ORDER BY created_at DESC LIMIT 1;
+ERROR 1235 (42000): ORDER BY is not supported on this table</code></pre></div>
+</div></details>
+<details class="more"><summary><span>단계별 시간과 RDS 이벤트: 자동 컷오버와 수동 컷오버</span></summary><div class="more-body prose">
+<p>자동 컷오버는 <code>tenant_a</code>를 멤버 1에서 멤버 3으로, 수동 컷오버는 같은 데이터베이스를 멤버 3에서 멤버 1로 옮긴 작업입니다. 시간은 <code>move_info</code>의 값이 바뀐 시각의 차이입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>단계</th><th>자동 컷오버</th><th>수동 컷오버</th></tr>
+</thead>
+<tbody>
+<tr><td>준비 (Initializing)</td><td class="num">4분 1초</td><td class="num">6분 17초</td></tr>
+<tr><td>사전 점검 (Precheck), 15개 항목</td><td class="num">1초</td><td class="num">1초 미만</td></tr>
+<tr><td>데이터 복사 (Seeding), 테이블 2개</td><td class="num">43초</td><td class="num">41초</td></tr>
+<tr><td>변경 복제 (Cdc)</td><td class="num">5초</td><td class="num">64초, 컷오버 명령까지 대기</td></tr>
+<tr><td>컷오버</td><td class="num">약 0.5초</td><td class="num">명령 뒤 약 2초</td></tr>
+<tr><td>원본 정리</td><td class="num">4.6초</td><td class="num">5.1초</td></tr>
+<tr><td>시작부터 원본 정리까지</td><td class="num">4분 56초</td><td class="num">8분 11초</td></tr>
+</tbody>
+</table></div>
+<p class="cap">데이터 이동의 단계별 시간. 도쿄 리전, 2026-12-18, 이동 2회</p>
+<p>그룹의 RDS 이벤트에도 같은 단계가 기록됩니다. 수동 컷오버 작업에는 컷오버를 실행해도 된다는 이벤트가 하나 더 있습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>$ aws rds describe-events --source-type db-cluster-group --duration 120
+19:44:32  Initializing data movement job &lt;job-id&gt;.
+19:50:15  Running pre-checks for data movement job &lt;job-id&gt;.
+19:50:16  Pre-checks passed for data movement job &lt;job-id&gt;.
+19:50:17  Data seeding in progress for data movement job &lt;job-id&gt;.
+19:50:57  Data seeding completed for data movement job &lt;job-id&gt;.
+19:50:57  CDC replication in progress for data movement job &lt;job-id&gt;.
+19:51:02  Data movement job &lt;job-id&gt; is ready for cutover.
+19:52:04  Cutover initiated for data movement job &lt;job-id&gt;.
+19:52:06  Cutover completed for data movement job &lt;job-id&gt;.
+19:52:07  Data movement job &lt;job-id&gt; completed successfully.</code></pre></div>
+</div></details>
+<details class="more"><summary><span>오류 메시지와 권한 수정: 사전 점검에서 실패한 첫 시도</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>mysql&gt; SELECT status, phase, errors FROM dbclustergroup_data_movement.move_info WHERE job_id = '&lt;job-id&gt;'\G
+status: Error
+ phase: Precheck
+errors: PRESERVE_GRANTS_FOR includes the following users or roles whose only grants on the objects being
+        moved use database name pattern matching: 'app'@'%'. To move these grants, use the full database
+        name without pattern matching. If the database name contains '_' or '%', escape them as '\_' or '\%'.
+
+-- 원본 멤버에서 (마스터 사용자): 이스케이프한 이름으로 먼저 부여한 뒤 기존 권한을 회수
+GRANT SELECT, INSERT, UPDATE, DELETE ON `tenant\_a`.* TO 'app'@'%';
+REVOKE SELECT, INSERT, UPDATE, DELETE ON `tenant_a`.* FROM 'app'@'%';</code></pre></div>
+<p>실패한 작업은 사전 점검 15개 항목을 모두 통과한 것으로 기록한 뒤 오류 상태가 됐고 정리까지 자동으로 끝났습니다. 권한을 바꾸는 동안 실행 중이던 프로브에는 오류가 없었습니다.</p>
+</div></details>
+<details class="more"><summary><span>명령과 출력: 수동 컷오버, 거부된 두 번째 이동, mysql 클라이언트가 받은 오류</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>mysql&gt; ALTER DBCLUSTERGROUP MOVE COLLOCATION cg_tenant_a FROM `dbcg-lab-m3` TO `dbcg-lab-m1`
+    -&gt;   MANUAL_CUTOVER = 1, PRESERVE_GRANTS_FOR = ('app');
+
+-- 작업이 Cdc 단계에서 기다리는 동안 다른 collocation 그룹의 이동을 시작
+mysql&gt; ALTER DBCLUSTERGROUP MOVE COLLOCATION cg_tenant_b FROM `dbcg-lab-m2` TO `dbcg-lab-m3`
+    -&gt;   PRESERVE_GRANTS_FOR = ('app');
+ERROR 1221 (HY000): Only 1 active data movement job is allowed. Job &lt;job-id&gt; is still running.
+Check the 'dbclustergroup_data_movement.move_info' table for more details.
+
+mysql&gt; ALTER DBCLUSTERGROUP CUTOVER JOB '&lt;job-id&gt;';
++----------------------------------------------------------------------------------------------------------------+
+| message                                                                                                        |
++----------------------------------------------------------------------------------------------------------------+
+| Cutover requested. Monitor the job status in dbclustergroup_data_movement.move_info to confirm cutover status. |
++----------------------------------------------------------------------------------------------------------------+</code></pre></div>
+<p>컷오버 앞뒤 20초 동안 mysql 클라이언트 세션 하나가 100 ms마다 <code>INSERT</code>를 보낸 결과입니다. 같은 결과가 이어진 횟수를 세었습니다. 경고는 테스트용 라벨이 컬럼 길이를 넘어 잘린 것으로 추정합니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code> 61  Query OK, 1 row affected, 1 warning
+  2  ERROR 63927 (HY000): Cannot write to `tenant_a`.`probe` while data movement job '&lt;job-id&gt;' is in progress
+137  Query OK, 1 row affected, 1 warning</code></pre></div>
+</div></details>
+<details class="more"><summary><span>프로브 결과와 이동 뒤의 상태</span></summary><div class="more-body prose">
+<p>프로브는 연결 하나를 유지하면서 100 ms마다 한 행을 쓰고 그 행을 다시 읽습니다. 트랜잭션 프로브는 두 문장을 한 트랜잭션으로 실행하고 커밋합니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>이동</th><th>프로브</th><th>시도</th><th>실패</th><th>성공한 쓰기가 없던 구간</th><th>재연결</th></tr>
+</thead>
+<tbody>
+<tr><td>자동 컷오버</td><td><code>tenant_a</code>, 자동 커밋</td><td class="num">3,550</td><td class="num">3</td><td class="num">0.4초</td><td class="num">0</td></tr>
+<tr><td>자동 컷오버</td><td><code>tenant_b</code>, 다른 멤버</td><td class="num">3,542</td><td class="num">0</td><td class="num">없음</td><td class="num">0</td></tr>
+<tr><td>수동 컷오버</td><td><code>tenant_a</code>, 자동 커밋</td><td class="num">6,008</td><td class="num">3</td><td class="num">0.4초</td><td class="num">0</td></tr>
+<tr><td>수동 컷오버</td><td><code>tenant_a</code>, 트랜잭션</td><td class="num">6,000</td><td class="num">3</td><td class="num">0.4초</td><td class="num">0</td></tr>
+<tr><td>수동 컷오버</td><td><code>tenant_b</code>, 다른 멤버</td><td class="num">5,992</td><td class="num">0</td><td class="num">없음</td><td class="num">0</td></tr>
+</tbody>
+</table></div>
+<p class="cap">데이터 이동 동안의 프로브 결과. 100 ms 간격, 라우터 사용자 <code>app</code></p>
+<p>트랜잭션 프로브도 같은 오류 63927을 받았고 롤백한 뒤 다음 트랜잭션은 성공했습니다. 문서에 있는 다른 오류(1180, 1412, 63928)는 이 간격의 프로브에서는 나오지 않았습니다. 아래는 자동 컷오버 이동이 끝난 뒤의 상태입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>mysql&gt; SELECT cluster_db_name, member_cluster_alias FROM dbclustergroup_sys.data_mappings;   -- 라우팅 엔드포인트
+tenant_a    dbcg-lab-m3        -- 이동 전에는 dbcg-lab-m1
+tenant_b    dbcg-lab-m2
+
+mysql&gt; SHOW DATABASES;                          -- 원본 멤버 1: tenant_a가 없어짐
+information_schema, mysql, performance_schema, shop, sys
+mysql&gt; SHOW VARIABLES LIKE 'log_bin';           -- 이동이 끝난 뒤 다시 OFF
+log_bin    OFF
+
+mysql&gt; SELECT COUNT(*) FROM tenant_a.orders;    -- 대상 멤버 3
+3000002
+mysql&gt; SELECT COUNT(*), MIN(seq), MAX(seq) FROM tenant_a.probe WHERE label = 'mv-auto2-moving';
+3547    1    3550                               -- 성공 응답을 받은 3,547건이 모두 있음
+mysql&gt; SHOW GRANTS FOR 'app'@'%';
+GRANT USAGE ON *.* TO `app`@`%`
+GRANT SELECT, INSERT, UPDATE, DELETE ON `tenant\_a`.* TO `app`@`%`</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><h2>5. 멤버 장애 조치와 그룹 시점 복원</h2><p class="lede">writer 장애 조치에서 쓰기가 실패한 구간은 라우팅 엔드포인트를 거친 연결이 직접 접속한 연결보다 세 번 모두 길었습니다.</p></header><div class="prose">
+<p>멤버 2에 reader 인스턴스를 추가하고 <code>failover-db-cluster</code>로 writer를 다른 AZ의 인스턴스로 바꿨습니다. 같은 테이블에 라우팅 엔드포인트를 거친 연결과 클러스터 엔드포인트에 직접 접속한 연결로 각각 쓰기를 보내 성공한 쓰기가 없던 구간을 비교했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>회차</th><th>새 writer의 AZ</th><th>라우팅 엔드포인트 경유</th><th>클러스터 엔드포인트 직접 접속</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td>a</td><td class="num">9.44초</td><td class="num">2.53초</td></tr>
+<tr><td>2</td><td>d</td><td class="num">1.22초</td><td class="num">0.85초</td></tr>
+<tr><td>3</td><td>a</td><td class="num">9.70초</td><td class="num">1.12초</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 6.</b> writer 장애 조치에서 성공한 쓰기가 없던 구간. 100 ms 간격 프로브, 장애 조치 3회</p>
+<p>직접 접속한 연결은 끊긴 뒤 <code>Connection refused</code>를 받다가 새 writer에 연결됐습니다. 라우팅 엔드포인트를 거친 연결은 재연결이 바로 됐지만 문장마다 오류 1429를 받았습니다. 메시지는 <code>Member cluster is currently unavailable: no healthy endpoint</code>였고 라우팅 계층이 새 writer를 찾은 뒤에야 쓰기가 성공했습니다.</p>
+<p>장애 조치의 영향은 해당 멤버의 테넌트에만 미치지만 그 테넌트의 재시도 시간은 직접 접속할 때보다 길게 설정해야 합니다. 같은 시간에 다른 멤버의 테넌트로 보낸 쓰기는 세 번 모두 실패가 없었습니다.</p>
+<details class="more"><summary><span>명령과 회차별 오류: writer 장애 조치</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 멤버 2에 reader 추가 (장애 조치 대상)
+aws rds create-db-instance --db-instance-identifier dbcg-lab-m2-r1 \
+  --db-cluster-identifier dbcg-lab-m2 --engine aurora-mysql --db-instance-class db.serverless \
+  --availability-zone ap-northeast-1a
+
+# writer 장애 조치
+aws rds failover-db-cluster --db-cluster-identifier dbcg-lab-m2</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>회차</th><th>라우팅 엔드포인트 경유의 오류</th><th>직접 접속의 오류</th><th>다른 멤버의 테넌트</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td>2013 1건, 1105 6건, 1429 78건</td><td>2013 1건, 2003 15건</td><td>1,082건 모두 성공</td></tr>
+<tr><td>2</td><td>2013 1건, 1105 8건, 1429 2건</td><td>2013 1건, 2003 6건</td><td>960건 모두 성공</td></tr>
+<tr><td>3</td><td>2013 1건, 1105 9건, 1429 84건</td><td>2013 1건, 2003 7건</td><td>899건 모두 성공</td></tr>
+</tbody>
+</table></div>
+<p class="cap">장애 조치 회차별 오류 번호와 횟수. 오류 번호는 PyMySQL이 보고한 값</p>
+<p>2013은 연결이 끊긴 것이고 2003은 <code>Connection refused</code>입니다. 1105는 메시지가 <code>Unknown error</code>였습니다. RDS 이벤트 기준으로 장애 조치 자체는 9초에서 15초 사이에 끝났습니다. 새 writer가 AZ a였던 두 번이 9초대, AZ d였던 한 번이 1초대였지만 세 번으로는 방향에 따른 차이인지 판단하지 못했습니다.</p>
+<p>이 표의 세 번 사이에 두 번을 더 실행했는데 프로브 라벨을 다시 써서 중복 키 오류가 섞였으므로 결과에서 뺐습니다. 장애 조치 뒤 세션을 멤버 2에 고정해 읽은 <code>@@aurora_server_id</code>는 새 writer였습니다.</p>
+</div></details>
+<h3>그룹 시점 복원</h3>
+<p>그룹의 자동 백업에서 시각 하나를 지정해 복원하면 새 그룹과 멤버 클러스터가 함께 생성됩니다. 복원 시각 직전까지 두 멤버에 100 ms 간격으로 쓰던 프로브 행을 비교했더니 복원된 두 멤버에는 그 시각까지의 행만 있었고 행 수는 원본의 같은 범위와 같았습니다.</p>
+<p>복원이 끝나도 바로 접속되지는 않습니다. 복원된 멤버 클러스터에는 인스턴스가 없었고 보안 그룹이 VPC의 기본 보안 그룹으로 설정돼 있어서 보안 그룹을 바꾸고 writer 인스턴스를 추가했습니다. 복원 호출부터 멤버 클러스터가 준비되기까지 4분 50초, 라우팅 엔드포인트가 준비되기까지 약 19분이 걸렸습니다.</p>
+<p>복원 호출에서 라우팅을 요청하니 데이터 매핑, scaleout 테이블, 라우터 사용자가 함께 복원됐습니다. 멤버 별칭은 이름이 원본과 같고 복원된 클러스터를 가리켜서 새 라우팅 엔드포인트의 주소로 접속하니 같은 쿼리가 수정 없이 동작했습니다.</p>
+<details class="more"><summary><span>명령과 출력: 그룹 시점 복원과 복원 뒤 확인</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 복원할 수 있는 시간 범위와 그 시각에 복원될 멤버
+aws rds describe-db-cluster-group-automated-backups --db-cluster-group-identifier dbcg-lab-group
+aws rds describe-db-cluster-group-automated-backup-members \
+  --db-cluster-group-identifier dbcg-lab-group --restore-to-time 2026-12-17T19:52:45Z
+
+# 새 그룹으로 복원. 라우팅은 요청해야 활성화된다
+aws rds restore-db-cluster-group-to-point-in-time \
+  --source-db-cluster-group-identifier dbcg-lab-group --db-cluster-group-identifier dbcg-lab-pitr \
+  --restore-to-time 2026-12-17T19:52:45Z \
+  --member-cluster-provisioning-configuration '{"DBSubnetGroupName":"dbcg-lab-subnets"}' \
+  --enable-routing --admin-username dbcgadmin \
+  --routing-endpoint-configuration '{"VpcSubnetIds":["&lt;subnet-a&gt;","&lt;subnet-c&gt;","&lt;subnet-d&gt;"],
+    "VpcSecurityGroupIds":["&lt;router-sg&gt;"],"NetworkType":"IPV4"}' \
+  --cli-input-json file://group-admin-password.json    # {"AdminUserPassword": "..."}
+
+# 복원된 멤버마다 보안 그룹을 바꾸고 writer 인스턴스를 추가
+aws rds modify-db-cluster --db-cluster-identifier dbcg-lab-m1-pitr \
+  --vpc-security-group-ids &lt;member-sg&gt; --apply-immediately
+aws rds create-db-instance --db-instance-identifier dbcg-lab-m1-pitr-w1 \
+  --db-cluster-identifier dbcg-lab-m1-pitr --engine aurora-mysql --db-instance-class db.serverless</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>단계</th><th>복원 호출부터 걸린 시간</th></tr>
+</thead>
+<tbody>
+<tr><td>멤버 클러스터 3개가 <code>available</code> (인스턴스 없음)</td><td class="num">4분 50초</td></tr>
+<tr><td>라우팅 엔드포인트가 <code>available</code></td><td class="num">19분 12초</td></tr>
+<tr><td>그룹이 <code>available</code></td><td class="num">21분 4초</td></tr>
+</tbody>
+</table></div>
+<p class="cap">그룹 시점 복원의 단계별 시간. 상태를 10초 간격으로 조회한 값, 복원 1회</p>
+<p>writer 인스턴스(Aurora Serverless v2)는 추가한 뒤 7분 3초에 <code>available</code>이 됐습니다. 그룹의 복원 가능 시각은 멤버들의 값 가운데 가장 이른 값이었고 현재 시각보다 3분에서 5분 늦었습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>프로브</th><th>멤버</th><th>복원본의 행 수와 마지막 행</th><th>원본에서 복원 시각까지</th><th>원본에서 복원 시각 뒤 첫 행</th></tr>
+</thead>
+<tbody>
+<tr><td>이동한 테넌트의 쓰기</td><td>1</td><td>5,384행, 19:52:44.994</td><td>같음</td><td>19:52:45.094</td></tr>
+<tr><td>이동한 테넌트의 트랜잭션</td><td>1</td><td>5,376행, 19:52:44.973</td><td>같음</td><td>19:52:45.073</td></tr>
+<tr><td>다른 테넌트의 쓰기</td><td>2</td><td>5,371행, 19:52:44.946</td><td>같음</td><td>19:52:45.046</td></tr>
+</tbody>
+</table></div>
+<p class="cap">복원 시각 19:52:45.000(UTC)을 기준으로 비교한 프로브 행. 복원 시각 뒤의 행은 복원본에 없음</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>-- 복원된 그룹의 라우팅 엔드포인트에서 조회
+SELECT * FROM dbclustergroup_sys.member_cluster_mappings;
++----------------------+-----------------------+
+| member_cluster_alias | db_cluster_identifier |
++----------------------+-----------------------+
+| dbcg-lab-m2          | dbcg-lab-m2-pitr      |
+| dbcg-lab-m1          | dbcg-lab-m1-pitr      |
+| dbcg-lab-m3          | dbcg-lab-m3-pitr      |
++----------------------+-----------------------+
+
+SELECT user, host FROM mysql.user;
+ERROR 1235 (42000): Querying 'mysql.user' is not supported</code></pre></div>
+<p>복원된 그룹에는 데이터 매핑 4행, scaleout 테이블과 라우팅 함수, 데이터 이동 작업 3건의 이력이 있었습니다. 라우터 사용자로 보낸 읽기와 쓰기, scaleout 테이블 조회가 모두 동작했습니다. 사용자 목록은 라우팅 엔드포인트에서 <code>mysql.user</code>를 조회하지 못해 <code>SHOW GRANTS</code>로 확인했습니다.</p>
+<p>복원된 멤버 클러스터는 파라미터 그룹, 용량 범위, 스토리지 유형, 암호화 여부가 원본과 같았고 서브넷 그룹은 복원 호출에서 지정한 값이 적용됐습니다. Secrets Manager가 관리하는 마스터 암호와 그룹 업그레이드 순서는 설정돼 있지 않았고 마스터 사용자에는 복원 시각의 원본 암호로 접속했습니다. 라우팅을 요청하지 않은 복원과 이동이 진행 중이던 시각을 지정한 복원은 실행하지 않았습니다. 확인을 마친 뒤 복원된 그룹은 삭제했습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s7"><header class="sec-head"><h2>6. 상황별 판단 기준과 사용 사례</h2><p class="lede">테넌트 사이의 조인과 트랜잭션이 없고 컷오버와 장애 조치의 오류를 재시도하는 애플리케이션이라면 라우팅과 이동을 그룹에 맡길 만합니다.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>사용 사례</th><th>이 기능으로 하는 일</th><th>조건</th></tr>
+</thead>
+<tbody>
+<tr><td>테넌트마다 데이터베이스를 두고 여러 클러스터에 나눠 둔 서비스</td><td>접속 주소 하나로 테넌트가 있는 클러스터에 문장 전달</td><td>테넌트 사이의 조인과 트랜잭션이 없을 것, 멤버마다 같은 이름의 사용자와 권한 준비</td></tr>
+<tr><td>커진 테넌트를 여유 있는 클러스터로 이동</td><td>복사, 복제, 컷오버, 매핑 변경을 문장 하나로 실행</td><td>컷오버의 오류 재시도, 데이터베이스 이름을 이스케이프한 권한, 문서의 크기와 테이블 수 한도</td></tr>
+<tr><td>한 테이블을 키로 나눠 여러 클러스터에 저장</td><td>라우팅 키의 값으로 멤버 선택</td><td>모든 문장에 라우팅 키 포함, 집계와 스키마 변경은 멤버별로 실행</td></tr>
+<tr><td>여러 클러스터를 같은 시점으로 복원</td><td>모든 멤버를 한 시각으로 맞춘 새 그룹과 라우팅 설정을 함께 복원</td><td>복원 뒤 보안 그룹 변경과 인스턴스 추가, 애플리케이션의 접속 주소 전환</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 7.</b> 이번 테스트에서 확인한 사용 사례와 조건</p>
+<p>여러 샤드에 걸친 조인과 집계, 분산 트랜잭션이 필요한 서비스에는 맞지 않습니다. 지연 시간 1 ms가 중요한 경로라면 라우팅 계층이 더하는 시간을 먼저 측정해야 합니다. 프리뷰는 전용 버전의 새 클러스터에서만 동작하고 정식 버전으로 가는 업그레이드 경로가 없으므로 운영 중인 클러스터를 그대로 묶는 용도에도 맞지 않습니다.</p>
+<p>프리뷰 기간에는 그룹, 라우팅, 데이터 이동에 추가 요금이 없습니다. 멤버 클러스터의 Aurora 요금과 라우팅 엔드포인트가 만든 인터페이스 VPC 엔드포인트의 요금을 내고 이번 구성에서 엔드포인트 요금은 도쿄 리전 가격으로 시간당 0.084 USD였습니다.</p>
+<p>문서와 다른 결과는 TLS 없이 접속했을 때의 오류 번호 하나뿐이었습니다. 그룹 단위 업그레이드, <code>MOD</code> 외의 라우팅 함수, 라우팅 엔드포인트가 있는 AZ의 장애는 확인하지 못했습니다.</p>
+<details class="more"><summary><span>문서와 달랐던 점, 확인하지 못한 항목, 비용 계산</span></summary><div class="more-body prose">
+<ul>
+<li>문서와 달랐던 점: TLS 없이 접속하면 문서의 오류 3159가 아니라 클라이언트 오류 2061이 나왔습니다. mysql 8.4 클라이언트의 인증 플러그인이 먼저 실패한 결과이고 다른 클라이언트에서는 다를 수 있습니다.</li><li>문서에 없던 점: <code>move_info</code> 테이블은 <code>ORDER BY</code>를 거부했고 이동의 <code>EXPLAIN</code> 미리 검사는 권한의 이름 패턴 문제를 알려 주지 않았습니다. 복원된 멤버 클러스터의 보안 그룹은 VPC의 기본 보안 그룹이었습니다.</li><li>확인하지 못한 항목: 그룹 단위 업그레이드와 업그레이드 순서는 프리뷰 버전에 업그레이드 대상이 없어 실행하지 못했습니다. <code>HASH</code>, <code>PREFIX</code>, <code>COLUMN</code> 라우팅 함수, 진행 중인 이동의 취소, 열려 있는 트랜잭션이 컷오버에서 받는 오류, 라우팅 엔드포인트가 있는 AZ의 장애, 프로비저닝된 인스턴스 클래스도 확인하지 못했습니다.</li><li>측정의 한계: 프로브 간격이 100 ms이므로 그보다 짧은 실패 구간은 구분하지 못합니다. 지연 시간과 장애 조치 시간은 Aurora Serverless v2 0.5 ACU에서 부하가 거의 없는 상태로 측정했습니다.</li>
+</ul>
+<p>비용은 AWS Price List API에서 2026-12-15에 게시된 도쿄 리전 가격으로 계산했습니다. 인터페이스 VPC 엔드포인트는 AZ마다 시간당 0.014 USD이고 라우팅 엔드포인트가 엔드포인트 2개를 AZ 3곳에 만들었으므로 0.014 × 6 = 0.084 USD입니다. Aurora Serverless v2는 I/O-Optimized 구성에서 ACU 시간당 0.20 USD입니다.</p>
+</div></details>
+<h3>테스트에서 확인한 장점</h3>
+<ul>
+<li><b>접속 주소 하나</b>: 데이터의 위치가 매핑 테이블에 기록되므로 애플리케이션은 테넌트가 어느 클러스터에 있는지 알지 않아도 됩니다.</li><li><b>서비스가 수행하는 테넌트 이동</b>: 복제, 컷오버, 매핑 변경, 원본 정리를 그룹이 수행하고 이동 뒤에도 접속 주소와 쿼리는 그대로였습니다.</li><li><b>여러 클러스터에 나눈 테이블</b>: scaleout 테이블은 라우팅 키의 값으로 멤버를 선택하므로 애플리케이션은 테이블 이름 하나로 문장을 보냅니다.</li><li><b>같은 시각으로 맞춘 복원</b>: 그룹 시점 복원은 멤버의 데이터를 한 시각으로 맞추고 매핑, scaleout 테이블 정의, 라우터 사용자를 함께 복원했습니다.</li><li><b>일반 Aurora 클러스터인 멤버</b>: 멤버마다 엔드포인트와 장애 조치를 유지하므로 직접 접속하는 경로가 남고 장애 조치는 그 멤버의 테넌트에만 영향을 줬습니다.</li>
+</ul>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>What the routing endpoint takes over and what stays with the application</h2></header><div class="prose">
+<p>A service that has outgrown one MySQL cluster spreads its data over several clusters, by tenant or by shard. The application then has to know which data is in which cluster, and the team has to build its own procedure for moving a tenant to another cluster.</p>
+<p>Amazon Aurora MySQL database cluster groups (cluster groups from here on) put several Aurora MySQL clusters into one group, and the feature was announced in preview at re:Invent 2026, on December 2, 2026. A cluster in the group (a member cluster) keeps its own endpoints and failover, and the group adds data movement between members and backup and restore for the whole group. With routing turned on, a routing layer that AWS runs takes SQL statements at a single routing endpoint and passes each one to the member cluster named in the data mappings. Because the location of the data is recorded in a mapping table in the database, the application keeps its connection address and its queries when a tenant moves to another cluster.</p>
+<p>I tested it in the Tokyo Region, and the work split into what the group can take over and what stays with the application. The group passes statements to the cluster that holds a tenant through one address, moves a tenant to another cluster, and restores several clusters to the same point in time. Joins and transactions that span two members are refused, and in the last step of a move and in a member failover the errors go all the way to the application. So it appears that the application still has to decide how the data is divided and how to retry after an error.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Situation</th><th>What the group does</th><th>What stays with the application</th></tr>
+</thead>
+<tbody>
+<tr><td>Connecting to a database per tenant</td><td>Passes each statement to one member according to the mappings</td><td>A user with the same name and its grants on every member, measuring the added latency</td></tr>
+<tr><td>Spreading one table over several members</td><td>Chooses the member from the value of the routing key</td><td>The routing key in every statement, aggregates and range queries run member by member</td></tr>
+<tr><td>Statements and transactions across two members</td><td>Nothing, refused with an error</td><td>A design that keeps a statement and a transaction inside one member, a rollback after the refusal</td></tr>
+<tr><td>Moving a tenant to another member</td><td>Replication, cutover, mapping change, cleanup of the source</td><td>The user and grants on the target member, retries during the cutover</td></tr>
+<tr><td>Writer failover of a member</td><td>Passes statements to the new writer</td><td>Reconnecting a dropped connection and retrying</td></tr>
+<tr><td>Restoring several members to the same point in time</td><td>Restores a new group, its member clusters and the routing configuration</td><td>Changing the security group, adding instances, switching the connection address</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> Situations checked in this post and how the work splits in each</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-aurora-mysql-database-cluster-groups-assets/fig01-setup-en.png" alt="Test setup. A client Pod connects to the routing endpoint over TLS, and the routing endpoint passes each statement to one of three member clusters according to the data mappings. tenant_a is on member 1 and tenant_b on member 2, and shop.orders is split over members 1 and 2 by the remainder of customer_id divided by 2. Member 3 is the target of the data movement. A path that connects straight to a cluster endpoint was used for comparison." width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Test setup, the situations checked and what was measured. Orange marks the database that the data movement test moved and its target member</figcaption></figure>
+<p>I ran each situation myself to check which errors appear and for how long, and whether the documented procedure works as written.</p>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><h2>1. Creation order of the group, member clusters and instances</h2><p class="lede">In the preview version a cluster without instances has to join the group first, and a group with routing turned on took 17 minutes to create.</p></header><div class="prose">
+<p>The preview runs only on a dedicated engine version, Aurora MySQL 8.4.900. A cluster of this version accepts a DB instance only after it belongs to a group, so I created the clusters without instances, added them to the group, and then created the instances. In the other order, creating an instance before the cluster joins the group is refused with <code>InvalidDBClusterStateFault</code>. The preview has no way to add a production cluster that already has instances to a group as it is.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Step</th><th>Time taken</th><th>What I checked</th></tr>
+</thead>
+<tbody>
+<tr><td>Create the group (routing on)</td><td class="num">1,017 s</td><td>No RDS event, two interface endpoints created in the VPC</td></tr>
+<tr><td>Create three member clusters (no instances)</td><td class="num">33 s</td><td>Can run while the group is being created</td></tr>
+<tr><td>Add a cluster to the group</td><td class="num">3 to 4 s</td><td>The upgrade order (wave) is set in the same call</td></tr>
+<tr><td>Create a Serverless v2 writer instance</td><td class="num">about 7 min 30 s</td><td>Possible only after the cluster joins the group</td></tr>
+<tr><td>Member alias registered at the routing endpoint</td><td class="num">22 s to 3 min 30 s</td><td>Registered automatically once the writer is available</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Steps until the group is usable and the time each took. Tokyo Region, 2026-12-18</p>
+<p>With routing turned on, two interface VPC endpoints appear in my VPC while the group is being created. Each endpoint got one network interface in each of the three subnets I named, and a lookup of the routing endpoint's DNS name returned the three addresses of one of those endpoints. These endpoints are billed separately at AWS PrivateLink rates.</p>
+<details class="more"><summary><span>Commands and output: creating the group, adding member clusters, creating instances</span></summary><div class="more-body prose">
+<p>I passed the group's admin password in a JSON file so that it does not stay on the command line. Subnet and security group IDs are masked.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># 1) Create the group with routing turned on
+aws rds create-db-cluster-group \
+  --db-cluster-group-identifier dbcg-lab-group \
+  --engine aurora-mysql \
+  --enable-routing \
+  --admin-username dbcgadmin \
+  --routing-endpoint-configuration '{"VpcSubnetIds":["subnet-a","subnet-c","subnet-d"],"VpcSecurityGroupIds":["sg-router"],"NetworkType":"IPV4"}' \
+  --backup-retention-period 1 \
+  --preferred-backup-window 16:00-16:30 \
+  --preferred-maintenance-window sun:18:00-sun:18:30 \
+  --cli-input-json file://group-admin-password.json    # {"AdminUserPassword": "..."}
+
+# 2) Create the member clusters without instances (m1, m2, m3)
+aws rds create-db-cluster --db-cluster-identifier dbcg-lab-m1 \
+  --engine aurora-mysql --engine-version 8.4.mysql_aurora.8.4.900 \
+  --storage-type aurora-iopt1 --storage-encrypted \
+  --master-username admin --manage-master-user-password \
+  --db-subnet-group-name dbcg-lab-subnets --vpc-security-group-ids sg-member \
+  --serverless-v2-scaling-configuration MinCapacity=0.5,MaxCapacity=8 \
+  --backup-retention-period 1 \
+  --preferred-backup-window 17:00-17:30 \
+  --preferred-maintenance-window sat:19:00-sat:19:30
+
+# 3) Add the cluster to the group, then create the instance
+aws rds add-db-cluster-to-db-cluster-group \
+  --db-cluster-group-identifier dbcg-lab-group \
+  --db-cluster-identifier dbcg-lab-m1 \
+  --db-cluster-group-upgrade-wave 1
+aws rds create-db-instance --db-instance-identifier dbcg-lab-m1-w1 \
+  --db-cluster-identifier dbcg-lab-m1 \
+  --engine aurora-mysql --db-instance-class db.serverless</code></pre></div>
+<p>I set the group's backup window (16:00-16:30) and the members' maintenance windows so that they do not overlap. The times below are the ones the script logged (UTC).</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>[2026-12-17T18:36:39Z] create-db-cluster-group dbcg-lab-group (routing enabled)
+[2026-12-17T18:36:40Z] create call returned: status=creating
+[2026-12-17T18:53:37Z] group=available routing=available elapsed=1017s
+[2026-12-17T18:53:46Z] add-db-cluster-to-db-cluster-group dbcg-lab-m1 wave=1
+[2026-12-17T18:53:50Z] dbcg-lab-m1 joined after 4s
+[2026-12-17T18:53:50Z] create-db-instance dbcg-lab-m1-w1 (db.serverless)
+[2026-12-17T18:53:55Z] dbcg-lab-m2 joined after 3s</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Error message: creating an instance before the cluster joins the group</span></summary><div class="more-body prose">
+<p>Creating an instance in an 8.4.900 cluster that did not belong to a group returned the following error. It matches the limitation in the documentation.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>An error occurred (InvalidDBClusterStateFault) when calling the CreateDBInstance operation:
+You can't create a DB instance in DB cluster dbcg-lab-m1 because it doesn't belong to a DB cluster group.
+On engine version 8.4.mysql_aurora.8.4.900, you can create DB instances only in DB clusters that belong
+to a DB cluster group. Add the DB cluster to a DB cluster group, and try again after it joins the group.</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Endpoints and network interfaces created in the VPC</span></summary><div class="more-body prose">
+<p>While the group was being created, two interface endpoints appeared in the VPC's endpoint list. My account owns them, and the router security group I named is attached. IDs and addresses are masked.</p>
+<p>The members' security group allows port 3306 only from the client Pod and has no rule for the routing layer, yet routing worked. I assume the path from the routing layer to a member does not pass through the rules of my security group.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>Type       Service                                              State      Subnets  SecurityGroup
+Interface  com.amazonaws.vpce.ap-northeast-1.vpce-svc-&lt;id&gt;      available  3        dbcg-lab-router-sg
+Interface  com.amazonaws.vpce.ap-northeast-1.vpce-svc-&lt;id&gt;      available  3        dbcg-lab-router-sg
+
+Az               Description                         Type          Status
+ap-northeast-1a  VPC Endpoint Interface vpce-&lt;id-1&gt;  vpc_endpoint  in-use
+ap-northeast-1a  VPC Endpoint Interface vpce-&lt;id-2&gt;  vpc_endpoint  in-use
+ap-northeast-1c  VPC Endpoint Interface vpce-&lt;id-1&gt;  vpc_endpoint  in-use
+ap-northeast-1c  VPC Endpoint Interface vpce-&lt;id-2&gt;  vpc_endpoint  in-use
+ap-northeast-1d  VPC Endpoint Interface vpce-&lt;id-1&gt;  vpc_endpoint  in-use
+ap-northeast-1d  VPC Endpoint Interface vpce-&lt;id-2&gt;  vpc_endpoint  in-use</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><h2>2. Database-level mappings and query routing</h2><p class="lede">One mapping row makes a tenant database appear at the routing endpoint, and table privileges are decided by the user with the same name on the member cluster.</p></header><div class="prose">
+<p>A router user that logs in to the routing endpoint and a user on a member cluster are separate accounts, matched by name. Creating a router user does not copy it to the members. When I pinned a session to a member that had no user with the same name, I got error 1045, and when the member-side user had no privilege on the table, the routed statement was refused with error 1142. For the router user, <code>USAGE</code> alone was enough.</p>
+<p>A session starts in query routing mode, which chooses the target member for each statement, and <code>SET SESSION router_cluster_pin</code> can pin it to one member. DDL such as <code>CREATE DATABASE</code> and <code>CREATE TABLE</code> is refused with error 1235 in query routing mode, so I ran it in a pinned session. Creating a database on a member does not make it visible at the routing endpoint. Once a row with the database name, the member alias and a collocation group name is added to the <code>dbclustergroup_sys.data_mappings</code> table, statements are passed to that member.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Statement run in query routing mode</th><th>Result</th></tr>
+</thead>
+<tbody>
+<tr><td><code>SELECT</code>, <code>INSERT</code>, <code>UPDATE</code> on a mapped database</td><td>Runs on the mapped member</td></tr>
+<tr><td>Transaction inside one member</td><td>Commits</td></tr>
+<tr><td><code>USE</code>, <code>SHOW TABLES</code>, <code>SHOW CREATE TABLE</code></td><td>Works</td></tr>
+<tr><td><code>EXPLAIN</code></td><td>The first row shows the target member, the router's processing time and the statement sent to the member</td></tr>
+<tr><td><code>CREATE DATABASE</code>, <code>CREATE TABLE</code>, <code>ALTER TABLE</code></td><td>Error 1235</td></tr>
+<tr><td>Query on a table of a database with no mapping</td><td>Error 1146</td></tr>
+<tr><td><code>GET_LOCK</code>, <code>LOCK TABLES</code></td><td>Errors 1370, 1044</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> Statements run in query routing mode at the routing endpoint and their results</p>
+<p>A collocation group is a set of data that moves together, and the data movement described later works on this unit.</p>
+<h3>Latency added by the routing layer</h3>
+<p>I measured latency by repeating a primary-key read of one row 2,000 times on one connection. Compared with a direct connection to the cluster endpoint, p50 through the routing endpoint was 0.5 ms to 3.8 ms longer. The values fell into two groups depending on which router host the connection reached, and the pattern stayed the same when I connected to the endpoint's per-AZ addresses.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Path</th><th>p50</th><th>p99</th></tr>
+</thead>
+<tbody>
+<tr><td>Direct connection to the cluster endpoint</td><td class="num">1.09 ms</td><td class="num">1.50 ms</td></tr>
+<tr><td>Routing endpoint, the 3 connections on router host A</td><td class="num">1.62 to 2.73 ms</td><td class="num">2.86 to 4.80 ms</td></tr>
+<tr><td>Routing endpoint, the 5 connections on router host B</td><td class="num">3.75 to 4.94 ms</td><td class="num">5.18 to 6.56 ms</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 4.</b> Latency of one primary-key lookup. 2,000 queries per connection, client in AZ c, the member's writer in AZ d</p>
+<p>I had no way to see which AZ a router host is in, and I assume the slower connections are the ones that cross AZs more than once. For a latency-sensitive service I recommend measuring with several connections in the same AZ layout as production.</p>
+<details class="more"><summary><span>Commands and output: first connection, TLS and character set</span></summary><div class="more-body prose">
+<p>The routing endpoint accepts connections even before any member is ready. The admin user holds a single role, <code>DBCLUSTERGROUP_SUPER_ADMIN</code>, and the group resource ID in the host name is masked.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>mysql&gt; SELECT VERSION();
+8.4.12
+mysql&gt; SELECT CURRENT_USER(), @@hostname;
+dbcgadmin@%    clustergroup-&lt;resource-id&gt;-1484
+mysql&gt; SHOW DATABASES;
+dbclustergroup_data_movement
+dbclustergroup_sys
+mysql&gt; SHOW GRANTS;
+GRANT DBCLUSTERGROUP_SUPER_ADMIN ON *.* TO `dbcgadmin`@`%` WITH GRANT OPTION</code></pre></div>
+<p>A connection with TLS turned off and a connection that starts with the <code>latin1</code> character set are refused. The documentation says a connection without TLS gets error 3159, but with the mysql 8.4 client the authentication plugin failed first and returned error 2061. The certificate is issued by a public certificate authority, so the operating system's trust store was enough to verify it.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ mysql --ssl-mode=DISABLED ...
+ERROR 2061 (HY000): Authentication plugin 'caching_sha2_password' reported error: Authentication requires secure connection.
+$ mysql --default-character-set=latin1 ...
+ERROR 1115 (42000): Unknown character set: 'latin1'
+
+verified_with_system_trust_store=True tls=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384
+issuer: countryName=US, organizationName=Amazon, commonName=Amazon RSA 2048 ...</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Commands and output: creating member users and pinning a session</span></summary><div class="more-body prose">
+<p>This is the result of pinning a session when the member has no user with the same name. The host in the error message was the IP of the client Pod, not of the router.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>mysql&gt; SET SESSION router_cluster_pin = 'dbcg-lab-m1';
+ERROR 1045 (28000): Access denied for user 'dbcgadmin'@'&lt;client IP&gt;' (no matching account on cluster)
+mysql&gt; SET SESSION router_cluster_pin = DEFAULT;
+ERROR 1192 (HY000): The session is not pinned</code></pre></div>
+<p>I connected to each member as the master user and created a user with the same name. The passwords may differ. After that the pin works and <code>@@hostname</code> changes to the member's host.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>-- On each member cluster (cluster endpoint, master user)
+CREATE USER IF NOT EXISTS 'dbcgadmin'@'%' IDENTIFIED BY RANDOM PASSWORD;
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER, CREATE TEMPORARY TABLES,
+      LOCK TABLES, EXECUTE, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER, PROCESS
+      ON *.* TO 'dbcgadmin'@'%';
+CREATE USER IF NOT EXISTS 'app'@'%' IDENTIFIED BY RANDOM PASSWORD;
+
+-- At the routing endpoint (admin user)
+CREATE USER IF NOT EXISTS 'app'@'%' IDENTIFIED BY '...';
+
+mysql&gt; SET SESSION router_cluster_pin = 'dbcg-lab-m1';
+mysql&gt; SELECT @@hostname, CURRENT_USER(), @@aurora_version, @@sql_mode, @@time_zone;
+ip-10-x-x-x    dbcgadmin@%    8.4.900    (empty)    +00:00
+mysql&gt; SET SESSION router_cluster_pin = DEFAULT;</code></pre></div>
+<p>Running <code>GRANT</code> in a pinned session returned error 1044, because the member-side user <code>dbcgadmin</code> has no right to grant privileges. I granted the application user's privileges by connecting to the member directly.</p>
+</div></details>
+<details class="more"><summary><span>Commands and output: writing mappings, routed statements, EXPLAIN</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>-- In a pinned session, create the database and table on member 1 (tenant_b on member 2 the same way)
+SET SESSION router_cluster_pin = 'dbcg-lab-m1';
+CREATE DATABASE tenant_a;
+CREATE TABLE tenant_a.orders (id BIGINT PRIMARY KEY, k INT NOT NULL, pad CHAR(120) NOT NULL, KEY ix_k (k));
+SET SESSION router_cluster_pin = DEFAULT;
+
+-- Without a mapping
+mysql&gt; SELECT * FROM tenant_a.orders;
+ERROR 1146 (42S02): Table 'tenant_a.orders' doesn't exist
+
+-- Database-level mappings (with autocommit, outside a transaction)
+INSERT INTO dbclustergroup_sys.data_mappings
+  (cluster_db_name, router_db_name, member_cluster_alias, router_collocation_group)
+VALUES ('tenant_a', 'tenant_a', 'dbcg-lab-m1', 'cg_tenant_a');
+INSERT INTO dbclustergroup_sys.data_mappings
+  (cluster_db_name, router_db_name, member_cluster_alias, router_collocation_group)
+VALUES ('tenant_b', 'tenant_b', 'dbcg-lab-m2', 'cg_tenant_b');
+
+mysql&gt; SHOW DATABASES;
+dbclustergroup_data_movement
+dbclustergroup_sys
+tenant_a
+tenant_b</code></pre></div>
+<p>These statements ran as the router user <code>app</code>. They were refused before the member-side <code>app</code> had the privileges and ran after the grant.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>mysql&gt; SELECT * FROM tenant_a.orders;
+ERROR 1142 (42000): SELECT command denied to user 'app'@'&lt;client IP&gt;' for table 'orders'
+
+-- On member 1 (master user). For data movement the underscore in the name has to be escaped (chapter 4)
+GRANT SELECT, INSERT, UPDATE, DELETE ON `tenant\_a`.* TO 'app'@'%';
+
+mysql&gt; INSERT INTO tenant_a.orders VALUES (2, 11, 'written through the routing endpoint');
+Query OK, 1 row affected (0.01 sec)
+mysql&gt; EXPLAIN SELECT * FROM tenant_a.orders WHERE id = 1\G
+*************************** 1. row ***************************
+  select_type: ROUTER
+        table: router
+        Extra: Router Timing: 1.861 ms; Routing Classification: SINGLE_MEMBER_CLUSTER;
+               Target Member Clusters: dbcg-lab-m1; Alias Mapping: tenant_a -&gt; tenant_a;
+               Object Resolution: DATA_MAPPING;
+               Pushdown Query: EXPLAIN SELECT * FROM `tenant_a`.`orders` WHERE id = 1
+*************************** 2. row ***************************
+  select_type: SIMPLE
+        table: orders
+         type: const
+          key: PRIMARY</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Method and per-connection values: latency of a primary-key lookup</span></summary><div class="more-body prose">
+<p>One PyMySQL connection sent queries that read one row by a random primary key from a table of 200,000 rows. I measured 2,000 queries after 200 warm-up queries and repeated this on 8 new connections. <code>node</code> is the router host, told apart by the last digits of <code>@@hostname</code>.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Connection</th><th>AZ of the connected address</th><th>Router host</th><th>p50 (ms)</th><th>p99 (ms)</th></tr>
+</thead>
+<tbody>
+<tr><td>routing 1</td><td>c</td><td>A</td><td class="num">2.141</td><td class="num">4.610</td></tr>
+<tr><td>routing 2</td><td>d</td><td>A</td><td class="num">2.732</td><td class="num">4.797</td></tr>
+<tr><td>routing 3</td><td>a</td><td>B</td><td class="num">3.938</td><td class="num">5.602</td></tr>
+<tr><td>routing 4</td><td>c</td><td>A</td><td class="num">1.622</td><td class="num">2.855</td></tr>
+<tr><td>routing 5</td><td>a</td><td>B</td><td class="num">3.832</td><td class="num">6.232</td></tr>
+<tr><td>routing 6</td><td>c</td><td>B</td><td class="num">3.752</td><td class="num">5.517</td></tr>
+<tr><td>routing 7</td><td>a</td><td>B</td><td class="num">3.819</td><td class="num">5.184</td></tr>
+<tr><td>routing 8</td><td>d</td><td>B</td><td class="num">4.936</td><td class="num">6.556</td></tr>
+<tr><td>direct</td><td>d</td><td>n/a</td><td class="num">1.091</td><td class="num">1.495</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Latency per connection. Tokyo Region, 2026-12-18, 2,000 queries per connection</p>
+<p>The router's processing time in the first row of <code>EXPLAIN</code> (Router Timing) was 0.6 ms to 1.9 ms. When I connected to each per-AZ address three times, connections on host A took 2.5 to 3.9 ms and those on host B took 4.0 to 4.8 ms, the same order.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><h2>3. Statements across members and the limits of scaleout tables</h2><p class="lede">Statements and transactions across two members are refused with error 1235, and a COMMIT sent after the refusal applies the statements that had already succeeded.</p></header><div class="prose">
+<p>The routing layer passes a statement to one member and does not combine results from several members. A <code>JOIN</code>, a <code>UNION ALL</code> and an <code>INSERT ... SELECT</code> that read <code>tenant_a</code> on member 1 together with <code>tenant_b</code> on member 2 were all refused with error 1235.</p>
+<p>A transaction is fixed to the member that received its first statement. After updating a row on member 1, I updated a row on member 2 in the same transaction, and the second statement was refused. A <code>COMMIT</code> sent in this state succeeded without an error, and only the change on member 1 was applied. Work meant to change two databases together was applied by half, so an application that gets this error has to send <code>ROLLBACK</code> itself.</p>
+<p>A scaleout table, which spreads one table over several members, follows the same rule. Create a table with the same structure on each member, then define table-level mappings, a routing function and the scaleout table in that order, and the routing endpoint shows them as one table. In the test I used a <code>MOD</code> function that chooses the member by the remainder of <code>customer_id</code> divided by 2.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Statement run on the scaleout table</th><th>Result</th></tr>
+</thead>
+<tbody>
+<tr><td><code>INSERT</code>, <code>SELECT</code>, <code>UPDATE</code> with one routing key</td><td>Runs on the member for that key</td></tr>
+<tr><td><code>IN (42, 44)</code> and a multi-row <code>INSERT</code> whose keys all belong to one member</td><td>Runs</td></tr>
+<tr><td><code>SELECT</code>, <code>COUNT(*)</code>, <code>DELETE</code> without a routing key</td><td>Error 1235, <code>insufficient routing information</code></td></tr>
+<tr><td><code>IN (42, 7)</code>, <code>OR</code> and a multi-row <code>INSERT</code> whose keys fall on two members</td><td>Error 1235, <code>Statements across member clusters are not supported</code></td></tr>
+<tr><td><code>BETWEEN</code> range condition</td><td>Error 1235, a range condition needs a <code>COLUMN</code> routing function</td></tr>
+<tr><td><code>UPDATE</code> of the routing key column</td><td>Error 1235</td></tr>
+<tr><td><code>ALTER TABLE</code></td><td>Error 1235, not supported in query routing mode</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 5.</b> Statements run on the scaleout table <code>shop.orders</code> and their results</p>
+<p>A query that counts all rows does not run at the routing endpoint either. Aggregates and batch jobs have to run member by member and be combined in the application, and a schema change has to be applied to each member separately. If you expected a proxy that sends a query to several shards and merges the results, this feature does not do that.</p>
+<details class="more"><summary><span>Commands and output: statements and transactions across members</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>mysql&gt; SELECT a.id, b.id FROM tenant_a.orders a JOIN tenant_b.orders b ON a.id = b.id;
+ERROR 1235 (42000): Statements across member clusters are not supported. Ensure the statement targets a single member cluster.
+
+mysql&gt; BEGIN;
+mysql&gt; UPDATE tenant_a.orders SET k = k + 1 WHERE id = 1;      -- member 1
+Query OK, 1 row affected (0.02 sec)
+mysql&gt; UPDATE tenant_b.orders SET k = k + 1 WHERE id = 1;      -- member 2
+ERROR 1235 (42000): Transactions across member clusters are not supported
+mysql&gt; COMMIT;
+Query OK, 0 rows affected (0.01 sec)
+
+mysql&gt; SELECT id, k FROM tenant_a.orders WHERE id = 1;         -- applied, 10 became 11
+1    11
+mysql&gt; SELECT id, k FROM tenant_b.orders WHERE id = 1;         -- unchanged
+1    21</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Commands and output: defining the scaleout table</span></summary><div class="more-body prose">
+<p>I created a table with the same structure, <code>shop.orders_phys</code>, on member 1 and member 2 and then ran these statements at the routing endpoint. A table-level mapping gives each member's table its own name at the router.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>INSERT INTO dbclustergroup_sys.data_mappings
+  (cluster_db_name, cluster_table_name, router_db_name, router_table_name, member_cluster_alias, router_collocation_group)
+VALUES ('shop', 'orders_phys', 'shop', 'orders_s1', 'dbcg-lab-m1', 'cg_shop_0'),
+       ('shop', 'orders_phys', 'shop', 'orders_s2', 'dbcg-lab-m2', 'cg_shop_1');
+
+CREATE SCALEOUT ROUTING FUNCTION shop_mod_fn(customer_id INT)
+  AS PARTITION BY MOD(customer_id, 2)
+  IN TARGET COLLOCATION (
+    cg_shop_0 VALUES IN (0),
+    cg_shop_1 VALUES IN (1)
+  );
+
+USE shop;
+CREATE SCALEOUT TABLE orders (
+  ROUTE BY KEY(customer_id POSITION(1)) USING ROUTING FUNCTION shop_mod_fn
+)
+MEMBERS (
+  MEMBER shop.orders_s1,
+  MEMBER shop.orders_s2
+);
+
+mysql&gt; SHOW SCALEOUT TABLES;
+orders
+mysql&gt; SHOW TABLES;
+orders_s1
+orders_s2</code></pre></div>
+<p><code>SHOW TABLES</code> does not list the scaleout table <code>orders</code>, only the router names of the member tables. Check this first if you use a tool that reads the schema from the table list.</p>
+</div></details>
+<details class="more"><summary><span>Commands and output: statements the scaleout table accepted and refused</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>mysql&gt; INSERT INTO shop.orders (customer_id, order_id, amount) VALUES (42, 1, 100);
+Query OK, 1 row affected (0.01 sec)
+mysql&gt; SELECT * FROM shop.orders WHERE customer_id IN (42, 44) ORDER BY customer_id, order_id;
+3 rows in set (0.01 sec)
+mysql&gt; EXPLAIN SELECT * FROM shop.orders WHERE customer_id = 7\G
+        Extra: Router Timing: 0.610 ms; Routing Classification: SINGLE_MEMBER_CLUSTER;
+               Routing Function: shop_mod_fn(customer_id); Target Member Clusters: dbcg-lab-m2;
+               Object Resolution: SCALEOUT_TABLE;
+               Pushdown Query: EXPLAIN SELECT * FROM `shop`.`orders_phys` WHERE customer_id = 7
+
+mysql&gt; SELECT COUNT(*) FROM shop.orders;
+ERROR 1235 (42000): Cannot resolve routing target: insufficient routing information
+mysql&gt; SELECT * FROM shop.orders WHERE customer_id IN (42, 7);
+ERROR 1235 (42000): Statements across member clusters are not supported. Ensure the statement targets a single member cluster.
+mysql&gt; UPDATE shop.orders SET customer_id = 43 WHERE customer_id = 42 AND order_id = 1;
+ERROR 1235 (42000): UPDATE of routing key column 'customer_id' is not allowed
+mysql&gt; SELECT * FROM shop.orders WHERE customer_id BETWEEN 42 AND 43;
+ERROR 1235 (42000): Range predicate on table 'orders' is not supported: range predicates require a COLUMN routing function
+mysql&gt; ALTER TABLE shop.orders ADD COLUMN note VARCHAR(10);
+ERROR 1235 (42000): This operation is not supported in query routing mode. Use the cluster endpoint directly or pin the session to a member cluster.</code></pre></div>
+<p>Rows of one member are read through the router name of the member table. <code>shop.orders_s1</code> held 3 rows of customers with remainder 0, and <code>shop.orders_s2</code> held 1 row of a customer with remainder 1.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><h2>4. Managed data movement and the cutover window</h2><p class="lede">While a database of about 3 million rows moved to another member, writes failed for 0.4 seconds in both moves.</p></header><div class="prose">
+<p>A single <code>ALTER DBCLUSTERGROUP MOVE COLLOCATION</code> statement moves the data of a collocation group to another member. The statement returns a job ID at once and the job runs in the background. It copies the data to the target member, replicates the changes made in the meantime, blocks writes briefly while it switches the mapping to the target member, and then drops the database on the source. Progress is recorded in the <code>dbclustergroup_data_movement.move_info</code> table and in RDS events.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-aurora-mysql-database-cluster-groups-assets/fig02-data-movement-en.png" alt="Phases of the data movement and the window of failed writes. The job ran through preparation for 4 min 1 s, precheck for 1 s, data copy for 43 s, change replication for 5 s, cutover for about 0.5 s and source cleanup for 4.6 s. Writes to the moving database failed only in the cutover phase, 3 writes over 0.4 s, and after that the same session was routed to member 3. All 3,542 writes to a database on another member succeeded." width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Time per phase of a data movement with automatic cutover and the result of a write probe at 100 ms intervals. Segment lengths are not to scale</figcaption></figure>
+<p>The cutover gave the same result in both moves. Three writes of the write probe were refused with error 63927, and the documentation says to run the statement again after this error. The connection stayed open, and from the next statement the same session ran on the new member. Every write that had been acknowledged was on the target member, and no write to <code>tenant_b</code> on another member failed.</p>
+<p>A job started with <code>MANUAL_CUTOVER = 1</code> waited in the change replication phase and finished about 2 seconds after I ran <code>ALTER DBCLUSTERGROUP CUTOVER JOB</code>. This mode is for switching at a time of low traffic. Starting another move during the wait was refused with error 1221. A group runs one move at a time.</p>
+<p>The first attempt failed at the precheck. The user I named in <code>PRESERVE_GRANTS_FOR</code>, so that its grants move with the data, held its privileges in the form <code>`tenant_a`.*</code>, and MySQL reads the underscore in this name as any single character. The job ended with an error saying it cannot move such grants, and it passed after I granted the privileges again with the underscore escaped, as <code>`tenant\_a`.*</code>. The <code>EXPLAIN</code> dry run before the move did not report this problem, and the error came 6 min 50 s after the start.</p>
+<p>Most of the time went to the preparation phase. The data copy took 40-odd seconds in both moves, but preparation took 4 to 6 minutes, so plan for this time even when you move a small tenant. If your retry condition is written on the error number, first check how your driver returns this number. PyMySQL, which I used in the test, reported error 63927 as -1609.</p>
+<details class="more"><summary><span>Commands and output: dry run, starting a move, reading the progress</span></summary><div class="more-body prose">
+<p>I ran these as the admin user at the routing endpoint. The same statement as the router user <code>app</code> returns error 1227, which says the <code>DBCLUSTERGROUP_MOVE_ADMIN</code> privilege is needed. Job IDs are masked.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>mysql&gt; EXPLAIN ALTER DBCLUSTERGROUP MOVE COLLOCATION cg_tenant_a FROM `dbcg-lab-m1` TO `dbcg-lab-m3`
+    -&gt;   PRESERVE_GRANTS_FOR = ('app')\G
+EXPLAIN ALTER DBCLUSTERGROUP MOVE COLLOCATION: Status: Success (1 warning)
+Collocation: cg_tenant_a
+Cutover Type: AUTOMATIC
+Database data mapping updates: 1
+Table data mapping updates: 0
+Warnings:
+  Binary logging is disabled on the source 'dbcg-lab-m1'; the data-movement job will enable it dynamically
+  for the duration of the move, and will check the binlog filter lists then. Long-running transactions on
+  the source can delay the start of the move.
+
+mysql&gt; ALTER DBCLUSTERGROUP MOVE COLLOCATION cg_tenant_a FROM `dbcg-lab-m1` TO `dbcg-lab-m3`
+    -&gt;   PRESERVE_GRANTS_FOR = ('app');
++----------+
+| JOB_ID   |
++----------+
+| &lt;job-id&gt; |
++----------+</code></pre></div>
+<p>I recorded progress by reading the <code>move_info</code> table every 0.5 seconds. The values below are from the manual-cutover job while it waited in the change replication phase. This table accepts <code>WHERE</code> and <code>LIMIT</code> but refuses <code>ORDER BY</code>, so sort on the client to find the latest job.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>mysql&gt; SELECT status, phase, cleanup_status, progress_details
+    -&gt;   FROM dbclustergroup_data_movement.move_info WHERE job_id = '&lt;job-id&gt;'\G
+          status: Running
+           phase: Cdc
+  cleanup_status: NotStarted
+progress_details: {"PRECHECKS":{"started_at":"2026-12-17T19:50:15Z","checks_total":15,"checks_failed":0,"checks_passed":15},
+                   "SEEDING":{"started_at":"2026-12-17T19:50:16Z","tables_total":2,"records_migrated":3018932,
+                              "tables_completed":2,"estimated_records":2993797},
+                   "CDC":{"started_at":"2026-12-17T19:50:57Z","iud_replicated":1911,"replication_lag_seconds":0}}
+
+mysql&gt; SELECT job_id, status FROM dbclustergroup_data_movement.move_info ORDER BY created_at DESC LIMIT 1;
+ERROR 1235 (42000): ORDER BY is not supported on this table</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Time per phase and RDS events: automatic and manual cutover</span></summary><div class="more-body prose">
+<p>The automatic-cutover job moved <code>tenant_a</code> from member 1 to member 3, and the manual-cutover job moved the same database from member 3 back to member 1. Times are the differences between the moments the values in <code>move_info</code> changed.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Step</th><th>Automatic cutover</th><th>Manual cutover</th></tr>
+</thead>
+<tbody>
+<tr><td>Preparation (Initializing)</td><td class="num">4 min 1 s</td><td class="num">6 min 17 s</td></tr>
+<tr><td>Precheck, 15 items</td><td class="num">1 s</td><td class="num">under 1 s</td></tr>
+<tr><td>Data copy (Seeding), 2 tables</td><td class="num">43 s</td><td class="num">41 s</td></tr>
+<tr><td>Change replication (Cdc)</td><td class="num">5 s</td><td class="num">64 s, waiting for the cutover statement</td></tr>
+<tr><td>Cutover</td><td class="num">about 0.5 s</td><td class="num">about 2 s after the statement</td></tr>
+<tr><td>Source cleanup</td><td class="num">4.6 s</td><td class="num">5.1 s</td></tr>
+<tr><td>From start to the end of source cleanup</td><td class="num">4 min 56 s</td><td class="num">8 min 11 s</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Time per phase of the data movement. Tokyo Region, 2026-12-18, 2 moves</p>
+<p>The group's RDS events record the same phases. The manual-cutover job has one more event, which says the job is ready for cutover.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>$ aws rds describe-events --source-type db-cluster-group --duration 120
+19:44:32  Initializing data movement job &lt;job-id&gt;.
+19:50:15  Running pre-checks for data movement job &lt;job-id&gt;.
+19:50:16  Pre-checks passed for data movement job &lt;job-id&gt;.
+19:50:17  Data seeding in progress for data movement job &lt;job-id&gt;.
+19:50:57  Data seeding completed for data movement job &lt;job-id&gt;.
+19:50:57  CDC replication in progress for data movement job &lt;job-id&gt;.
+19:51:02  Data movement job &lt;job-id&gt; is ready for cutover.
+19:52:04  Cutover initiated for data movement job &lt;job-id&gt;.
+19:52:06  Cutover completed for data movement job &lt;job-id&gt;.
+19:52:07  Data movement job &lt;job-id&gt; completed successfully.</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Error message and the grant fix: the first attempt that failed at the precheck</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>mysql&gt; SELECT status, phase, errors FROM dbclustergroup_data_movement.move_info WHERE job_id = '&lt;job-id&gt;'\G
+status: Error
+ phase: Precheck
+errors: PRESERVE_GRANTS_FOR includes the following users or roles whose only grants on the objects being
+        moved use database name pattern matching: 'app'@'%'. To move these grants, use the full database
+        name without pattern matching. If the database name contains '_' or '%', escape them as '\_' or '\%'.
+
+-- On the source member (master user): grant on the escaped name first, then revoke the old grant
+GRANT SELECT, INSERT, UPDATE, DELETE ON `tenant\_a`.* TO 'app'@'%';
+REVOKE SELECT, INSERT, UPDATE, DELETE ON `tenant_a`.* FROM 'app'@'%';</code></pre></div>
+<p>The failed job recorded all 15 precheck items as passed, then went to the error state and finished its cleanup on its own. The probes that were running while I changed the grants had no errors.</p>
+</div></details>
+<details class="more"><summary><span>Commands and output: manual cutover, the refused second move, the errors the mysql client received</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>mysql&gt; ALTER DBCLUSTERGROUP MOVE COLLOCATION cg_tenant_a FROM `dbcg-lab-m3` TO `dbcg-lab-m1`
+    -&gt;   MANUAL_CUTOVER = 1, PRESERVE_GRANTS_FOR = ('app');
+
+-- While the job waits in the Cdc phase, start a move of another collocation group
+mysql&gt; ALTER DBCLUSTERGROUP MOVE COLLOCATION cg_tenant_b FROM `dbcg-lab-m2` TO `dbcg-lab-m3`
+    -&gt;   PRESERVE_GRANTS_FOR = ('app');
+ERROR 1221 (HY000): Only 1 active data movement job is allowed. Job &lt;job-id&gt; is still running.
+Check the 'dbclustergroup_data_movement.move_info' table for more details.
+
+mysql&gt; ALTER DBCLUSTERGROUP CUTOVER JOB '&lt;job-id&gt;';
++----------------------------------------------------------------------------------------------------------------+
+| message                                                                                                        |
++----------------------------------------------------------------------------------------------------------------+
+| Cutover requested. Monitor the job status in dbclustergroup_data_movement.move_info to confirm cutover status. |
++----------------------------------------------------------------------------------------------------------------+</code></pre></div>
+<p>This is the result of one mysql client session that sent an <code>INSERT</code> every 100 ms for 20 seconds around the cutover. I counted runs of the same result. I assume the warning comes from the test label being cut at the column length.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code> 61  Query OK, 1 row affected, 1 warning
+  2  ERROR 63927 (HY000): Cannot write to `tenant_a`.`probe` while data movement job '&lt;job-id&gt;' is in progress
+137  Query OK, 1 row affected, 1 warning</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Probe results and the state after the move</span></summary><div class="more-body prose">
+<p>A probe keeps one connection open and, every 100 ms, writes one row and reads it back. The transaction probe runs two statements in one transaction and commits.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Move</th><th>Probe</th><th>Attempts</th><th>Failed</th><th>Interval without a successful write</th><th>Reconnects</th></tr>
+</thead>
+<tbody>
+<tr><td>Automatic cutover</td><td><code>tenant_a</code>, autocommit</td><td class="num">3,550</td><td class="num">3</td><td class="num">0.4 s</td><td class="num">0</td></tr>
+<tr><td>Automatic cutover</td><td><code>tenant_b</code>, another member</td><td class="num">3,542</td><td class="num">0</td><td class="num">none</td><td class="num">0</td></tr>
+<tr><td>Manual cutover</td><td><code>tenant_a</code>, autocommit</td><td class="num">6,008</td><td class="num">3</td><td class="num">0.4 s</td><td class="num">0</td></tr>
+<tr><td>Manual cutover</td><td><code>tenant_a</code>, transaction</td><td class="num">6,000</td><td class="num">3</td><td class="num">0.4 s</td><td class="num">0</td></tr>
+<tr><td>Manual cutover</td><td><code>tenant_b</code>, another member</td><td class="num">5,992</td><td class="num">0</td><td class="num">none</td><td class="num">0</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Probe results during the data movement. 100 ms interval, router user <code>app</code></p>
+<p>The transaction probe got the same error 63927, and after a rollback the next transaction succeeded. The other errors in the documentation (1180, 1412, 63928) did not appear in probes at this interval. Below is the state after the automatic-cutover move finished.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>mysql&gt; SELECT cluster_db_name, member_cluster_alias FROM dbclustergroup_sys.data_mappings;   -- routing endpoint
+tenant_a    dbcg-lab-m3        -- dbcg-lab-m1 before the move
+tenant_b    dbcg-lab-m2
+
+mysql&gt; SHOW DATABASES;                          -- source member 1: tenant_a is gone
+information_schema, mysql, performance_schema, shop, sys
+mysql&gt; SHOW VARIABLES LIKE 'log_bin';           -- OFF again after the move
+log_bin    OFF
+
+mysql&gt; SELECT COUNT(*) FROM tenant_a.orders;    -- target member 3
+3000002
+mysql&gt; SELECT COUNT(*), MIN(seq), MAX(seq) FROM tenant_a.probe WHERE label = 'mv-auto2-moving';
+3547    1    3550                               -- all 3,547 acknowledged writes are there
+mysql&gt; SHOW GRANTS FOR 'app'@'%';
+GRANT USAGE ON *.* TO `app`@`%`
+GRANT SELECT, INSERT, UPDATE, DELETE ON `tenant\_a`.* TO `app`@`%`</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><h2>5. Member failover and group point-in-time restore</h2><p class="lede">In a writer failover, the interval of failed writes was longer through the routing endpoint than on a direct connection in all three runs.</p></header><div class="prose">
+<p>I added a reader instance to member 2 and used <code>failover-db-cluster</code> to make an instance in another AZ the writer. I sent writes to the same table through the routing endpoint and on a direct connection to the cluster endpoint, and compared the intervals without a successful write.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Run</th><th>AZ of the new writer</th><th>Through the routing endpoint</th><th>Direct to the cluster endpoint</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td>a</td><td class="num">9.44 s</td><td class="num">2.53 s</td></tr>
+<tr><td>2</td><td>d</td><td class="num">1.22 s</td><td class="num">0.85 s</td></tr>
+<tr><td>3</td><td>a</td><td class="num">9.70 s</td><td class="num">1.12 s</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 6.</b> Interval without a successful write in a writer failover. Probe at 100 ms intervals, 3 failovers</p>
+<p>The direct connection was dropped, got <code>Connection refused</code> for a while, and then reached the new writer. The connection through the routing endpoint reconnected at once but got error 1429 on every statement. The message was <code>Member cluster is currently unavailable: no healthy endpoint</code>, and writes succeeded only after the routing layer found the new writer.</p>
+<p>A failover affects only the tenants of that member, but the retry time for those tenants has to be set longer than for a direct connection. Writes sent to a tenant on another member at the same time did not fail in any of the three runs.</p>
+<details class="more"><summary><span>Commands and errors per run: writer failover</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Add a reader to member 2 (the failover target)
+aws rds create-db-instance --db-instance-identifier dbcg-lab-m2-r1 \
+  --db-cluster-identifier dbcg-lab-m2 --engine aurora-mysql --db-instance-class db.serverless \
+  --availability-zone ap-northeast-1a
+
+# Writer failover
+aws rds failover-db-cluster --db-cluster-identifier dbcg-lab-m2</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Run</th><th>Errors through the routing endpoint</th><th>Errors on the direct connection</th><th>Tenant on another member</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td>2013 once, 1105 6 times, 1429 78 times</td><td>2013 once, 2003 15 times</td><td>all 1,082 succeeded</td></tr>
+<tr><td>2</td><td>2013 once, 1105 8 times, 1429 twice</td><td>2013 once, 2003 6 times</td><td>all 960 succeeded</td></tr>
+<tr><td>3</td><td>2013 once, 1105 9 times, 1429 84 times</td><td>2013 once, 2003 7 times</td><td>all 899 succeeded</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Error numbers and counts per failover run. Error numbers are the values PyMySQL reported</p>
+<p>2013 is a lost connection and 2003 is <code>Connection refused</code>. The message of 1105 was <code>Unknown error</code>. By RDS events, the failover itself finished in 9 to 15 seconds. The two runs where the new writer was in AZ a took about 9 seconds and the one run to AZ d took about 1 second, but three runs were not enough to tell whether the direction made the difference.</p>
+<p>I ran two more failovers between the three in this table, but I reused the probe labels and duplicate-key errors got mixed in, so I left them out. After a failover, <code>@@aurora_server_id</code> read in a session pinned to member 2 was the new writer.</p>
+</div></details>
+<h3>Group point-in-time restore</h3>
+<p>A restore from the group's automated backup to one given time creates a new group and its member clusters together. I compared probe rows that had been written to two members every 100 ms until just before the restore time: the two restored members held rows only up to that time, and the row counts matched the same range on the source.</p>
+<p>The restored group does not accept connections right away. The restored member clusters had no instances and their security group was the VPC's default security group, so I changed the security group and added a writer instance. From the restore call, the member clusters were ready after 4 min 50 s and the routing endpoint after about 19 minutes.</p>
+<p>Because I asked for routing in the restore call, the data mappings, the scaleout table and the router users were restored as well. The member aliases kept the names they had on the source and pointed to the restored clusters, so the same queries ran unchanged once I connected to the address of the new routing endpoint.</p>
+<details class="more"><summary><span>Commands and output: group point-in-time restore and the checks after it</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># The restorable time range and the members a restore to that time creates
+aws rds describe-db-cluster-group-automated-backups --db-cluster-group-identifier dbcg-lab-group
+aws rds describe-db-cluster-group-automated-backup-members \
+  --db-cluster-group-identifier dbcg-lab-group --restore-to-time 2026-12-17T19:52:45Z
+
+# Restore into a new group. Routing is turned on only on request
+aws rds restore-db-cluster-group-to-point-in-time \
+  --source-db-cluster-group-identifier dbcg-lab-group --db-cluster-group-identifier dbcg-lab-pitr \
+  --restore-to-time 2026-12-17T19:52:45Z \
+  --member-cluster-provisioning-configuration '{"DBSubnetGroupName":"dbcg-lab-subnets"}' \
+  --enable-routing --admin-username dbcgadmin \
+  --routing-endpoint-configuration '{"VpcSubnetIds":["&lt;subnet-a&gt;","&lt;subnet-c&gt;","&lt;subnet-d&gt;"],
+    "VpcSecurityGroupIds":["&lt;router-sg&gt;"],"NetworkType":"IPV4"}' \
+  --cli-input-json file://group-admin-password.json    # {"AdminUserPassword": "..."}
+
+# For each restored member, change the security group and add a writer instance
+aws rds modify-db-cluster --db-cluster-identifier dbcg-lab-m1-pitr \
+  --vpc-security-group-ids &lt;member-sg&gt; --apply-immediately
+aws rds create-db-instance --db-instance-identifier dbcg-lab-m1-pitr-w1 \
+  --db-cluster-identifier dbcg-lab-m1-pitr --engine aurora-mysql --db-instance-class db.serverless</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Step</th><th>Time from the restore call</th></tr>
+</thead>
+<tbody>
+<tr><td>Three member clusters <code>available</code> (no instances)</td><td class="num">4 min 50 s</td></tr>
+<tr><td>Routing endpoint <code>available</code></td><td class="num">19 min 12 s</td></tr>
+<tr><td>Group <code>available</code></td><td class="num">21 min 4 s</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Time per step of the group point-in-time restore. Status polled every 10 seconds, 1 restore</p>
+<p>A writer instance (Aurora Serverless v2) became <code>available</code> 7 min 3 s after I added it. The group's latest restorable time was the earliest of the members' values and was 3 to 5 minutes behind the current time.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Probe</th><th>Member</th><th>Rows and last row in the restored copy</th><th>Source up to the restore time</th><th>First row on the source after the restore time</th></tr>
+</thead>
+<tbody>
+<tr><td>Writes of the moved tenant</td><td>1</td><td>5,384 rows, 19:52:44.994</td><td>same</td><td>19:52:45.094</td></tr>
+<tr><td>Transactions of the moved tenant</td><td>1</td><td>5,376 rows, 19:52:44.973</td><td>same</td><td>19:52:45.073</td></tr>
+<tr><td>Writes of another tenant</td><td>2</td><td>5,371 rows, 19:52:44.946</td><td>same</td><td>19:52:45.046</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Probe rows compared at the restore time 19:52:45.000 (UTC). Rows after the restore time are not in the restored copy</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>-- Queried at the routing endpoint of the restored group
+SELECT * FROM dbclustergroup_sys.member_cluster_mappings;
++----------------------+-----------------------+
+| member_cluster_alias | db_cluster_identifier |
++----------------------+-----------------------+
+| dbcg-lab-m2          | dbcg-lab-m2-pitr      |
+| dbcg-lab-m1          | dbcg-lab-m1-pitr      |
+| dbcg-lab-m3          | dbcg-lab-m3-pitr      |
++----------------------+-----------------------+
+
+SELECT user, host FROM mysql.user;
+ERROR 1235 (42000): Querying 'mysql.user' is not supported</code></pre></div>
+<p>The restored group had the 4 data mapping rows, the scaleout table and its routing function, and the history of 3 data movement jobs. Reads and writes as a router user and queries on the scaleout table all worked. The routing endpoint does not allow a query on <code>mysql.user</code>, so I checked the users with <code>SHOW GRANTS</code>.</p>
+<p>The restored member clusters had the same parameter group, capacity range, storage type and encryption setting as the source, and they used the subnet group I gave in the restore call. They had no master password managed by Secrets Manager and no group upgrade order, and I logged in as the master user with the source's password as of the restore time. I did not run a restore without a routing request or a restore to a time when a move was in progress. I deleted the restored group after the checks.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s7"><header class="sec-head"><h2>6. Criteria by situation and use cases</h2><p class="lede">If your tenants need no joins or transactions between them and your application retries the errors of a cutover and a failover, routing and data movement are worth handing to the group.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Use case</th><th>What this feature does</th><th>Conditions</th></tr>
+</thead>
+<tbody>
+<tr><td>A service with one database per tenant, spread over several clusters</td><td>Passes statements to the cluster that holds the tenant through one address</td><td>No joins or transactions between tenants, a user with the same name and its grants on every member</td></tr>
+<tr><td>Moving a tenant that has grown to a cluster with room</td><td>Runs the copy, replication, cutover and mapping change with one statement</td><td>Retries of the cutover errors, grants on the escaped database name, the documented limits on size and table count</td></tr>
+<tr><td>One table split by a key and stored on several clusters</td><td>Chooses the member from the value of the routing key</td><td>The routing key in every statement, aggregates and schema changes run member by member</td></tr>
+<tr><td>Restoring several clusters to the same point in time</td><td>Restores a new group with every member at one point in time, together with the routing configuration</td><td>After the restore, a security group change and new instances, then switching the application's connection address</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 7.</b> Use cases checked in this test and their conditions</p>
+<p>It does not fit a service that needs joins and aggregates across shards or distributed transactions. On a path where 1 ms of latency matters, measure the time the routing layer adds first. The preview runs only on new clusters of a dedicated version and has no upgrade path to the generally available version, so it does not fit grouping clusters that are already in production either.</p>
+<p>During the preview there is no additional charge for the group, routing or data movement. You pay the Aurora charges of the member clusters and the charges for the interface VPC endpoints that the routing endpoint creates, and in this setup the endpoint charge was 0.084 USD per hour at Tokyo Region prices.</p>
+<p>The only result that differed from the documentation was the error number for a connection without TLS. I did not check group-level upgrades, routing functions other than <code>MOD</code>, or the failure of an AZ that holds the routing endpoint.</p>
+<details class="more"><summary><span>Differences from the documentation, items not checked, cost calculation</span></summary><div class="more-body prose">
+<ul>
+<li>Difference from the documentation: a connection without TLS returned client error 2061 instead of the documented error 3159. The authentication plugin of the mysql 8.4 client failed first, and other clients may behave differently.</li><li>Not in the documentation: the <code>move_info</code> table refused <code>ORDER BY</code>, and the <code>EXPLAIN</code> dry run of a move did not report the name pattern problem in the grants. The security group of the restored member clusters was the VPC's default security group.</li><li>Not checked: I could not run group-level upgrades or the upgrade order because the preview version has no upgrade target. I also did not check the <code>HASH</code>, <code>PREFIX</code> and <code>COLUMN</code> routing functions, cancelling a move in progress, the errors an open transaction gets at the cutover, the failure of an AZ that holds the routing endpoint, or provisioned instance classes.</li><li>Limits of the measurement: the probe interval is 100 ms, so a shorter failure window cannot be told apart. Latency and failover time were measured on Aurora Serverless v2 at 0.5 ACU with almost no load.</li>
+</ul>
+<p>I calculated the cost with the Tokyo Region prices published in the AWS Price List API on 2026-12-15. An interface VPC endpoint costs 0.014 USD per hour per AZ, and the routing endpoint created 2 endpoints in 3 AZs, so 0.014 × 6 = 0.084 USD. Aurora Serverless v2 costs 0.20 USD per ACU-hour in the I/O-Optimized configuration.</p>
+</div></details>
+<h3>Advantages confirmed in the test</h3>
+<ul>
+<li><b>One connection address</b>: the location of the data is recorded in the mapping table, so the application does not need to know which cluster holds a tenant.</li><li><b>Tenant moves run by the service</b>: the group runs the replication, the cutover, the mapping change and the cleanup of the source, and the connection address and the queries stayed the same after the move.</li><li><b>One table spread over several clusters</b>: a scaleout table chooses the member from the value of the routing key, so the application sends its statements to a single table name.</li><li><b>Restore to one point in time</b>: the group point-in-time restore brought the data of the members to the same time and restored the mappings, the scaleout table definition and the router users with it.</li><li><b>Members that stay ordinary Aurora clusters</b>: each member keeps its own endpoints and failover, so a direct connection path remains, and a failover affected only the tenants of that member.</li>
+</ul>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://aws.amazon.com/ko/about-aws/whats-new/2026/12/announcing-database-cluster-groups-amazon-aurora-mysql-preview/" target="_blank" rel="noopener">Announcing database cluster groups for Amazon Aurora MySQL (Preview)</a></td><td class="nowrap"><span class="l-ko">What's New</span><span class="l-en">What's New</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups.html" target="_blank" rel="noopener">Using database cluster groups for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-limitations.html" target="_blank" rel="noopener">Limitations and considerations for database cluster groups for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-choosing-routing.html" target="_blank" rel="noopener">Designing data placement</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-data-movement.html" target="_blank" rel="noopener">Moving data between member clusters</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-backups.html" target="_blank" rel="noopener">Backing up and restoring a database cluster group for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-error-reference.html" target="_blank" rel="noopener">Error codes for database cluster groups for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://aws.amazon.com/ko/privatelink/pricing/" target="_blank" rel="noopener">AWS PrivateLink Pricing</a></td><td class="nowrap"><span class="l-ko">요금</span><span class="l-en">Pricing</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://aws.amazon.com/ko/rds/aurora/pricing/" target="_blank" rel="noopener">Amazon Aurora Pricing</a></td><td class="nowrap"><span class="l-ko">요금</span><span class="l-en">Pricing</span></td><td class="nowrap num">2026-12-18</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">이 글의 수치는 2026년 12월 18일(한국 시간)에 도쿄 리전(ap-northeast-1)의 한 계정에서 직접 테스트한 결과입니다. 멤버 클러스터 3개는 Aurora MySQL 8.4.900(프리뷰 전용 버전)과 Aurora Serverless v2 0.5~8 ACU로 구성했습니다. 클라이언트는 다른 가용 영역의 Amazon EKS Pod에서 실행한 mysql 8.4 클라이언트와 PyMySQL입니다. 프리뷰 기능이므로 동작, 오류 번호, 제약은 정식 출시 때 달라질 수 있습니다. 프로브 간격이 100 ms여서 그보다 짧은 구간은 구분하지 못했고 라우터 호스트의 위치와 보안 그룹 경로를 설명한 부분은 관측한 값에서 추정한 내용입니다. AWS의 설명은 같은 날 확인한 What's New 게시물과 Aurora User Guide를 기준으로 합니다.</span><span class="l-en">The figures in this post come from my own tests in one account in the Tokyo Region (ap-northeast-1) on December 18, 2026 (Korea time). The three member clusters ran Aurora MySQL 8.4.900 (a preview-only version) on Aurora Serverless v2 with 0.5 to 8 ACU. The clients were the mysql 8.4 client and PyMySQL in an Amazon EKS Pod in another Availability Zone. This is a preview feature, so its behavior, error numbers and limits can change by general availability. The probe interval was 100 ms, so shorter intervals could not be told apart, and what the post says about where a router host runs and about the security group path is inferred from the observed values. What AWS says is taken from the What's New post and the Aurora User Guide as checked the same day.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  /* 접는 상자: 인쇄할 때는 모두 펼친다 */
+  window.addEventListener('beforeprint',function(){var ds=document.querySelectorAll('details.more');for(var i=0;i<ds.length;i++){ds[i].setAttribute('open','')}});
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
