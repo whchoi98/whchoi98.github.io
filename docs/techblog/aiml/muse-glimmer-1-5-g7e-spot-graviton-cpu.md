@@ -1,6 +1,6 @@
 ---
-title: "Muse Glimmer 1.5의 G7e Spot GPU와 Graviton CPU 서빙 방법과 결과"
-title_en: "Serving Muse Glimmer 1.5 on a G7e Spot GPU and a Graviton CPU: method and results"
+title: "Muse Glimmer 1.5 1부: G7e Spot GPU와 Graviton CPU 서빙 방법과 결과"
+title_en: "Muse Glimmer 1.5, Part 1: Serving on a G7e Spot GPU and a Graviton CPU, method and results"
 layout: report
 report_src: /docs/techblog/aiml/muse-glimmer-1-5-g7e-spot-graviton-cpu-report.html
 date: 2026-12-19
