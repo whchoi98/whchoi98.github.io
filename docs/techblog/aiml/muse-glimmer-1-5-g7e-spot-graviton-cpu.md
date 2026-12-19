@@ -8,6 +8,6 @@ category: AIML
 tags: ["Muse Glimmer 1.5", "SGLang", "vLLM", "llama.cpp", "Amazon EKS", "Karpenter", "Spot", "Graviton", "NVFP4"]
 icon: bedrock
 minutes: 10
-excerpt: "Muse Glimmer 1.5는 4비트 파일이 GPU용 NVFP4와 CPU용 GGUF 형식으로 함께 공개된 오픈웨이트(OpenWeight) 모델입니다. 오레곤 리전의 g7e.2xlarge Spot 노드에서 SGLang과 vLLM으로, 서울 리전의 c8g.12xlarge 온디맨드 노드에서 llama.cpp로 서빙한 절차와 결과를 다룹니다. 시작 시간, 동시 요청별 속도, 100만 토큰 입력, 토큰당 비용을 같은 기준으로 비교하고 경로별 사용 사례를 정리했습니다."
-excerpt_en: "Muse Glimmer 1.5 is an open-weight model released with 4-bit files in the NVFP4 format for GPUs and the GGUF format for CPUs. This post covers the procedure and results of serving it with SGLang and vLLM on a g7e.2xlarge Spot node in the Oregon Region and with llama.cpp on a c8g.12xlarge On-Demand node in the Seoul Region. It compares startup time, speed by concurrency, a 1M-token input and cost per token on the same criteria, and lists the use cases of each path."
+excerpt: "Muse Glimmer 1.5는 4비트로 줄인 파일이 GPU용과 CPU용으로 함께 공개된 오픈웨이트(OpenWeight) 언어 모델입니다. GPU가 1장인 Spot 노드와 GPU가 없는 CPU 노드에 올려 직접 테스트해 보았고 GPU가 없는 쪽이 비용을 줄이는 선택이 되지 못했습니다. 설치 방법과 어느 조건에서 어느 경로를 선택하는지를 정리했습니다."
+excerpt_en: "Muse Glimmer 1.5 is an open-weight language model released with files reduced to 4 bits for GPUs and for CPUs. I tested it on a Spot node with one GPU and on a CPU node with no GPU, and the path with no GPU did not turn out to be the way to cut the cost. The post covers the installation method and which path to choose under which condition."
 ---
