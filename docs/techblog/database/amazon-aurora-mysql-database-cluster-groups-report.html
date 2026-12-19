@@ -230,6 +230,7 @@ html[data-lang="en"] .l-ko{display:none!important}
 <section class="sec" id="ko-s1"><header class="sec-head"><h2>라우팅 엔드포인트에 맡기는 일과 애플리케이션에 남는 일</h2></header><div class="prose">
 <p>MySQL 클러스터 하나로 감당하기 어려운 서비스는 테넌트나 샤드 단위로 데이터를 여러 클러스터에 나눠 둡니다. 그러면 어느 데이터가 어느 클러스터에 있는지를 애플리케이션이 알아야 하고 테넌트를 다른 클러스터로 옮기는 절차도 직접 만들어야 했습니다.</p>
 <p>Amazon Aurora MySQL 데이터베이스 클러스터 그룹(이하 클러스터 그룹)은 Aurora MySQL 클러스터 여러 개를 그룹 하나로 묶어 클러스터 하나를 넘는 확장을 돕는 기능입니다. 리인벤트 2026, 2026년 12월 2일에 프리뷰로 발표됐습니다. 라우팅을 활성화하면 AWS가 운영하는 라우팅 계층이 라우팅 엔드포인트 하나로 SQL 문을 받아 데이터 매핑에 적힌 멤버 클러스터(그룹에 속한 클러스터)로 전달합니다. 데이터 이동은 멤버 사이의 데이터 재배치를 수행하고 그룹 단위 백업과 복원은 멤버 전체를 같은 시점으로 맞춰 나뉜 데이터의 일관성을 유지합니다.</p>
+<p>AWS Database Blog의 발표 글은 이 기능을 클러스터 그룹, 라우터(router), 데이터 무버(data mover)로 나눠 설명합니다. 라우터와 데이터 무버는 문서의 라우팅 계층과 데이터 이동이고 2026년 12월 17일에는 Aurora PostgreSQL용 프리뷰도 발표됐습니다.</p>
 <p>데이터의 위치가 데이터베이스의 매핑 테이블에 기록되므로 테넌트를 다른 클러스터로 옮겨도 애플리케이션의 접속 주소와 쿼리는 그대로입니다. 하지만 멤버 클러스터는 그룹 안에서도 각자의 엔드포인트와 장애 조치를 유지하는 독립된 Aurora 클러스터입니다. 필요하면 그룹에서 뺄 수 있고 그룹 안에서도 라우팅 설정 없이 단독으로 운영됩니다. 그래서 운영의 기본 단위는 클러스터 그룹이 아닌 개별 클러스터이고 그룹은 그 위에 확장에 필요한 기능을 더합니다.</p>
 <p>도쿄 리전에서 직접 테스트해 보니 그룹에 맡겨도 되는 일과 애플리케이션에 남는 일이 나뉘었습니다. 접속 주소 하나로 테넌트가 있는 클러스터에 SQL 문을 전달하는 일, 테넌트를 다른 클러스터로 옮기는 일, 여러 클러스터를 같은 시점으로 복원하는 일은 그룹이 맡습니다. 두 멤버에 걸친 조인과 트랜잭션은 거부되고 이동의 마지막 단계와 멤버의 장애 조치에서는 오류가 애플리케이션까지 전달됩니다. 그래서 데이터를 나누는 기준과 오류 뒤의 재시도는 여전히 애플리케이션이 정해야 할 것으로 보입니다.</p>
 <div class="scroll"><table>
@@ -247,7 +248,7 @@ html[data-lang="en"] .l-ko{display:none!important}
 </table></div>
 <p class="cap"><b>표 1.</b> 이 글에서 확인한 상황과 상황마다 나뉜 역할</p>
 <figure class="fig"><div class="canvas wide"><img src="amazon-aurora-mysql-database-cluster-groups-assets/fig01-setup.png" alt="테스트 구성. 클라이언트 Pod가 라우팅 엔드포인트에 TLS로 접속하고 라우팅 엔드포인트가 데이터 매핑에 따라 멤버 클러스터 3개 가운데 하나로 SQL 문을 전달한다. tenant_a는 멤버 1, tenant_b는 멤버 2에 있고 shop.orders는 customer_id를 2로 나눈 나머지로 멤버 1과 2에 나뉜다. 멤버 3은 데이터 이동의 대상이다. 비교를 위해 클러스터 엔드포인트에 직접 접속하는 경로도 사용했다." width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 테스트 구성과 확인한 상황, 측정한 것. 주황색은 데이터 이동 테스트에서 옮긴 데이터베이스와 그 대상 멤버</figcaption></figure>
-<p>각 상황에서 어떤 오류가 얼마나 오래 나오는지와 문서의 절차가 그대로 동작하는지를 상황마다 직접 실행해 확인했습니다.</p>
+<p>각 상황에서 어떤 오류가 얼마나 오래 나오는지와 문서의 절차가 그대로 동작하는지를 직접 실행해 확인했습니다.</p>
 </div></section>
 
 <section class="sec" id="ko-s2"><header class="sec-head"><h2>1. 그룹, 멤버 클러스터, 인스턴스의 생성 순서</h2><p class="lede">프리뷰 버전에서는 인스턴스 없는 클러스터를 그룹에 먼저 추가해야 하고 라우팅을 활성화한 그룹은 생성에 17분이 걸렸습니다.</p></header><div class="prose">
@@ -318,6 +319,7 @@ to a DB cluster group. Add the DB cluster to a DB cluster group, and try again a
 <p>라우팅을 활성화하면 그룹을 생성하는 동안 내 VPC에 인터페이스 VPC 엔드포인트 2개가 생깁니다. 지정한 서브넷 3곳에 엔드포인트마다 네트워크 인터페이스가 하나씩 생겼고 라우팅 엔드포인트의 DNS 이름을 조회하면 그 가운데 한 엔드포인트의 주소 3개가 나왔습니다. 이 엔드포인트에는 AWS PrivateLink 요금이 따로 부과됩니다.</p>
 <p>그룹을 만드는 동안 VPC의 엔드포인트 목록에 인터페이스 엔드포인트 2개가 나타났습니다. 소유자는 내 계정이고 내가 지정한 라우터용 보안 그룹이 연결됐습니다. ID와 주소는 가렸습니다.</p>
 <p>멤버 클러스터의 보안 그룹에는 클라이언트 Pod에서 오는 3306 포트만 허용하고 라우팅 계층을 위한 규칙은 설정하지 않았는데도 라우팅이 동작했습니다. 라우팅 계층에서 멤버로 가는 경로는 내 보안 그룹의 규칙을 거치지 않는 것으로 추정합니다.</p>
+<p>발표 글과 문서는 라우팅 계층이 AWS가 관리하는 인증서의 상호 TLS로 멤버 클러스터에 연결한다고 설명합니다. 문서의 보안 그룹 규칙도 이 설명과 맞습니다. 라우팅 엔드포인트의 보안 그룹은 애플리케이션에서 라우팅 엔드포인트로 오는 트래픽만 제어하고 멤버 클러스터의 보안 그룹에는 직접 접속하는 호스트만 허용하도록 안내합니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>Type       Service                                              State      Subnets  SecurityGroup
 Interface  com.amazonaws.vpce.ap-northeast-1.vpce-svc-&lt;id&gt;      available  3        dbcg-lab-router-sg
 Interface  com.amazonaws.vpce.ap-northeast-1.vpce-svc-&lt;id&gt;      available  3        dbcg-lab-router-sg
@@ -333,8 +335,8 @@ ap-northeast-1d  VPC Endpoint Interface vpce-&lt;id-2&gt;  vpc_endpoint  in-use<
 </div></section>
 
 <section class="sec" id="ko-s3"><header class="sec-head"><h2>2. 데이터베이스 단위 매핑과 쿼리 라우팅</h2><p class="lede">매핑 한 행을 추가하면 테넌트 데이터베이스가 라우팅 엔드포인트에 나타나고 테이블 권한은 멤버 클러스터의 같은 이름 사용자가 결정합니다.</p></header><div class="prose">
-<p>라우팅 엔드포인트에 로그인하는 라우터 사용자와 멤버 클러스터의 사용자는 서로 다른 계정이고 이름이 같은 사용자끼리 대응합니다. 라우터 사용자를 만들어도 멤버에는 복사되지 않습니다. 멤버에 같은 이름의 사용자가 없는 상태에서 세션을 멤버에 고정하자 오류 1045가 나왔고 멤버 쪽 사용자에게 테이블 권한이 없을 때는 라우팅된 SQL 문이 오류 1142로 거부됐습니다. 라우터 사용자에게는 <code>USAGE</code>만 있어도 충분했습니다.</p>
-<p>세션은 SQL 문마다 대상 멤버를 정하는 쿼리 라우팅 모드로 시작하고 <code>SET SESSION router_cluster_pin</code>으로 멤버 하나에 고정할 수 있습니다. <code>CREATE DATABASE</code>와 <code>CREATE TABLE</code> 같은 DDL은 쿼리 라우팅 모드에서 오류 1235로 거부되므로 고정한 세션에서 실행했습니다. 멤버에 데이터베이스를 만든 것만으로는 라우팅 엔드포인트에 보이지 않습니다. <code>dbclustergroup_sys.data_mappings</code> 테이블에 데이터베이스 이름, 멤버 별칭, collocation 그룹 이름을 한 행으로 추가하면 그때부터 SQL 문이 그 멤버로 전달됩니다.</p>
+<p>라우팅 엔드포인트에 로그인하는 라우터 사용자와 멤버 클러스터의 사용자는 서로 다른 계정이고 이름이 같은 사용자끼리 대응합니다. 라우터 사용자를 만들어도 멤버에는 복사되지 않습니다. 멤버에 같은 이름의 사용자가 없는 상태에서 세션을 멤버에 고정하자 오류 1045가 나왔고 멤버 쪽 사용자에게 테이블 권한이 없을 때는 라우팅된 SQL 문이 오류 1142로 거부됐습니다.</p>
+<p>세션은 SQL 문마다 대상 멤버를 정하는 쿼리 라우팅 모드로 시작하고 <code>SET SESSION router_cluster_pin</code>으로 멤버 하나에 고정할 수 있습니다. 멤버에 데이터베이스를 만든 것만으로는 라우팅 엔드포인트에 보이지 않습니다. <code>dbclustergroup_sys.data_mappings</code> 테이블에 데이터베이스 이름, 멤버 별칭, collocation 그룹 이름을 한 행으로 추가하면 그때부터 SQL 문이 그 멤버로 전달됩니다.</p>
 <div class="scroll"><table>
 <thead>
 <tr><th>쿼리 라우팅 모드에서 실행한 SQL 문</th><th>결과</th></tr>
@@ -344,7 +346,7 @@ ap-northeast-1d  VPC Endpoint Interface vpce-&lt;id-2&gt;  vpc_endpoint  in-use<
 <tr><td>한 멤버 안의 트랜잭션</td><td>커밋</td></tr>
 <tr><td><code>USE</code>, <code>SHOW TABLES</code>, <code>SHOW CREATE TABLE</code></td><td>동작</td></tr>
 <tr><td><code>EXPLAIN</code></td><td>첫 행에 대상 멤버, 라우터의 처리 시간, 멤버로 보낸 SQL 문 표시</td></tr>
-<tr><td><code>CREATE DATABASE</code>, <code>CREATE TABLE</code>, <code>ALTER TABLE</code></td><td>오류 1235</td></tr>
+<tr><td><code>CREATE DATABASE</code>, <code>CREATE TABLE</code>, <code>ALTER TABLE</code></td><td>오류 1235, 고정한 세션에서 실행</td></tr>
 <tr><td>매핑이 없는 데이터베이스의 테이블 조회</td><td>오류 1146</td></tr>
 <tr><td><code>GET_LOCK</code>, <code>LOCK TABLES</code></td><td>오류 1370, 1044</td></tr>
 </tbody>
@@ -352,7 +354,7 @@ ap-northeast-1d  VPC Endpoint Interface vpce-&lt;id-2&gt;  vpc_endpoint  in-use<
 <p class="cap"><b>표 3.</b> 라우팅 엔드포인트의 쿼리 라우팅 모드에서 실행한 SQL 문과 결과</p>
 <p>collocation 그룹은 함께 옮길 데이터의 묶음이고 뒤에 나오는 데이터 이동이 이 단위로 동작합니다.</p>
 <h3>라우팅 계층이 더하는 지연 시간</h3>
-<p>기본 키로 한 행을 읽는 쿼리를 연결 하나에서 2,000번 반복해 지연 시간을 측정했습니다. 클러스터 엔드포인트에 직접 접속한 연결과 비교하면 라우팅 엔드포인트를 거친 연결은 p50이 0.5 ms에서 3.8 ms 더 길었습니다. 값은 연결이 어느 라우터 호스트에 연결됐는지에 따라 두 범위로 나뉘었고 엔드포인트의 AZ별 주소를 지정해도 같은 경향이었습니다.</p>
+<p>기본 키로 한 행을 읽는 쿼리의 지연 시간을 측정했습니다. 클러스터 엔드포인트에 직접 접속한 연결과 비교하면 라우팅 엔드포인트를 거친 연결은 p50이 0.5 ms에서 3.8 ms 더 길었습니다. 값은 연결이 어느 라우터 호스트에 연결됐는지에 따라 두 범위로 나뉘었습니다.</p>
 <div class="scroll"><table>
 <thead>
 <tr><th>경로</th><th>p50</th><th>p99</th></tr>
@@ -385,7 +387,7 @@ verified_with_system_trust_store=True tls=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384
 issuer: countryName=US, organizationName=Amazon, commonName=Amazon RSA 2048 ...</code></pre></div>
 </div></details>
 <details class="more"><summary><span>명령과 출력: 멤버 사용자 생성과 세션 고정</span></summary><div class="more-body prose">
-<p>멤버에 같은 이름의 사용자가 없을 때 세션을 고정한 결과입니다. 오류 메시지에 나온 호스트는 라우터가 아닌 클라이언트 Pod의 IP였습니다.</p>
+<p>멤버에 같은 이름의 사용자가 없을 때 세션을 고정한 결과입니다. 오류 메시지에 나온 호스트는 라우터가 아닌 클라이언트 Pod의 IP였습니다. 문서에 따르면 라우팅 계층이 클라이언트의 IP 주소를 멤버에 전달하고 멤버는 사용자의 호스트 부분을 그 주소와 대조합니다. 발표 글도 원래 클라이언트의 사용자가 멤버 클러스터까지 전달되어 소유권과 감사 로그에 실제 사용자가 반영된다고 설명합니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>mysql&gt; SET SESSION router_cluster_pin = 'dbcg-lab-m1';
 ERROR 1045 (28000): Access denied for user 'dbcgadmin'@'&lt;client IP&gt;' (no matching account on cluster)
 mysql&gt; SET SESSION router_cluster_pin = DEFAULT;
@@ -405,7 +407,7 @@ mysql&gt; SET SESSION router_cluster_pin = 'dbcg-lab-m1';
 mysql&gt; SELECT @@hostname, CURRENT_USER(), @@aurora_version, @@sql_mode, @@time_zone;
 ip-10-x-x-x    dbcgadmin@%    8.4.900    (empty)    +00:00
 mysql&gt; SET SESSION router_cluster_pin = DEFAULT;</code></pre></div>
-<p>고정한 세션에서 <code>GRANT</code>를 실행하면 멤버 쪽 사용자 <code>dbcgadmin</code>에게 권한을 부여할 권한이 없어 오류 1044가 나왔습니다. 애플리케이션 사용자의 권한은 멤버에 직접 접속해 부여했습니다.</p>
+<p>고정한 세션에서 <code>GRANT</code>를 실행하면 멤버 쪽 사용자 <code>dbcgadmin</code>에게 권한을 부여할 권한이 없어 오류 1044가 나왔습니다. 애플리케이션 사용자의 권한은 멤버에 직접 접속해 부여했습니다. 라우터 사용자에게는 <code>USAGE</code>만 있어도 충분했습니다.</p>
 </div></details>
 <details class="more"><summary><span>명령과 출력: 매핑 작성, 라우팅된 SQL 문, EXPLAIN</span></summary><div class="more-body prose">
 <div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>-- 고정한 세션에서 멤버 1에 데이터베이스와 테이블 생성 (멤버 2에는 tenant_b를 같은 방법으로)
@@ -575,8 +577,8 @@ ERROR 1235 (42000): This operation is not supported in query routing mode. Use t
 <figure class="fig"><div class="canvas wide"><img src="amazon-aurora-mysql-database-cluster-groups-assets/fig02-data-movement.png" alt="데이터 이동의 단계와 쓰기 실패 구간. 준비 4분 1초, 사전 점검 1초, 데이터 복사 43초, 변경 복제 5초, 컷오버 약 0.5초, 원본 정리 4.6초 순서로 진행됐다. 이동하는 데이터베이스에 보낸 쓰기는 컷오버 단계에서만 3건, 0.4초 동안 실패했고 그 뒤에는 같은 세션에서 멤버 3으로 전달됐다. 다른 멤버의 데이터베이스에 보낸 쓰기 3,542건은 모두 성공했다." width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 자동 컷오버로 실행한 데이터 이동의 단계별 시간과 100 ms 간격 쓰기 프로브의 결과. 구간 길이는 실제 비율이 아님</figcaption></figure>
 <p>컷오버의 결과는 두 번의 이동에서 같았습니다. 쓰기 프로브에서 3건이 오류 63927로 거부됐고 문서는 이 오류를 받은 SQL 문을 다시 실행하라고 안내합니다. 연결은 끊기지 않았고 같은 세션의 다음 SQL 문부터 새 멤버에서 실행됐습니다. 성공 응답을 받은 쓰기는 대상 멤버에 모두 있었고 다른 멤버의 <code>tenant_b</code>에 보낸 쓰기는 한 건도 실패하지 않았습니다.</p>
 <p><code>MANUAL_CUTOVER = 1</code>로 시작한 작업은 변경 복제 단계에서 기다리다가 <code>ALTER DBCLUSTERGROUP CUTOVER JOB</code>을 실행하자 약 2초 뒤에 끝났습니다. 트래픽이 적은 시간에 전환하려는 경우에 쓰는 방식입니다. 기다리는 동안 다른 이동을 시작하면 오류 1221로 거부됐습니다. 그룹에서 이동은 한 번에 하나만 진행됩니다.</p>
-<p>첫 시도는 사전 점검에서 실패했습니다. 데이터베이스 이름의 밑줄을 이스케이프하지 않고 부여한 권한이 원인이었습니다. 이동 전에 실행한 <code>EXPLAIN</code> 미리 검사는 이 문제를 알려 주지 않았고 오류는 시작 6분 50초 뒤에 나왔습니다.</p>
-<p>걸린 시간의 대부분은 준비 단계였습니다. 데이터 복사는 두 번 모두 40초대였지만 준비에는 4분에서 6분이 걸렸으므로 작은 테넌트를 옮길 때도 이 시간을 계획에 포함해야 합니다.</p>
+<p>첫 시도는 데이터베이스 이름의 밑줄을 이스케이프하지 않고 부여한 권한 때문에 시작 6분 50초 뒤 사전 점검에서 실패했습니다.</p>
+<p>데이터 복사는 두 번 모두 40초대였지만 준비 단계에 4분에서 6분이 걸렸으므로 작은 테넌트를 옮길 때도 이 시간을 계획에 포함해야 합니다.</p>
 <details class="more"><summary><span>명령과 출력: 미리 검사, 이동 시작, 진행 상태 조회</span></summary><div class="more-body prose">
 <p>라우팅 엔드포인트에 관리자 사용자로 접속해 실행했습니다. 라우터 사용자 <code>app</code>으로 같은 SQL 문을 실행하면 <code>DBCLUSTERGROUP_MOVE_ADMIN</code> 권한이 필요하다는 오류 1227이 나옵니다. 작업 ID는 가렸습니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>mysql&gt; EXPLAIN ALTER DBCLUSTERGROUP MOVE COLLOCATION cg_tenant_a FROM `dbcg-lab-m1` TO `dbcg-lab-m3`
@@ -654,7 +656,7 @@ errors: PRESERVE_GRANTS_FOR includes the following users or roles whose only gra
 -- 원본 멤버에서 (마스터 사용자): 이스케이프한 이름으로 먼저 부여한 뒤 기존 권한을 회수
 GRANT SELECT, INSERT, UPDATE, DELETE ON `tenant\_a`.* TO 'app'@'%';
 REVOKE SELECT, INSERT, UPDATE, DELETE ON `tenant_a`.* FROM 'app'@'%';</code></pre></div>
-<p>실패한 작업은 사전 점검 15개 항목을 모두 통과한 것으로 기록한 뒤 오류 상태가 됐고 정리까지 자동으로 끝났습니다. 권한을 바꾸는 동안 실행 중이던 프로브에는 오류가 없었습니다.</p>
+<p>실패한 작업은 사전 점검 15개 항목을 모두 통과한 것으로 기록한 뒤 오류 상태가 됐고 정리까지 자동으로 끝났습니다. 권한을 바꾸는 동안 실행 중이던 프로브에는 오류가 없었습니다. 이동 전에 실행한 <code>EXPLAIN</code> 미리 검사는 이 문제를 알려 주지 않았습니다.</p>
 </div></details>
 <details class="more"><summary><span>명령과 출력: 수동 컷오버, 거부된 두 번째 이동, mysql 클라이언트가 받은 오류</span></summary><div class="more-body prose">
 <div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>mysql&gt; ALTER DBCLUSTERGROUP MOVE COLLOCATION cg_tenant_a FROM `dbcg-lab-m3` TO `dbcg-lab-m1`
@@ -726,7 +728,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON `tenant\_a`.* TO `app`@`%`</code></pre><
 </tbody>
 </table></div>
 <p class="cap"><b>표 6.</b> writer 장애 조치에서 성공한 쓰기가 없던 구간. 100 ms 간격 프로브, 장애 조치 3회</p>
-<p>직접 접속한 연결은 끊긴 뒤 <code>Connection refused</code>를 받다가 새 writer에 연결됐습니다. 라우팅 엔드포인트를 거친 연결은 재연결이 바로 됐지만 SQL 문마다 오류 1429를 받았습니다. 메시지는 <code>Member cluster is currently unavailable: no healthy endpoint</code>였고 라우팅 계층이 새 writer를 찾은 뒤에야 쓰기가 성공했습니다.</p>
+<p>직접 접속한 연결은 끊긴 뒤 <code>Connection refused</code>를 받다가 새 writer에 연결됐습니다. 라우팅 엔드포인트를 거친 연결은 재연결이 바로 됐지만 라우팅 계층이 새 writer를 찾을 때까지 SQL 문마다 오류 1429를 받았습니다.</p>
 <p>장애 조치의 영향은 해당 멤버의 테넌트에만 미치지만 그 테넌트의 재시도 시간은 직접 접속할 때보다 길게 설정해야 합니다. 같은 시간에 다른 멤버의 테넌트로 보낸 쓰기는 세 번 모두 실패가 없었습니다.</p>
 <details class="more"><summary><span>명령과 회차별 오류: writer 장애 조치</span></summary><div class="more-body prose">
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 멤버 2에 reader 추가 (장애 조치 대상)
@@ -747,13 +749,14 @@ aws rds failover-db-cluster --db-cluster-identifier dbcg-lab-m2</code></pre></di
 </tbody>
 </table></div>
 <p class="cap">장애 조치 회차별 오류 번호와 횟수. 오류 번호는 PyMySQL이 보고한 값</p>
-<p>2013은 연결이 끊긴 것이고 2003은 <code>Connection refused</code>입니다. 1105는 메시지가 <code>Unknown error</code>였습니다. RDS 이벤트 기준으로 장애 조치 자체는 9초에서 15초 사이에 끝났습니다. 새 writer가 AZ a였던 두 번이 9초대, AZ d였던 한 번이 1초대였지만 세 번으로는 방향에 따른 차이인지 판단하지 못했습니다.</p>
+<p>2013은 연결이 끊긴 것이고 2003은 <code>Connection refused</code>입니다. 1105는 메시지가 <code>Unknown error</code>였고 1429는 <code>Member cluster is currently unavailable: no healthy endpoint</code>였습니다.</p>
+<p>RDS 이벤트 기준으로 장애 조치 자체는 9초에서 15초 사이에 끝났습니다. 새 writer가 AZ a였던 두 번이 9초대, AZ d였던 한 번이 1초대였지만 세 번으로는 방향에 따른 차이인지 판단하지 못했습니다.</p>
 <p>이 표의 세 번 사이에 두 번을 더 실행했는데 프로브 라벨을 다시 써서 중복 키 오류가 섞였으므로 결과에서 뺐습니다. 장애 조치 뒤 세션을 멤버 2에 고정해 읽은 <code>@@aurora_server_id</code>는 새 writer였습니다.</p>
 </div></details>
 <h3>그룹 시점 복원</h3>
-<p>그룹의 자동 백업에서 시각 하나를 지정해 복원하면 새 그룹과 멤버 클러스터가 함께 생성됩니다. 복원 시각 직전까지 두 멤버에 100 ms 간격으로 쓰던 프로브 행을 비교했더니 복원된 두 멤버에는 그 시각까지의 행만 있었고 행 수는 원본의 같은 범위와 같았습니다.</p>
-<p>복원이 끝나도 바로 접속되지는 않습니다. 복원된 멤버 클러스터에는 인스턴스가 없었고 보안 그룹이 VPC의 기본 보안 그룹으로 설정돼 있어서 보안 그룹을 바꾸고 writer 인스턴스를 추가했습니다. 복원 호출부터 멤버 클러스터가 준비되기까지 4분 50초, 라우팅 엔드포인트가 준비되기까지 약 19분이 걸렸습니다.</p>
-<p>복원 호출에서 라우팅을 요청하니 데이터 매핑, scaleout 테이블, 라우터 사용자가 함께 복원됐습니다. 멤버 별칭은 이름이 원본과 같고 복원된 클러스터를 가리켜서 새 라우팅 엔드포인트의 주소로 접속하니 같은 쿼리가 수정 없이 동작했습니다.</p>
+<p>그룹의 자동 백업에서 시각 하나를 지정해 복원하면 새 그룹과 멤버 클러스터가 함께 생성됩니다. 복원 시각 직전까지 두 멤버에 100 ms 간격으로 쓰던 프로브 행을 비교했더니 복원된 두 멤버에는 그 시각까지의 행만 있었고 행 수는 원본의 같은 범위와 같았습니다. 발표 글에 따르면 그룹은 멤버에 시간 기반 동시성 제어를 활성화하고 이 공유 시간 기준으로 백업과 복원 시점을 맞춥니다.</p>
+<p>복원이 끝나도 바로 접속되지는 않습니다. 복원된 멤버 클러스터에는 인스턴스가 없었고 보안 그룹이 VPC의 기본 보안 그룹으로 설정돼 있어서 보안 그룹을 바꾸고 writer 인스턴스를 추가했습니다. 복원 호출부터 라우팅 엔드포인트가 준비되기까지는 약 19분이 걸렸습니다.</p>
+<p>복원 호출에서 라우팅을 요청하니 데이터 매핑, scaleout 테이블, 라우터 사용자가 함께 복원됐습니다. 새 라우팅 엔드포인트의 주소로 접속하니 같은 쿼리가 수정 없이 동작했습니다.</p>
 <details class="more"><summary><span>명령과 출력: 그룹 시점 복원과 복원 뒤 확인</span></summary><div class="more-body prose">
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 복원할 수 있는 시간 범위와 그 시각에 복원될 멤버
 aws rds describe-db-cluster-group-automated-backups --db-cluster-group-identifier dbcg-lab-group
@@ -810,8 +813,10 @@ SELECT * FROM dbclustergroup_sys.member_cluster_mappings;
 
 SELECT user, host FROM mysql.user;
 ERROR 1235 (42000): Querying 'mysql.user' is not supported</code></pre></div>
+<p>멤버 별칭은 이름이 원본과 같고 복원된 클러스터를 가리킵니다. 그래서 매핑을 고치지 않아도 같은 쿼리가 복원된 멤버로 전달됐습니다.</p>
 <p>복원된 그룹에는 데이터 매핑 4행, scaleout 테이블과 라우팅 함수, 데이터 이동 작업 3건의 이력이 있었습니다. 라우터 사용자로 보낸 읽기와 쓰기, scaleout 테이블 조회가 모두 동작했습니다. 사용자 목록은 라우팅 엔드포인트에서 <code>mysql.user</code>를 조회하지 못해 <code>SHOW GRANTS</code>로 확인했습니다.</p>
 <p>복원된 멤버 클러스터는 파라미터 그룹, 용량 범위, 스토리지 유형, 암호화 여부가 원본과 같았고 서브넷 그룹은 복원 호출에서 지정한 값이 적용됐습니다. Secrets Manager가 관리하는 마스터 암호와 그룹 업그레이드 순서는 설정돼 있지 않았고 마스터 사용자에는 복원 시각의 원본 암호로 접속했습니다. 라우팅을 요청하지 않은 복원과 이동이 진행 중이던 시각을 지정한 복원은 실행하지 않았습니다. 확인을 마친 뒤 복원된 그룹은 삭제했습니다.</p>
+<p>문서에 따르면 그룹 복원은 멤버 사이의 커밋 순서도 유지합니다. 한 멤버에서 커밋 응답을 받은 뒤 다른 멤버에 커밋했다면 둘째 변경이 있는 복원본에는 첫째 변경도 있고 멤버를 하나씩 같은 시각으로 복원하는 방법으로는 이 보장을 얻지 못합니다. 이번 테스트의 프로브는 멤버마다 별도로 썼으므로 멤버 사이의 커밋 순서는 확인하지 못했습니다.</p>
 </div></details>
 </div></section>
 
@@ -830,12 +835,38 @@ ERROR 1235 (42000): Querying 'mysql.user' is not supported</code></pre></div>
 <p class="cap"><b>표 7.</b> 이번 테스트에서 확인한 사용 사례와 조건</p>
 <p>여러 샤드에 걸친 조인과 집계, 분산 트랜잭션이 필요한 서비스에는 맞지 않습니다. 지연 시간 1 ms가 중요한 경로라면 라우팅 계층이 더하는 시간을 먼저 측정해야 합니다. 프리뷰는 전용 버전의 새 클러스터에서만 동작하고 정식 버전으로 가는 업그레이드 경로가 없으므로 운영 중인 클러스터를 그대로 묶는 용도에도 맞지 않습니다.</p>
 <p>프리뷰 기간에는 그룹, 라우팅, 데이터 이동에 추가 요금이 없습니다. 멤버 클러스터의 Aurora 요금과 라우팅 엔드포인트가 만든 인터페이스 VPC 엔드포인트의 요금을 내고 이번 구성에서 엔드포인트 요금은 도쿄 리전 가격으로 시간당 0.084 USD였습니다.</p>
-<p>문서와 다른 결과는 TLS 없이 접속했을 때의 오류 번호 하나뿐이었습니다. 그룹 단위 업그레이드, <code>MOD</code> 외의 라우팅 함수, 라우팅 엔드포인트가 있는 AZ의 장애는 확인하지 못했습니다.</p>
+<p>문서와 다른 결과는 TLS 없이 접속했을 때의 오류 번호 하나뿐이었습니다. 발표 글의 설명 가운데 인스턴스를 유지한 등록은 테스트 결과와, 라우터의 연결 풀링은 문서의 Aurora MySQL 설명과 달랐습니다. 그룹 단위 업그레이드, <code>MOD</code> 외의 라우팅 함수, 라우팅 엔드포인트가 있는 AZ의 장애는 확인하지 못했습니다.</p>
 <details class="more"><summary><span>문서와 달랐던 점, 확인하지 못한 항목, 비용 계산</span></summary><div class="more-body prose">
 <ul>
 <li>문서와 달랐던 점: TLS 없이 접속하면 문서의 오류 3159가 아니라 클라이언트 오류 2061이 나왔습니다. mysql 8.4 클라이언트의 인증 플러그인이 먼저 실패한 결과이고 다른 클라이언트에서는 다를 수 있습니다.</li><li>문서에 없던 점: <code>move_info</code> 테이블은 <code>ORDER BY</code>를 거부했고 이동의 <code>EXPLAIN</code> 미리 검사는 권한의 이름 패턴 문제를 알려 주지 않았습니다. 복원된 멤버 클러스터의 보안 그룹은 VPC의 기본 보안 그룹이었습니다.</li><li>확인하지 못한 항목: 그룹 단위 업그레이드와 업그레이드 순서는 프리뷰 버전에 업그레이드 대상이 없어 실행하지 못했습니다. <code>HASH</code>, <code>PREFIX</code>, <code>COLUMN</code> 라우팅 함수, 진행 중인 이동의 취소, 열려 있는 트랜잭션이 컷오버에서 받는 오류, 라우팅 엔드포인트가 있는 AZ의 장애, 프로비저닝된 인스턴스 클래스도 확인하지 못했습니다.</li><li>측정의 한계: 프로브 간격이 100 ms이므로 그보다 짧은 실패 구간은 구분하지 못합니다. 지연 시간과 장애 조치 시간은 Aurora Serverless v2 0.5 ACU에서 부하가 거의 없는 상태로 측정했습니다.</li>
 </ul>
 <p>비용은 AWS Price List API에서 2026-12-15에 게시된 도쿄 리전 가격으로 계산했습니다. 인터페이스 VPC 엔드포인트는 AZ마다 시간당 0.014 USD이고 라우팅 엔드포인트가 엔드포인트 2개를 AZ 3곳에 만들었으므로 0.014 × 6 = 0.084 USD입니다. Aurora Serverless v2는 I/O-Optimized 구성에서 ACU 시간당 0.20 USD입니다.</p>
+</div></details>
+<details class="more"><summary><span>발표 글이 설명한 기능과 이 글에서 확인한 범위</span></summary><div class="more-body prose">
+<p>AWS Database Blog의 발표 글은 2026년 12월 17일(미국 시간)에 게시됐습니다. 발표 글의 설명을 기능별로 이 글의 테스트 결과, 2026년 12월 19일에 확인한 문서와 대조했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>기능</th><th>발표 글의 설명</th><th>이 글에서 확인한 것</th></tr>
+</thead>
+<tbody>
+<tr><td>기존 클러스터 등록</td><td>엔드포인트, 인스턴스, 파라미터 그룹, 유지 관리 기간, 자동 백업을 유지한 채 등록</td><td>테스트: 인스턴스가 없는 8.4.900 클러스터만 추가됨. 문서: 프리뷰에서는 인스턴스를 삭제한 뒤 추가</td></tr>
+<tr><td>등록할 때 바뀌는 설정</td><td>시간 기반 동시성 제어의 활성화 하나, 백업과 복원에 쓰는 공유 시간 기준</td><td>테스트: 그룹 시점 복원에서 두 멤버에 같은 시각까지의 행. 설정 자체는 확인하지 않음</td></tr>
+<tr><td>업그레이드</td><td>최대 10개 wave, wave는 차례로 실행, 같은 wave의 클러스터는 동시에 실행, 사전 검사가 실패하면 중단</td><td>테스트: wave 지정. 8.4.900에 업그레이드 대상 버전이 없어 실행하지 못함</td></tr>
+<tr><td>모니터링</td><td>멤버별 지표, 알람, 로그를 유지, 그룹의 통합 보기와 라우터 지표 추가</td><td>테스트: 그룹마다 CloudWatch 로그 그룹 4개. 지표는 확인하지 않음</td></tr>
+<tr><td>라우터의 연결 처리</td><td>연결 풀링과 다중화로 많은 클라이언트 연결을 적은 수의 데이터베이스 연결로 처리</td><td>테스트하지 않음. 문서: Aurora MySQL에서는 멤버 세션을 클라이언트 연결 사이에 공유하지 않음</td></tr>
+<tr><td>세션 모드</td><td>쿼리 라우팅, 세션 고정, Aurora PostgreSQL의 패스스루</td><td>테스트: 쿼리 라우팅과 세션 고정</td></tr>
+<tr><td>라우팅 방식</td><td>스키마 기반, 함수 기반(해시, 모듈로, 배열, 컬럼)</td><td>테스트: 데이터베이스 단위 매핑, <code>MOD</code> 함수의 scaleout 테이블. 문서의 함수는 <code>MOD</code>, <code>HASH</code>, <code>PREFIX</code>, <code>COLUMN</code></td></tr>
+<tr><td>데이터 무버</td><td>복사, 변경 복제, 컷오버의 순서, 자동 컷오버와 승인 뒤 컷오버, 취소</td><td>테스트: 자동 컷오버와 수동 컷오버. 취소는 실행하지 않음</td></tr>
+<tr><td>보안</td><td>멤버별 KMS 키 유지, 클라이언트와 라우터 사이의 TLS, 라우터와 멤버 사이의 상호 TLS, 원래 클라이언트의 사용자 전달</td><td>테스트: TLS 없는 접속 거부, 멤버의 같은 이름 사용자가 권한 결정</td></tr>
+<tr><td>요금</td><td>프리뷰 기간에 그룹, 라우터, 데이터 무버는 추가 요금 없음, 멤버 클러스터와 프라이빗 VPC 링크는 표준 요금</td><td>테스트: 라우팅 엔드포인트가 인터페이스 VPC 엔드포인트 2개 생성</td></tr>
+</tbody>
+</table></div>
+<p class="cap">발표 글의 기능 설명과 이 글의 확인 범위. 테스트는 도쿄 리전의 Aurora MySQL 8.4.900</p>
+<p>발표 글은 라우터가 연결 풀링과 다중화로 많은 클라이언트 연결을 적은 수의 데이터베이스 연결로 처리한다고 설명합니다. 문서의 Aurora MySQL 설명에 따르면 라우팅 계층은 멤버 세션을 클라이언트 연결 사이에 공유하지 않습니다. 클라이언트 연결은 SQL 문을 보낸 멤버마다 세션 하나를 연결이 열려 있는 동안 유지하고 이 세션은 그 멤버의 <code>max_connections</code>에 포함됩니다. 문서는 연결 풀의 크기를 멤버마다의 연결 한도에 맞추라고 안내하고 이 동작은 직접 테스트하지 않았습니다.</p>
+<p>기존 클러스터의 등록은 문서가 더 구체적입니다. 프리뷰에서는 클러스터의 인스턴스를 삭제한 뒤 그룹에 추가하고 다시 만들어야 하고 이전 Aurora MySQL 8.4 버전의 클러스터는 스냅샷을 8.4.900으로 복원해 추가합니다. Aurora MySQL 버전 3 같은 이전 메이저 버전의 스냅샷은 8.4.900으로 복원되지 않습니다. 스냅샷 복원 경로는 실행하지 않았습니다.</p>
+<p>업그레이드는 문서에 조건이 더 있습니다. 그룹 업그레이드는 그룹의 유지 관리 기간에 실행되고 시작한 뒤에는 취소하는 API가 없으며 wave 사이에서 멈추지 않습니다. 라우팅 계층은 그룹 업그레이드에 포함되지 않고 AWS가 별도 일정으로 패치합니다.</p>
+<p>모니터링에서는 로그 그룹만 확인했고 라우팅을 활성화한 두 그룹에는 CloudWatch Logs의 <code>/aws/rds/cluster-group/그룹 이름</code> 아래에 로그 그룹이 4개씩 있었습니다. 이름은 <code>audit</code>, <code>data-movement</code>, <code>error</code>, <code>slowquery</code>입니다. 그룹을 삭제한 뒤에도 남아 있어서 별도로 삭제했습니다. 문서에 따르면 서비스는 이 로그 그룹에 보존 기간을 설정하지 않습니다.</p>
+<p>발표 글이 밝힌 프리뷰 범위는 문서와 같습니다. Aurora MySQL 8.4.900은 버지니아 북부, 오하이오, 오레곤, 뭄바이, 도쿄, 말레이시아, 태국, 아일랜드, 스페인의 9개 리전에서 제공됩니다. Aurora PostgreSQL 19.0은 오하이오 리전의 Amazon RDS 데이터베이스 프리뷰 환경에서 제공되고 그룹에서 T 인스턴스 클래스는 지원되지 않습니다.</p>
 </div></details>
 <h3>운영의 기본 단위인 개별 클러스터</h3>
 <p>그룹에 추가한 뒤에도 운영 작업은 대부분 멤버 클러스터 단위로 실행했습니다. 그래서 모니터링과 알람, 용량 계획, 장애 대응 절차는 클러스터별로 준비하는 것을 권고합니다.</p>
@@ -848,12 +879,13 @@ ERROR 1235 (42000): Querying 'mysql.user' is not supported</code></pre></div>
 <tr><td>용량</td><td>인스턴스 클래스와 수, reader 추가</td><td>멤버 추가, 멤버 사이의 데이터 이동</td></tr>
 <tr><td>가용성</td><td>멤버별 writer 장애 조치</td><td>새 writer로 SQL 문 전달</td></tr>
 <tr><td>백업</td><td>클러스터 단위 백업과 복원</td><td>멤버 전체를 같은 시점으로 맞춘 백업과 복원</td></tr>
-<tr><td>변경</td><td>파라미터 그룹, 스키마, 사용자와 권한</td><td>순서(wave)를 정한 마이너 버전 업그레이드</td></tr>
+<tr><td>변경</td><td>파라미터 그룹, 스키마, 사용자와 권한</td><td>최대 10개 wave로 순서를 정한 마이너 버전 업그레이드</td></tr>
+<tr><td>모니터링</td><td>클러스터별 지표, 알람, 로그</td><td>멤버의 값을 합친 그룹 지표, 라우팅 계층의 지표</td></tr>
 </tbody>
 </table></div>
-<p class="cap"><b>표 8.</b> 운영 작업별 개별 클러스터와 그룹의 역할. reader 엔드포인트 접속, 클러스터 단위 복원, 버전 업그레이드는 문서 기준</p>
-<p>멤버는 그룹 안에서도 단독으로 운영됩니다. 매핑을 만들지 않은 멤버 3은 데이터 이동 전까지 클러스터 엔드포인트로만 사용했고 라우팅 엔드포인트에서도 세션을 고정하면 SQL 문이 멤버 하나에 그대로 전달됐습니다. 문서에 따르면 라우팅과 데이터 이동은 선택 기능이어서 라우팅을 활성화하지 않은 그룹에서도 그룹 백업과 업그레이드는 동작합니다.</p>
-<p>멤버를 그룹에서 빼는 호출은 여섯 번 모두 2초 안에 끝났습니다. 다만 문서에 따르면 프리뷰에서는 인스턴스를 삭제한 클러스터만 뺄 수 있고 생성 순서에서 확인한 것처럼 8.4.900 클러스터는 그룹 밖에서 인스턴스를 만들지 못합니다. 그룹에서 뺀 클러스터를 계속 운영하는 구성은 정식 버전에서 다시 확인해야 합니다.</p>
+<p class="cap"><b>표 8.</b> 운영 작업별 개별 클러스터와 그룹의 역할. reader 엔드포인트 접속, 클러스터 단위 복원, 버전 업그레이드, 지표는 문서 기준</p>
+<p>멤버는 그룹 안에서도 단독으로 운영됩니다. 매핑을 만들지 않은 멤버 3은 데이터 이동 전까지 클러스터 엔드포인트로만 사용했고 라우팅 엔드포인트에서도 세션을 고정하면 SQL 문이 멤버 하나에 그대로 전달됐습니다. 문서에 따르면 라우팅과 데이터 이동은 선택 기능이어서 라우팅을 활성화하지 않은 그룹에서도 그룹 백업과 업그레이드는 동작합니다. 발표 글도 그룹으로 먼저 묶고 라우터와 데이터 무버는 필요한 애플리케이션에만 활성화하는 단계적 도입을 안내합니다.</p>
+<p>멤버를 그룹에서 빼는 호출은 여섯 번 모두 2초 안에 끝났습니다. 다만 문서에 따르면 프리뷰에서는 인스턴스를 삭제한 클러스터만 뺄 수 있고 8.4.900 클러스터는 그룹 밖에서 인스턴스를 만들지 못합니다. 그룹에서 뺀 클러스터를 계속 운영하는 구성은 정식 버전에서 다시 확인해야 합니다.</p>
 <details class="more"><summary><span>명령과 출력: 매핑이 없는 멤버의 상태, 그룹에서 멤버 제거</span></summary><div class="more-body prose">
 <p>데이터 이동 전의 멤버 3은 그룹의 멤버였지만 데이터 매핑이 없었습니다. 클러스터 엔드포인트에 직접 접속해 사용자를 만들었고 이동을 시작하기 직전의 상태는 다음과 같았습니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>-- 멤버 3에서 (클러스터 엔드포인트, 이동 전)
@@ -888,6 +920,7 @@ GRANT USAGE ON *.* TO `app`@`%`</code></pre></div>
 <section class="sec" id="en-s1"><header class="sec-head"><h2>What the routing endpoint takes over and what stays with the application</h2></header><div class="prose">
 <p>A service that has outgrown one MySQL cluster spreads its data over several clusters, by tenant or by shard. The application then has to know which data is in which cluster, and the team has to build its own procedure for moving a tenant to another cluster.</p>
 <p>Amazon Aurora MySQL database cluster groups (cluster groups from here on) put several Aurora MySQL clusters into one group to help a workload scale beyond a single cluster. The feature was announced in preview at re:Invent 2026, on December 2, 2026. With routing turned on, a routing layer that AWS runs takes SQL statements at a single routing endpoint and passes each one to the member cluster (a cluster in the group) named in the data mappings. Data movement relocates data between members, and backup and restore of the whole group bring every member to the same point in time, which keeps the divided data consistent.</p>
+<p>The announcement post on the AWS Database Blog describes the feature in terms of the cluster group, the router and the data mover. The router and the data mover are the routing layer and data movement of the documentation, and on December 17, 2026 a preview for Aurora PostgreSQL was announced as well.</p>
 <p>Because the location of the data is recorded in a mapping table in the database, the application keeps its connection address and its queries when a tenant moves to another cluster. But a member cluster stays an independent Aurora cluster inside the group, with its own endpoints and its own failover. You can take it out of the group when you need to, and inside the group it runs on its own without any routing setup. So the unit of operations is the individual cluster, not the cluster group, and the group adds on top of it what scaling out needs.</p>
 <p>I tested it in the Tokyo Region, and the work split into what the group can take over and what stays with the application. The group passes statements to the cluster that holds a tenant through one address, moves a tenant to another cluster, and restores several clusters to the same point in time. Joins and transactions that span two members are refused, and in the last step of a move and in a member failover the errors go all the way to the application. So it appears that the application still has to decide how the data is divided and how to retry after an error.</p>
 <div class="scroll"><table>
@@ -976,6 +1009,7 @@ to a DB cluster group. Add the DB cluster to a DB cluster group, and try again a
 <p>With routing turned on, two interface VPC endpoints appear in my VPC while the group is being created. Each endpoint got one network interface in each of the three subnets I named, and a lookup of the routing endpoint's DNS name returned the three addresses of one of those endpoints. These endpoints are billed separately at AWS PrivateLink rates.</p>
 <p>While the group was being created, two interface endpoints appeared in the VPC's endpoint list. My account owns them, and the router security group I named is attached. IDs and addresses are masked.</p>
 <p>The members' security group allows port 3306 only from the client Pod and has no rule for the routing layer, yet routing worked. I assume the path from the routing layer to a member does not pass through the rules of my security group.</p>
+<p>The announcement post and the documentation both say that the routing layer connects to the member clusters over mutual TLS with certificates that AWS manages. The security group rules in the documentation agree with this. The security groups of the routing endpoint control only the traffic from applications to the routing endpoint, and the documentation tells you to allow only the hosts that connect directly in the security groups of the member clusters.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>Type       Service                                              State      Subnets  SecurityGroup
 Interface  com.amazonaws.vpce.ap-northeast-1.vpce-svc-&lt;id&gt;      available  3        dbcg-lab-router-sg
 Interface  com.amazonaws.vpce.ap-northeast-1.vpce-svc-&lt;id&gt;      available  3        dbcg-lab-router-sg
@@ -991,8 +1025,8 @@ ap-northeast-1d  VPC Endpoint Interface vpce-&lt;id-2&gt;  vpc_endpoint  in-use<
 </div></section>
 
 <section class="sec" id="en-s3"><header class="sec-head"><h2>2. Database-level mappings and query routing</h2><p class="lede">One mapping row makes a tenant database appear at the routing endpoint, and table privileges are decided by the user with the same name on the member cluster.</p></header><div class="prose">
-<p>A router user that logs in to the routing endpoint and a user on a member cluster are separate accounts, matched by name. Creating a router user does not copy it to the members. When I pinned a session to a member that had no user with the same name, I got error 1045, and when the member-side user had no privilege on the table, the routed statement was refused with error 1142. For the router user, <code>USAGE</code> alone was enough.</p>
-<p>A session starts in query routing mode, which chooses the target member for each statement, and <code>SET SESSION router_cluster_pin</code> can pin it to one member. DDL such as <code>CREATE DATABASE</code> and <code>CREATE TABLE</code> is refused with error 1235 in query routing mode, so I ran it in a pinned session. Creating a database on a member does not make it visible at the routing endpoint. Once a row with the database name, the member alias and a collocation group name is added to the <code>dbclustergroup_sys.data_mappings</code> table, statements are passed to that member.</p>
+<p>A router user that logs in to the routing endpoint and a user on a member cluster are separate accounts, matched by name. Creating a router user does not copy it to the members. When I pinned a session to a member that had no user with the same name, I got error 1045, and when the member-side user had no privilege on the table, the routed statement was refused with error 1142.</p>
+<p>A session starts in query routing mode, which chooses the target member for each statement, and <code>SET SESSION router_cluster_pin</code> can pin it to one member. Creating a database on a member does not make it visible at the routing endpoint. Once a row with the database name, the member alias and a collocation group name is added to the <code>dbclustergroup_sys.data_mappings</code> table, statements are passed to that member.</p>
 <div class="scroll"><table>
 <thead>
 <tr><th>Statement run in query routing mode</th><th>Result</th></tr>
@@ -1002,7 +1036,7 @@ ap-northeast-1d  VPC Endpoint Interface vpce-&lt;id-2&gt;  vpc_endpoint  in-use<
 <tr><td>Transaction inside one member</td><td>Commits</td></tr>
 <tr><td><code>USE</code>, <code>SHOW TABLES</code>, <code>SHOW CREATE TABLE</code></td><td>Works</td></tr>
 <tr><td><code>EXPLAIN</code></td><td>The first row shows the target member, the router's processing time and the statement sent to the member</td></tr>
-<tr><td><code>CREATE DATABASE</code>, <code>CREATE TABLE</code>, <code>ALTER TABLE</code></td><td>Error 1235</td></tr>
+<tr><td><code>CREATE DATABASE</code>, <code>CREATE TABLE</code>, <code>ALTER TABLE</code></td><td>Error 1235, run in a pinned session instead</td></tr>
 <tr><td>Query on a table of a database with no mapping</td><td>Error 1146</td></tr>
 <tr><td><code>GET_LOCK</code>, <code>LOCK TABLES</code></td><td>Errors 1370, 1044</td></tr>
 </tbody>
@@ -1010,7 +1044,7 @@ ap-northeast-1d  VPC Endpoint Interface vpce-&lt;id-2&gt;  vpc_endpoint  in-use<
 <p class="cap"><b>Table 3.</b> Statements run in query routing mode at the routing endpoint and their results</p>
 <p>A collocation group is a set of data that moves together, and the data movement described later works on this unit.</p>
 <h3>Latency added by the routing layer</h3>
-<p>I measured latency by repeating a primary-key read of one row 2,000 times on one connection. Compared with a direct connection to the cluster endpoint, p50 through the routing endpoint was 0.5 ms to 3.8 ms longer. The values fell into two ranges depending on which router host the connection reached, and the pattern stayed the same when I connected to the endpoint's per-AZ addresses.</p>
+<p>I measured the latency of a primary-key read of one row. Compared with a direct connection to the cluster endpoint, p50 through the routing endpoint was 0.5 ms to 3.8 ms longer. The values fell into two ranges depending on which router host the connection reached.</p>
 <div class="scroll"><table>
 <thead>
 <tr><th>Path</th><th>p50</th><th>p99</th></tr>
@@ -1043,7 +1077,7 @@ verified_with_system_trust_store=True tls=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384
 issuer: countryName=US, organizationName=Amazon, commonName=Amazon RSA 2048 ...</code></pre></div>
 </div></details>
 <details class="more"><summary><span>Commands and output: creating member users and pinning a session</span></summary><div class="more-body prose">
-<p>This is the result of pinning a session when the member has no user with the same name. The host in the error message was the IP of the client Pod, not of the router.</p>
+<p>This is the result of pinning a session when the member has no user with the same name. The host in the error message was the IP of the client Pod, not of the router. According to the documentation, the routing layer forwards the client's IP address to the member, and the member matches the host part of the user against that address. The announcement post also says that the original client user reaches each member cluster, so ownership and audit logs reflect the real user.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>mysql&gt; SET SESSION router_cluster_pin = 'dbcg-lab-m1';
 ERROR 1045 (28000): Access denied for user 'dbcgadmin'@'&lt;client IP&gt;' (no matching account on cluster)
 mysql&gt; SET SESSION router_cluster_pin = DEFAULT;
@@ -1063,7 +1097,7 @@ mysql&gt; SET SESSION router_cluster_pin = 'dbcg-lab-m1';
 mysql&gt; SELECT @@hostname, CURRENT_USER(), @@aurora_version, @@sql_mode, @@time_zone;
 ip-10-x-x-x    dbcgadmin@%    8.4.900    (empty)    +00:00
 mysql&gt; SET SESSION router_cluster_pin = DEFAULT;</code></pre></div>
-<p>Running <code>GRANT</code> in a pinned session returned error 1044, because the member-side user <code>dbcgadmin</code> has no right to grant privileges. I granted the application user's privileges by connecting to the member directly.</p>
+<p>Running <code>GRANT</code> in a pinned session returned error 1044, because the member-side user <code>dbcgadmin</code> has no right to grant privileges. I granted the application user's privileges by connecting to the member directly. For the router user, <code>USAGE</code> alone was enough.</p>
 </div></details>
 <details class="more"><summary><span>Commands and output: writing mappings, routed statements, EXPLAIN</span></summary><div class="more-body prose">
 <div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>-- In a pinned session, create the database and table on member 1 (tenant_b on member 2 the same way)
@@ -1233,8 +1267,8 @@ ERROR 1235 (42000): This operation is not supported in query routing mode. Use t
 <figure class="fig"><div class="canvas wide"><img src="amazon-aurora-mysql-database-cluster-groups-assets/fig02-data-movement-en.png" alt="Phases of the data movement and the window of failed writes. The job ran through preparation for 4 min 1 s, precheck for 1 s, data copy for 43 s, change replication for 5 s, cutover for about 0.5 s and source cleanup for 4.6 s. Writes to the moving database failed only in the cutover phase, 3 writes over 0.4 s, and after that the same session was routed to member 3. All 3,542 writes to a database on another member succeeded." width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Time per phase of a data movement with automatic cutover and the result of a write probe at 100 ms intervals. Segment lengths are not to scale</figcaption></figure>
 <p>The cutover gave the same result in both moves. Three writes of the write probe were refused with error 63927, and the documentation says to run the statement again after this error. The connection stayed open, and from the next statement the same session ran on the new member. Every write that had been acknowledged was on the target member, and no write to <code>tenant_b</code> on another member failed.</p>
 <p>A job started with <code>MANUAL_CUTOVER = 1</code> waited in the change replication phase and finished about 2 seconds after I ran <code>ALTER DBCLUSTERGROUP CUTOVER JOB</code>. This mode is for switching at a time of low traffic. Starting another move during the wait was refused with error 1221. A group runs one move at a time.</p>
-<p>The first attempt failed at the precheck. The cause was a grant made on the database name without escaping its underscore. The <code>EXPLAIN</code> dry run before the move did not report this problem, and the error came 6 min 50 s after the start.</p>
-<p>Most of the time went to the preparation phase. The data copy took 40-odd seconds in both moves, but preparation took 4 to 6 minutes, so plan for this time even when you move a small tenant.</p>
+<p>The first attempt failed at the precheck 6 min 50 s after the start, because of a grant made on the database name without escaping its underscore.</p>
+<p>The data copy took 40-odd seconds in both moves, but the preparation phase took 4 to 6 minutes, so plan for this time even when you move a small tenant.</p>
 <details class="more"><summary><span>Commands and output: dry run, starting a move, reading the progress</span></summary><div class="more-body prose">
 <p>I ran these as the admin user at the routing endpoint. The same statement as the router user <code>app</code> returns error 1227, which says the <code>DBCLUSTERGROUP_MOVE_ADMIN</code> privilege is needed. Job IDs are masked.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>mysql&gt; EXPLAIN ALTER DBCLUSTERGROUP MOVE COLLOCATION cg_tenant_a FROM `dbcg-lab-m1` TO `dbcg-lab-m3`
@@ -1312,7 +1346,7 @@ errors: PRESERVE_GRANTS_FOR includes the following users or roles whose only gra
 -- On the source member (master user): grant on the escaped name first, then revoke the old grant
 GRANT SELECT, INSERT, UPDATE, DELETE ON `tenant\_a`.* TO 'app'@'%';
 REVOKE SELECT, INSERT, UPDATE, DELETE ON `tenant_a`.* FROM 'app'@'%';</code></pre></div>
-<p>The failed job recorded all 15 precheck items as passed, then went to the error state and finished its cleanup on its own. The probes that were running while I changed the grants had no errors.</p>
+<p>The failed job recorded all 15 precheck items as passed, then went to the error state and finished its cleanup on its own. The probes that were running while I changed the grants had no errors. The <code>EXPLAIN</code> dry run before the move did not report this problem.</p>
 </div></details>
 <details class="more"><summary><span>Commands and output: manual cutover, the refused second move, the errors the mysql client received</span></summary><div class="more-body prose">
 <div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>mysql&gt; ALTER DBCLUSTERGROUP MOVE COLLOCATION cg_tenant_a FROM `dbcg-lab-m3` TO `dbcg-lab-m1`
@@ -1384,7 +1418,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON `tenant\_a`.* TO `app`@`%`</code></pre><
 </tbody>
 </table></div>
 <p class="cap"><b>Table 6.</b> Interval without a successful write in a writer failover. Probe at 100 ms intervals, 3 failovers</p>
-<p>The direct connection was dropped, got <code>Connection refused</code> for a while, and then reached the new writer. The connection through the routing endpoint reconnected at once but got error 1429 on every statement. The message was <code>Member cluster is currently unavailable: no healthy endpoint</code>, and writes succeeded only after the routing layer found the new writer.</p>
+<p>The direct connection was dropped, got <code>Connection refused</code> for a while, and then reached the new writer. The connection through the routing endpoint reconnected at once but got error 1429 on every statement until the routing layer found the new writer.</p>
 <p>A failover affects only the tenants of that member, but the retry time for those tenants has to be set longer than for a direct connection. Writes sent to a tenant on another member at the same time did not fail in any of the three runs.</p>
 <details class="more"><summary><span>Commands and errors per run: writer failover</span></summary><div class="more-body prose">
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Add a reader to member 2 (the failover target)
@@ -1405,13 +1439,14 @@ aws rds failover-db-cluster --db-cluster-identifier dbcg-lab-m2</code></pre></di
 </tbody>
 </table></div>
 <p class="cap">Error numbers and counts per failover run. Error numbers are the values PyMySQL reported</p>
-<p>2013 is a lost connection and 2003 is <code>Connection refused</code>. The message of 1105 was <code>Unknown error</code>. By RDS events, the failover itself finished in 9 to 15 seconds. The two runs where the new writer was in AZ a took about 9 seconds and the one run to AZ d took about 1 second, but three runs were not enough to tell whether the direction made the difference.</p>
+<p>2013 is a lost connection and 2003 is <code>Connection refused</code>. The message of 1105 was <code>Unknown error</code>, and that of 1429 was <code>Member cluster is currently unavailable: no healthy endpoint</code>.</p>
+<p>By RDS events, the failover itself finished in 9 to 15 seconds. The two runs where the new writer was in AZ a took about 9 seconds and the one run to AZ d took about 1 second, but three runs were not enough to tell whether the direction made the difference.</p>
 <p>I ran two more failovers between the three in this table, but I reused the probe labels and duplicate-key errors got mixed in, so I left them out. After a failover, <code>@@aurora_server_id</code> read in a session pinned to member 2 was the new writer.</p>
 </div></details>
 <h3>Group point-in-time restore</h3>
-<p>A restore from the group's automated backup to one given time creates a new group and its member clusters together. I compared probe rows that had been written to two members every 100 ms until just before the restore time: the two restored members held rows only up to that time, and the row counts matched the same range on the source.</p>
-<p>The restored group does not accept connections right away. The restored member clusters had no instances and their security group was the VPC's default security group, so I changed the security group and added a writer instance. From the restore call, the member clusters were ready after 4 min 50 s and the routing endpoint after about 19 minutes.</p>
-<p>Because I asked for routing in the restore call, the data mappings, the scaleout table and the router users were restored as well. The member aliases kept the names they had on the source and pointed to the restored clusters, so the same queries ran unchanged once I connected to the address of the new routing endpoint.</p>
+<p>A restore from the group's automated backup to one given time creates a new group and its member clusters together. I compared probe rows that had been written to two members every 100 ms until just before the restore time: the two restored members held rows only up to that time, and the row counts matched the same range on the source. According to the announcement post, the group turns on time-based concurrency control on its members and uses this shared time reference to line up backup and restore points.</p>
+<p>The restored group does not accept connections right away. The restored member clusters had no instances and their security group was the VPC's default security group, so I changed the security group and added a writer instance. From the restore call, the routing endpoint was ready after about 19 minutes.</p>
+<p>Because I asked for routing in the restore call, the data mappings, the scaleout table and the router users were restored as well. Once I connected to the address of the new routing endpoint, the same queries ran unchanged.</p>
 <details class="more"><summary><span>Commands and output: group point-in-time restore and the checks after it</span></summary><div class="more-body prose">
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># The restorable time range and the members a restore to that time creates
 aws rds describe-db-cluster-group-automated-backups --db-cluster-group-identifier dbcg-lab-group
@@ -1468,8 +1503,10 @@ SELECT * FROM dbclustergroup_sys.member_cluster_mappings;
 
 SELECT user, host FROM mysql.user;
 ERROR 1235 (42000): Querying 'mysql.user' is not supported</code></pre></div>
+<p>The member aliases keep the names they had on the source and point to the restored clusters. So the same queries were passed to the restored members without any change to the mappings.</p>
 <p>The restored group had the 4 data mapping rows, the scaleout table and its routing function, and the history of 3 data movement jobs. Reads and writes as a router user and queries on the scaleout table all worked. The routing endpoint does not allow a query on <code>mysql.user</code>, so I checked the users with <code>SHOW GRANTS</code>.</p>
 <p>The restored member clusters had the same parameter group, capacity range, storage type and encryption setting as the source, and they used the subnet group I gave in the restore call. They had no master password managed by Secrets Manager and no group upgrade order, and I logged in as the master user with the source's password as of the restore time. I did not run a restore without a routing request or a restore to a time when a move was in progress. I deleted the restored group after the checks.</p>
+<p>According to the documentation, a group restore also preserves the commit order across members. If a commit on one member was acknowledged before a commit on another member, a restored copy that holds the second change also holds the first, and restoring the members one by one to the same time does not give this guarantee. The probes in this test wrote to each member separately, so I did not check the commit order across members.</p>
 </div></details>
 </div></section>
 
@@ -1488,12 +1525,38 @@ ERROR 1235 (42000): Querying 'mysql.user' is not supported</code></pre></div>
 <p class="cap"><b>Table 7.</b> Use cases checked in this test and their conditions</p>
 <p>It does not fit a service that needs joins and aggregates across shards or distributed transactions. On a path where 1 ms of latency matters, measure the time the routing layer adds first. The preview runs only on new clusters of a dedicated version and has no upgrade path to the generally available version, so it does not fit grouping clusters that are already in production either.</p>
 <p>During the preview there is no additional charge for the group, routing or data movement. You pay the Aurora charges of the member clusters and the charges for the interface VPC endpoints that the routing endpoint creates, and in this setup the endpoint charge was 0.084 USD per hour at Tokyo Region prices.</p>
-<p>The only result that differed from the documentation was the error number for a connection without TLS. I did not check group-level upgrades, routing functions other than <code>MOD</code>, or the failure of an AZ that holds the routing endpoint.</p>
+<p>The only result that differed from the documentation was the error number for a connection without TLS. Of what the announcement post describes, enrollment that keeps the instances differed from my test result, and connection pooling in the router differed from what the documentation says for Aurora MySQL. I did not check group-level upgrades, routing functions other than <code>MOD</code>, or the failure of an AZ that holds the routing endpoint.</p>
 <details class="more"><summary><span>Differences from the documentation, items not checked, cost calculation</span></summary><div class="more-body prose">
 <ul>
 <li>Difference from the documentation: a connection without TLS returned client error 2061 instead of the documented error 3159. The authentication plugin of the mysql 8.4 client failed first, and other clients may behave differently.</li><li>Not in the documentation: the <code>move_info</code> table refused <code>ORDER BY</code>, and the <code>EXPLAIN</code> dry run of a move did not report the name pattern problem in the grants. The security group of the restored member clusters was the VPC's default security group.</li><li>Not checked: I could not run group-level upgrades or the upgrade order because the preview version has no upgrade target. I also did not check the <code>HASH</code>, <code>PREFIX</code> and <code>COLUMN</code> routing functions, cancelling a move in progress, the errors an open transaction gets at the cutover, the failure of an AZ that holds the routing endpoint, or provisioned instance classes.</li><li>Limits of the measurement: the probe interval is 100 ms, so a shorter failure window cannot be told apart. Latency and failover time were measured on Aurora Serverless v2 at 0.5 ACU with almost no load.</li>
 </ul>
 <p>I calculated the cost with the Tokyo Region prices published in the AWS Price List API on 2026-12-15. An interface VPC endpoint costs 0.014 USD per hour per AZ, and the routing endpoint created 2 endpoints in 3 AZs, so 0.014 × 6 = 0.084 USD. Aurora Serverless v2 costs 0.20 USD per ACU-hour in the I/O-Optimized configuration.</p>
+</div></details>
+<details class="more"><summary><span>Features described in the announcement post and the scope checked in this post</span></summary><div class="more-body prose">
+<p>The announcement post on the AWS Database Blog was published on December 17, 2026 (US time). I compared its description, feature by feature, with the test results of this post and with the documentation as checked on December 19, 2026.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Feature</th><th>What the announcement post says</th><th>What this post checked</th></tr>
+</thead>
+<tbody>
+<tr><td>Enrolling an existing cluster</td><td>Enrolled with its endpoints, instances, parameter groups, maintenance window and automated backups kept</td><td>Test: only an 8.4.900 cluster with no instances could be added. Documentation: in the preview, delete the instances and then add the cluster</td></tr>
+<tr><td>Setting changed on enrollment</td><td>One change, turning on time-based concurrency control; a shared time reference used for backup and restore</td><td>Test: after a group point-in-time restore, two members held rows up to the same time. The setting itself was not checked</td></tr>
+<tr><td>Upgrades</td><td>Up to 10 waves; waves run one after another, clusters in the same wave run at the same time, and a failed pre-upgrade check stops the upgrade</td><td>Test: waves were assigned. Not run, because 8.4.900 has no target version to upgrade to</td></tr>
+<tr><td>Monitoring</td><td>Per-member metrics, alarms and logs are kept; a combined view of the group and router metrics are added</td><td>Test: four CloudWatch log groups per group. Metrics were not checked</td></tr>
+<tr><td>Connection handling in the router</td><td>Pools and multiplexes many client connections onto far fewer database connections</td><td>Not tested. Documentation: for Aurora MySQL, a member session is not shared between client connections</td></tr>
+<tr><td>Session modes</td><td>Query routing, session pinning, and passthrough for Aurora PostgreSQL</td><td>Test: query routing and session pinning</td></tr>
+<tr><td>Routing methods</td><td>Schema-based, and function-based (hash, modulo, array, column)</td><td>Test: database-level mappings and a scaleout table with the <code>MOD</code> function. The functions in the documentation are <code>MOD</code>, <code>HASH</code>, <code>PREFIX</code> and <code>COLUMN</code></td></tr>
+<tr><td>Data mover</td><td>Copy, replication of changes, then cutover; automatic cutover or cutover after approval; cancel</td><td>Test: automatic and manual cutover. Cancel was not run</td></tr>
+<tr><td>Security</td><td>Each member keeps its KMS key; TLS between clients and the router; mutual TLS between the router and members; the original client user is passed on</td><td>Test: a connection without TLS was refused, and the member user with the same name decided the privileges</td></tr>
+<tr><td>Pricing</td><td>No additional charge for the group, router and data mover during the preview; standard rates for member clusters and private VPC links</td><td>Test: the routing endpoint created two interface VPC endpoints</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Features described in the announcement post and what this post checked. Tests ran on Aurora MySQL 8.4.900 in the Tokyo Region</p>
+<p>The announcement post says that the router pools and multiplexes many client connections onto far fewer database connections. According to the documentation for Aurora MySQL, the routing layer does not share a member session between client connections. A client connection holds one session on each member it has sent a statement to for as long as the connection is open, and that session counts toward the member's <code>max_connections</code>. The documentation tells you to size connection pools against the connection limit of each member, and I did not test this behavior.</p>
+<p>The documentation is more specific about enrolling an existing cluster. In the preview, you delete the cluster's instances, add the cluster to the group and create the instances again, and a cluster on an earlier Aurora MySQL 8.4 version is added by restoring its snapshot onto 8.4.900. A snapshot of an earlier major version, such as Aurora MySQL version 3, cannot be restored onto 8.4.900. I did not run the snapshot restore path.</p>
+<p>The documentation adds conditions for upgrades. A group upgrade runs in the group's maintenance window, there is no API to cancel it once it has started, and it does not pause between waves. The routing layer is not part of a group upgrade; AWS patches it on a separate schedule.</p>
+<p>For monitoring, I checked only the log groups. Each of the two groups with routing turned on had four log groups under <code>/aws/rds/cluster-group/group name</code> in CloudWatch Logs, named <code>audit</code>, <code>data-movement</code>, <code>error</code> and <code>slowquery</code>. They remained after the groups were deleted, so I deleted them separately. According to the documentation, the service sets no retention on these log groups.</p>
+<p>The preview scope in the announcement post matches the documentation. Aurora MySQL 8.4.900 is available in nine Regions: N. Virginia, Ohio, Oregon, Mumbai, Tokyo, Malaysia, Thailand, Ireland and Spain. Aurora PostgreSQL 19.0 is available in the Amazon RDS Database Preview Environment in the Ohio Region, and T instance classes are not supported in a group.</p>
 </div></details>
 <h3>The individual cluster as the unit of operations</h3>
 <p>After the clusters joined the group, I still ran most operational tasks on one member cluster at a time. So I recommend preparing monitoring and alarms, capacity planning and failure response for each cluster.</p>
@@ -1506,12 +1569,13 @@ ERROR 1235 (42000): Querying 'mysql.user' is not supported</code></pre></div>
 <tr><td>Capacity</td><td>Instance class and count, adding readers</td><td>Adding members, data movement between members</td></tr>
 <tr><td>Availability</td><td>Writer failover of each member</td><td>Passes statements to the new writer</td></tr>
 <tr><td>Backup</td><td>Backup and restore of one cluster</td><td>Backup and restore that bring every member to the same point in time</td></tr>
-<tr><td>Changes</td><td>Parameter groups, schema, users and privileges</td><td>Minor version upgrades in an order you set (waves)</td></tr>
+<tr><td>Changes</td><td>Parameter groups, schema, users and privileges</td><td>Minor version upgrades in an order you set, in up to 10 waves</td></tr>
+<tr><td>Monitoring</td><td>Per-cluster metrics, alarms and logs</td><td>Group metrics that combine the members' values, and metrics of the routing layer</td></tr>
 </tbody>
 </table></div>
-<p class="cap"><b>Table 8.</b> The roles of the individual cluster and of the group for each operational task. Connections to the reader endpoint, the restore of one cluster and version upgrades are taken from the documentation</p>
-<p>A member also runs on its own inside the group. Member 3, which had no mapping, was used only through its cluster endpoint until the data movement, and at the routing endpoint a pinned session passed its statements unchanged to one member. According to the documentation, routing and data movement are optional, so group backups and upgrades also work in a group without routing.</p>
-<p>Each of the six calls that removed a member from the group finished within 2 seconds. According to the documentation, however, only a cluster whose instances have been deleted can leave in the preview, and as the creation steps showed, a cluster on 8.4.900 cannot create instances outside a group. Running a cluster on its own after it leaves the group is something to check again at general availability.</p>
+<p class="cap"><b>Table 8.</b> The roles of the individual cluster and of the group for each operational task. Connections to the reader endpoint, the restore of one cluster, version upgrades and metrics are taken from the documentation</p>
+<p>A member also runs on its own inside the group. Member 3, which had no mapping, was used only through its cluster endpoint until the data movement, and at the routing endpoint a pinned session passed its statements unchanged to one member. According to the documentation, routing and data movement are optional, so group backups and upgrades also work in a group without routing. The announcement post also describes a staged adoption: put the clusters into a group first, and turn on the router and the data mover only for the applications that need them.</p>
+<p>Each of the six calls that removed a member from the group finished within 2 seconds. According to the documentation, however, only a cluster whose instances have been deleted can leave in the preview, and a cluster on 8.4.900 cannot create instances outside a group. Running a cluster on its own after it leaves the group is something to check again at general availability.</p>
 <details class="more"><summary><span>Commands and output: a member without a mapping, removing members from the group</span></summary><div class="more-body prose">
 <p>Before the data movement, member 3 was a member of the group but had no data mapping. I connected directly to its cluster endpoint to create the users, and this was its state right before the move started.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">sql</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>-- On member 3 (cluster endpoint, before the move)
@@ -1546,19 +1610,28 @@ GRANT USAGE ON *.* TO `app`@`%`</code></pre></div>
 <div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
 <tbody>
 <tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://aws.amazon.com/ko/about-aws/whats-new/2026/12/announcing-database-cluster-groups-amazon-aurora-mysql-preview/" target="_blank" rel="noopener">Announcing database cluster groups for Amazon Aurora MySQL (Preview)</a></td><td class="nowrap"><span class="l-ko">What's New</span><span class="l-en">What's New</span></td><td class="nowrap num">2026-12-18</td></tr>
-<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups.html" target="_blank" rel="noopener">Using database cluster groups for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
-<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-what-is.html" target="_blank" rel="noopener">Overview of database cluster groups for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
-<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-managing.html" target="_blank" rel="noopener">Managing a database cluster group for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
-<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-group-lifecycle.html" target="_blank" rel="noopener">Creating, modifying, and deleting a database cluster group for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
-<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-member-clusters.html" target="_blank" rel="noopener">Adding and removing member clusters</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
-<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-sessions.html" target="_blank" rel="noopener">Sessions, transactions, and session pinning</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
-<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-limitations.html" target="_blank" rel="noopener">Limitations and considerations for database cluster groups for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
-<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-choosing-routing.html" target="_blank" rel="noopener">Designing data placement</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
-<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-data-movement.html" target="_blank" rel="noopener">Moving data between member clusters</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
-<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-backups.html" target="_blank" rel="noopener">Backing up and restoring a database cluster group for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
-<tr id="src-12"><td class="num"><b>12</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-error-reference.html" target="_blank" rel="noopener">Error codes for database cluster groups for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
-<tr id="src-13"><td class="num"><b>13</b></td><td class="t"><a href="https://aws.amazon.com/ko/privatelink/pricing/" target="_blank" rel="noopener">AWS PrivateLink Pricing</a></td><td class="nowrap"><span class="l-ko">요금</span><span class="l-en">Pricing</span></td><td class="nowrap num">2026-12-18</td></tr>
-<tr id="src-14"><td class="num"><b>14</b></td><td class="t"><a href="https://aws.amazon.com/ko/rds/aurora/pricing/" target="_blank" rel="noopener">Amazon Aurora Pricing</a></td><td class="nowrap"><span class="l-ko">요금</span><span class="l-en">Pricing</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://aws.amazon.com/ko/blogs/database/database-cluster-groups-for-amazon-aurora-is-now-available-in-preview/" target="_blank" rel="noopener">Database cluster groups for Amazon Aurora is now available in preview</a></td><td class="nowrap"><span class="l-ko">AWS 블로그</span><span class="l-en">AWS blog</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://aws.amazon.com/ko/about-aws/whats-new/2026/12/database-cluster-groups-aurora-postgresql-preview/" target="_blank" rel="noopener">Announcing database cluster groups for Amazon Aurora PostgreSQL (Preview)</a></td><td class="nowrap"><span class="l-ko">What's New</span><span class="l-en">What's New</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups.html" target="_blank" rel="noopener">Using database cluster groups for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-what-is.html" target="_blank" rel="noopener">Overview of database cluster groups for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-managing.html" target="_blank" rel="noopener">Managing a database cluster group for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-group-lifecycle.html" target="_blank" rel="noopener">Creating, modifying, and deleting a database cluster group for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-member-clusters.html" target="_blank" rel="noopener">Adding and removing member clusters</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-sessions.html" target="_blank" rel="noopener">Sessions, transactions, and session pinning</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-router-users.html" target="_blank" rel="noopener">Router users and routing layer privileges</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-connection-management.html" target="_blank" rel="noopener">Managing connections</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-12"><td class="num"><b>12</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-network.html" target="_blank" rel="noopener">Network access</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-13"><td class="num"><b>13</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-tls.html" target="_blank" rel="noopener">Encryption in transit (TLS) and at rest</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-14"><td class="num"><b>14</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-limitations.html" target="_blank" rel="noopener">Limitations and considerations for database cluster groups for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-15"><td class="num"><b>15</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-choosing-routing.html" target="_blank" rel="noopener">Designing data placement</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-16"><td class="num"><b>16</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-data-movement.html" target="_blank" rel="noopener">Moving data between member clusters</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-17"><td class="num"><b>17</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-backups.html" target="_blank" rel="noopener">Backing up and restoring a database cluster group for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-18"><td class="num"><b>18</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-upgrades.html" target="_blank" rel="noopener">Upgrading a database cluster group for Aurora in waves</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-19"><td class="num"><b>19</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-metrics.html" target="_blank" rel="noopener">CloudWatch metrics for database cluster groups for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-20"><td class="num"><b>20</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-logging.html" target="_blank" rel="noopener">Logs for database cluster groups for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-19</td></tr>
+<tr id="src-21"><td class="num"><b>21</b></td><td class="t"><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/databaseclustergroups-error-reference.html" target="_blank" rel="noopener">Error codes for database cluster groups for Aurora</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-22"><td class="num"><b>22</b></td><td class="t"><a href="https://aws.amazon.com/ko/privatelink/pricing/" target="_blank" rel="noopener">AWS PrivateLink Pricing</a></td><td class="nowrap"><span class="l-ko">요금</span><span class="l-en">Pricing</span></td><td class="nowrap num">2026-12-18</td></tr>
+<tr id="src-23"><td class="num"><b>23</b></td><td class="t"><a href="https://aws.amazon.com/ko/rds/aurora/pricing/" target="_blank" rel="noopener">Amazon Aurora Pricing</a></td><td class="nowrap"><span class="l-ko">요금</span><span class="l-en">Pricing</span></td><td class="nowrap num">2026-12-18</td></tr>
 </tbody></table></div>
 </div></section>
 <footer class="foot">
@@ -1566,7 +1639,9 @@ GRANT USAGE ON *.* TO `app`@`%`</code></pre></div>
 <ul>
 <li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
 </ul>
-<p><span class="l-ko">이 글의 수치는 2026년 12월 18일(한국 시간)에 도쿄 리전(ap-northeast-1)의 한 계정에서 직접 테스트한 결과입니다. 멤버 클러스터 3개는 Aurora MySQL 8.4.900(프리뷰 전용 버전)과 Aurora Serverless v2 0.5~8 ACU로 구성했습니다. 클라이언트는 다른 가용 영역의 Amazon EKS Pod에서 실행한 mysql 8.4 클라이언트와 PyMySQL입니다. 프리뷰 기능이므로 동작, 오류 번호, 제약은 정식 출시 때 달라질 수 있습니다. 프로브 간격이 100 ms여서 그보다 짧은 구간은 구분하지 못했고 라우터 호스트의 위치와 보안 그룹 경로를 설명한 부분은 관측한 값에서 추정한 내용입니다. AWS의 설명은 같은 날 확인한 What's New 게시물과 Aurora User Guide를 기준으로 합니다.</span><span class="l-en">The figures in this post come from my own tests in one account in the Tokyo Region (ap-northeast-1) on December 18, 2026 (Korea time). The three member clusters ran Aurora MySQL 8.4.900 (a preview-only version) on Aurora Serverless v2 with 0.5 to 8 ACU. The clients were the mysql 8.4 client and PyMySQL in an Amazon EKS Pod in another Availability Zone. This is a preview feature, so its behavior, error numbers and limits can change by general availability. The probe interval was 100 ms, so shorter intervals could not be told apart, and what the post says about where a router host runs and about the security group path is inferred from the observed values. What AWS says is taken from the What's New post and the Aurora User Guide as checked the same day.</span></p>
+<p><span class="l-ko">이 글의 수치는 2026년 12월 18일(한국 시간)에 도쿄 리전(ap-northeast-1)의 한 계정에서 직접 테스트한 결과입니다. 멤버 클러스터 3개는 Aurora MySQL 8.4.900(프리뷰 전용 버전)과 Aurora Serverless v2 0.5~8 ACU로 구성했습니다. 클라이언트는 다른 가용 영역의 Amazon EKS Pod에서 실행한 mysql 8.4 클라이언트와 PyMySQL입니다.</span><span class="l-en">The figures in this post come from my own tests in one account in the Tokyo Region (ap-northeast-1) on December 18, 2026 (Korea time). The three member clusters ran Aurora MySQL 8.4.900 (a preview-only version) on Aurora Serverless v2 with 0.5 to 8 ACU. The clients were the mysql 8.4 client and PyMySQL in an Amazon EKS Pod in another Availability Zone.</span></p>
+<p><span class="l-ko">프리뷰 기능이므로 동작, 오류 번호, 제약은 정식 출시 때 달라질 수 있습니다. 프로브 간격이 100 ms여서 그보다 짧은 구간은 구분하지 못했고 라우터 호스트의 위치와 보안 그룹 경로를 설명한 부분은 관측한 값에서 추정한 내용입니다. AWS의 설명은 같은 날 확인한 What's New 게시물과 Aurora User Guide를 기준으로 합니다.</span><span class="l-en">This is a preview feature, so its behavior, error numbers and limits can change by general availability. The probe interval was 100 ms, so shorter intervals could not be told apart, and what the post says about where a router host runs and about the security group path is inferred from the observed values. What AWS says is taken from the What's New post and the Aurora User Guide as checked the same day.</span></p>
+<p><span class="l-ko">2026년 12월 19일에 AWS Database Blog의 발표 글(2026년 12월 17일 게시)과 대조한 내용을 더했고 Aurora User Guide도 같은 날 다시 확인했습니다. 새로 실행한 테스트는 없습니다. 발표 글이나 문서에서 가져온 내용은 문장마다 출처를 밝혔고 로그 그룹을 확인한 내용은 12월 18일 테스트의 정리 기록에서 가져왔습니다.</span><span class="l-en">On December 19, 2026 I added a comparison with the announcement post on the AWS Database Blog (published December 17, 2026) and read the Aurora User Guide again the same day. No new tests were run. Each statement taken from the announcement post or the documentation names its source, and the log group observation comes from the cleanup records of the December 18 test.</span></p>
 </footer>
 
 </div>
