@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Claude Code의 Code Mode 기능 기반의 토큰 절감</title>
-<meta name="description" content="Claude Code v2.1.325에서 Code Mode를 끈 세션과 켠 세션을 Sonnet 5.5로 54회 비교했습니다. 기본 도구 작업은 총 토큰이 42%, 비용이 13% 줄었고 MCP 도구 작업은 총 토큰이 19% 늘었습니다. 활성화 방법, Amazon Bedrock과 OpenTelemetry 제약, 측정 방법도 정리했습니다.">
+<meta name="description" content="Code Mode는 Claude가 JavaScript를 작성해 여러 도구 호출을 코드 하나로 묶어 실행하는 Claude Code의 실험 기능입니다. Code Mode를 끈 세션과 켠 세션을 직접 비교해 보니 기본 도구 작업은 총 토큰이 42% 줄었고 MCP 도구 작업은 오히려 늘었습니다. 활성화 방법, Amazon Bedrock과 OpenTelemetry 제약, 측정 방법도 정리했습니다.">
 <link rel="canonical" href="https://whchoi98.github.io/docs/techblog/aiml/claude-code-code-mode-token-measurement/">
 <script>
 /* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
@@ -27,7 +27,6 @@
   --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
   --accent:#1d5bb8;
   --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
-  --good-bg:#e4f2ea; --warn-bg:#f7eedb; --bad-bg:#f8e5e3;
   --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
   --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
   --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
@@ -38,7 +37,6 @@
     --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
     --accent:#86abff;
     --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
-    --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
     color-scheme:dark;
   }
 }
@@ -46,7 +44,6 @@
   --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
   --accent:#86abff;
   --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
-  --good-bg:#15291e; --warn-bg:#2c2413; --bad-bg:#2f1b19;
   color-scheme:dark;
 }
 
@@ -109,17 +106,19 @@ h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;m
 code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
 pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
 pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
-/* 코드 스니펫: 언어 이름과 복사 버튼이 있는 상자 */
-.snippet{border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden;min-width:0}
-.snippet-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px 6px 14px;background:var(--soft);border-bottom:1px solid var(--line)}
-.snippet-bar .lang{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
-.snippet pre{margin:0;border:0;border-radius:0;background:transparent}
-button.copy{font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);cursor:pointer}
-button.copy:hover{border-color:var(--accent);color:var(--accent)}
+/* 코드 스니펫: 맥 터미널 창 모양의 상자. 제목 줄에 창 버튼 셋, 언어 이름, 복사 버튼이 있고 두 테마에서 같은 어두운 창이다 */
+.snippet{border:1px solid #404754;border-radius:10px;background:#181d25;color:#edf1f7;overflow:hidden;min-width:0;color-scheme:dark}
+.snippet-bar{display:flex;align-items:center;gap:12px;min-height:40px;padding:6px 10px 6px 14px;background:linear-gradient(#343b46,#292f39);border-bottom:1px solid #141922}
+.snippet-bar::before{content:"";flex:0 0 auto;width:11px;height:11px;margin-right:36px;border-radius:50%;background:#ff5f57;box-shadow:18px 0 0 #febc2e,36px 0 0 #28c840}
+.snippet-bar .lang{flex:1 1 auto;min-width:0;font-family:var(--f-mono);font-size:12px;color:#aab7c8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent;color:inherit}
+button.copy{flex:0 0 auto;font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid #8d99a8;border-radius:6px;background:transparent;color:#e5e9ef;cursor:pointer}
+button.copy:hover{background:#414d5c;border-color:#e5e9ef}
+button.copy:focus-visible{outline:2px solid #e5e9ef;outline-offset:2px}
 button.copy .ok{display:none}
 button.copy.done .ok{display:inline}
 button.copy.done .i{display:none}
-button.copy.done{border-color:var(--good);color:var(--good)}
+button.copy.done{border-color:#7fd6a1;color:#7fd6a1}
 /* 접는 상자: 명령, 로그, 전체 결과처럼 따라 하거나 검증하려는 독자가 펼쳐 보는 내용 */
 details.more{border:1px solid var(--line);border-radius:10px;background:var(--surface);min-width:0}
 details.more>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;font-size:13.5px;font-weight:700;color:var(--ink);cursor:pointer;list-style:none;border-radius:10px}
@@ -162,11 +161,11 @@ figure.fig figcaption b{color:var(--ink);font-weight:700}
 /* 참고 자료 표 */
 .src-t td.t{min-width:240px}
 .src-t .meta{font-size:12.5px;color:var(--muted)}
-.pill{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;white-space:nowrap;line-height:1.6}
-.pill.good{background:var(--good-bg);color:var(--good)}
-.pill.warn{background:var(--warn-bg);color:var(--warn)}
-.pill.bad{background:var(--bad-bg);color:var(--bad)}
-.pill.info{background:var(--soft);color:var(--muted)}
+.pill{font-weight:700;white-space:nowrap}
+.pill.good{color:var(--good)}
+.pill.warn{color:var(--warn)}
+.pill.bad{color:var(--bad)}
+.pill.info{color:var(--muted)}
 
 /* 끝: 글쓴이와 고지 */
 .foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
@@ -200,6 +199,10 @@ html[data-lang="en"] .l-ko{display:none!important}
   nav.top,nav.toc,button.copy,details.more>summary::after{display:none}
   .wrap{max-width:none;padding:0;gap:36px}
   .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  .snippet{background:#ffffff;color:#15202b;border-color:#d9e0e7}
+  .snippet-bar{background:none;border-bottom-color:#d9e0e7}
+  .snippet-bar::before{display:none}
+  .snippet-bar .lang{color:#5a6774}
   details.more{break-inside:auto}
   .sec{break-inside:auto}
 }
@@ -215,81 +218,32 @@ html[data-lang="en"] .l-ko{display:none!important}
   </div>
 </nav>
 <header class="masthead">
-<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-11-16</span><span class="l-en">Published 2026-11-16</span></span><span>AIML</span><span><span class="l-ko">읽는 시간 7분</span><span class="l-en">7 min read</span></span><span class="wide basis"><span class="l-ko">직접 테스트: Claude Code v2.1.325와 Sonnet 5.5, 작업마다 모드별 3회 실행</span><span class="l-en">Tested first-hand: Claude Code v2.1.325 with Sonnet 5.5, 3 runs per task and mode</span></span><span class="wide notice"><span class="l-ko">이 글은 AWS의 공식 입장과 무관하며 개인이 테스트한 환경과 결과입니다.</span><span class="l-en">This post does not represent the official position of AWS. It reports the environment and the results of the author's own tests.</span></span></div>
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-11-16</span><span class="l-en">Published 2026-11-16</span></span><span>AIML</span><span><span class="l-ko">읽는 시간 10분</span><span class="l-en">10 min read</span></span><span class="wide basis"><span class="l-ko">직접 테스트: Claude Code v2.1.325와 Sonnet 5.5, 작업마다 모드별 3회 실행</span><span class="l-en">Tested first-hand: Claude Code v2.1.325 with Sonnet 5.5, 3 runs per task and mode</span></span><span class="wide notice"><span class="l-ko">이 글은 AWS의 공식 입장과 무관하며 개인이 테스트한 환경과 결과입니다.</span><span class="l-en">This post does not represent the official position of AWS. It reports the environment and the results of the author's own tests.</span></span></div>
 <h1><span class="l-ko">Claude Code의 Code Mode 기능 기반의 토큰 절감</span><span class="l-en">Token savings with the Code Mode feature in Claude Code</span></h1>
-<p class="thesis"><span class="l-ko">Claude Code의 Code Mode를 켜면 토큰과 비용의 절감 효과를 실제 테스트 해 보았습니다. 실제 사용 중인 환경에서 적용해 보면 API 요청에 실리는 도구가 16개에서 3개로 줄어 기본 도구 작업에서는 총 토큰이 42%, 비용이 13% 줄었습니다. 하지만 MCP 도구 작업에서는 도구를 찾는 왕복이 더해져 총 토큰이 19% 늘었습니다. 현재 이 기능은 Anthropic API에 직접 연결한 대화형 터미널 세션에서만 동작합니다. 지원 모델은 Claude Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2이고 이 글의 측정에는 Sonnet 5.5를 사용했습니다.</span><span class="l-en">I turned on Code Mode in Claude Code and tested how much it saves in tokens and cost. Applied in an environment in actual use, the tools in each API request went from 16 to 3, so tasks on built-in tools used 42% fewer total tokens and cost 13% less. However, tasks on MCP tools needed extra round trips to find the tools and used 19% more total tokens. This feature currently runs only in an interactive terminal session connected directly to the Anthropic API. It supports Claude Opus 5.5, Sonnet 5.5, Haiku 5.5, and Fable 5.2, and the measurements in this post used Sonnet 5.5.</span></p>
+<p class="thesis"><span class="l-ko">Code Mode는 Claude가 도구를 하나씩 호출하는 대신 JavaScript를 작성해 여러 도구 호출을 코드 하나로 묶어 실행하는 Claude Code의 실험 기능입니다. 모델과 주고받는 왕복과 요청마다 실리는 도구 정의를 줄이려는 기능이므로 활성화하기 전에 내 작업에서 토큰과 비용이 실제로 줄어드는지를 알아야 합니다.
+<br><br>
+같은 작업을 Code Mode를 끈 세션과 켠 세션에서 직접 테스트해 보니 결과는 작업이 사용하는 도구에 따라 달랐습니다. Claude Code에 내장된 기본 도구만 사용하는 작업에서는 총 토큰이 42% 줄었습니다. 하지만 MCP 서버로 연결한 외부 도구(MCP 도구)를 사용하는 작업에서는 도구를 찾는 왕복이 더해져 총 토큰이 19% 늘었습니다.
+<br><br>
+기본 도구 위주로 작업한다면 활성화해 볼 만합니다. MCP 도구를 한두 번 호출하는 짧은 조회가 많다면 비활성화하는 것을 권고합니다. 현재 이 기능은 Anthropic API에 직접 연결한 대화형 터미널 세션에서만 동작합니다.</span><span class="l-en">Code Mode is an experimental feature of Claude Code in which Claude, in place of calling tools one at a time, writes JavaScript that packs several tool calls into one piece of code and runs it. It aims to cut the round trips to the model and the tool definitions carried by each request, so before enabling it you need to know whether tokens and cost really fall for your own work.
+<br><br>
+I tested the same tasks in sessions with Code Mode off and on, and the result depended on which tools the task used. On tasks that use only the tools built into Claude Code, total tokens fell 42%. However, on tasks that use external tools connected through an MCP server (MCP tools), the round trips spent finding the tools added up to 19% more total tokens.
+<br><br>
+If your work is mostly built-in tools, it is worth enabling. If you mostly do short lookups that call an MCP tool once or twice, I recommend leaving it disabled. This feature currently runs only in an interactive terminal session connected directly to the Anthropic API.</span></p>
 <div class="tags"><span>#Claude Code</span><span>#Code Mode</span><span>#MCP</span><span>#Prompt Caching</span><span>#Token Economics</span></div>
-<ul class="facts"><li><span class="l-ko"><b>도구 정의</b>: API 요청의 도구가 16개에서 3개로 줄고 첫 요청의 입력도 함께 줄었습니다.</span><span class="l-en"><b>Tool definitions</b>: the tools in an API request went from 16 to 3, and the first request's input shrank with them.</span></li><li><span class="l-ko"><b>기본 도구 작업 5종</b>: 총 토큰이 42% 줄었고 비용은 13% 줄었습니다.</span><span class="l-en"><b>Five tasks on built-in tools</b>: total tokens fell 42% and cost fell 13%.</span></li><li><span class="l-ko"><b>MCP 도구 작업 3종</b>: 도구를 찾는 왕복이 더해져 총 토큰이 19% 늘었고 비용은 5% 늘었습니다.</span><span class="l-en"><b>Three tasks on MCP tools</b>: the round trips spent finding the tools added 19% to total tokens and 5% to cost.</span></li><li><span class="l-ko"><b>제약</b>: Amazon Bedrock, <code>claude -p</code>, OpenTelemetry 내보내기와는 함께 사용할 수 없습니다.</span><span class="l-en"><b>Limits</b>: it cannot be used with Amazon Bedrock, <code>claude -p</code>, or OpenTelemetry export.</span></li></ul>
+<ul class="facts"><li><span class="l-ko"><b>절감이 나온 곳</b>: Code Mode를 끈 세션도 셸 한 줄과 병렬 호출로 이미 왕복을 줄이고 있어 절감의 대부분은 요청마다 실리는 도구 정의가 줄어든 데서 나왔습니다.</span><span class="l-en"><b>Where the saving came from</b>: a session with Code Mode off already cuts round trips with one shell line and with parallel calls, so most of the saving came from the smaller tool definitions carried by each request.</span></li><li><span class="l-ko"><b>토큰보다 작은 비용 절감</b>: 줄어든 토큰의 대부분이 단가가 낮은 캐시 읽기 토큰이어서 기본 도구 작업의 비용은 13% 줄었습니다.</span><span class="l-en"><b>A cost saving smaller than the token saving</b>: most of the tokens saved were cache read tokens, which are priced low, so cost on the tasks on built-in tools fell 13%.</span></li><li><span class="l-ko"><b>MCP 도구의 호출 횟수</b>: 호출이 가장 많은 작업은 출력 토큰이 줄어 비용이 24% 내려갔고 호출이 가장 적은 작업은 탐색 비용만 남아 총 토큰이 79% 늘었습니다.</span><span class="l-en"><b>How many times MCP tools are called</b>: on the task with the most calls, fewer output tokens brought cost down 24%, and on the task with the fewest calls only the discovery cost was left and total tokens rose 79%.</span></li><li><span class="l-ko"><b>권한 규칙과 훅</b>: default 모드에서는 스크립트 안의 도구 호출 하나하나에 차단 규칙과 PreToolUse 훅이 그대로 적용됐습니다.</span><span class="l-en"><b>Permission rules and hooks</b>: in default mode the deny rule and the PreToolUse hook applied to each tool call inside the script as usual.</span></li><li><span class="l-ko"><b>제약</b>: Amazon Bedrock, <code>claude -p</code>, OpenTelemetry 내보내기와는 함께 사용할 수 없습니다.</span><span class="l-en"><b>Limits</b>: it cannot be used with Amazon Bedrock, <code>claude -p</code>, or OpenTelemetry export.</span></li></ul>
 </header>
 <nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">들어가며</a><a href="#ko-s2">1. Code Mode가 바꾸는 것</a><a href="#ko-s3">2. 기본 도구 작업의 결과</a><a href="#ko-s4">3. MCP 도구 작업의 결과</a><a href="#ko-s5">4. 권한 규칙과 훅</a><a href="#ko-s6">5. 활성화 방법과 시작 조건</a><a href="#ko-s7">6. 활성화 기준</a><a href="#sources">참고 자료</a></nav>
 <nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">Introduction</a><a href="#en-s2">1. What Code Mode changes</a><a href="#en-s3">2. Results for tasks on built-in tools</a><a href="#en-s4">3. Results for tasks on MCP tools</a><a href="#en-s5">4. Permission rules and hooks</a><a href="#en-s6">5. Enabling it, and what it needs</a><a href="#en-s7">6. When to enable it</a><a href="#sources">References</a></nav>
 <div class="col l-ko" lang="ko">
 <section class="sec" id="ko-s1"><header class="sec-head"><h2>들어가며</h2></header><div class="prose">
-<p>Claude Code v2.1.323에 Code Mode가 추가됐습니다. npm 게시일은 2026년 11월 12일입니다. <a href="https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>는 이 기능을 Claude가 JavaScript를 작성해 도구를 호출하는 실험적 옵트인 기능으로 소개합니다.</p>
-<p>이 방식으로 줄이려는 것은 왕복(round trip)과 도구 정의(tool definitions)입니다. 여러 도구 호출을 코드 하나로 묶으면 모델과 주고받는 왕복이 줄고 요청마다 실리는 도구 정의도 줄어듭니다. 필자는 이 효과가 얼마나 되는지 확인하려고 같은 작업을 Code Mode를 끈 세션과 켠 세션에서 실행해 토큰, 비용, 왕복 횟수를 비교했습니다. 버전은 v2.1.325, 모델은 Sonnet 5.5이고 측정은 54회입니다.</p>
+<p>Claude Code v2.1.323에 Code Mode가 추가됐습니다. <a href="https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>는 이 기능을 Claude가 JavaScript를 작성해 도구를 호출하는 실험적 옵트인 기능으로 소개합니다.</p>
+<p>이 방식으로 줄이려는 것은 왕복(round trip)과 도구 정의(tool definitions)입니다. 왕복은 모델에 요청을 보내고 응답을 받는 한 번을 말하고 도구 정의는 모델이 사용할 도구의 이름과 사용법을 적은 설명으로 요청마다 함께 실립니다. 여러 도구 호출을 코드 하나로 묶으면 모델과 주고받는 왕복이 줄고 요청마다 실리는 도구 정의도 줄어듭니다.</p>
+<p>직접 테스트한 결과는 이 기대와 달랐습니다. 토큰이 줄어든 것은 Bash, Read, Edit처럼 Claude Code에 내장된 기본 도구만 사용하는 작업이었고 MCP(Model Context Protocol) 서버로 연결한 외부 도구를 사용하는 작업에서는 총 토큰이 늘었습니다. 그래서 Code Mode를 활성화할지는 평소 작업이 어느 도구를 주로 사용하는지에 따라 달라집니다.</p>
+<p>필자는 Code Mode의 효과가 얼마나 되는지 확인하려고 같은 작업을 Code Mode를 끈 세션과 켠 세션에서 실행해 토큰, 비용, 왕복 횟수를 비교했습니다. 작업은 기본 도구 작업 다섯 가지와 MCP 도구 작업 세 가지이고 MCP 도구 작업은 한 세션에서 이어서 실행한 경우도 측정했습니다.</p>
+<p>토큰이 어디에서 줄고 어디에서 늘었는지와 비용이 토큰과 같은 비율로 달라졌는지를 작업별로 비교했습니다. 어떤 작업에서 활성화할 만한지도 그 결과로 정리했습니다.</p>
 <blockquote><p>Code Mode는 실험 기능이고 기본값은 비활성화 입니다. 공식 문서는 어느 릴리스에서든 바뀌거나 없어질 수 있다고 공지하고 있습니다. 이 글의 수치는 2026년 11월 15일에 v2.1.325에서 측정한 값입니다.</p></blockquote>
-</div></section>
-
-<section class="sec" id="ko-s2"><header class="sec-head"><h2>1. Code Mode가 바꾸는 것</h2><p class="lede">API 요청에 실리는 도구는 16개에서 3개로 줄지만 기존 도구는 REPL 도구 하나의 설명문 안으로 옮겨 갑니다.</p></header><div class="prose">
-<p><a href="https://code.claude.com/docs/en/code-mode" target="_blank" rel="noopener">공식 문서</a>에 따르면 Code Mode가 없을 때 Claude는 Bash, Read, Edit 같은 도구 호출을 직접 요청하고 결과를 하나씩 읽은 뒤 다음 행동을 정합니다. Code Mode에서는 Claude가 도구 호출을 담은 JavaScript를 작성하고 Claude Code가 그 코드를 세션 안에서 실행합니다. 코드 하나가 명령을 병렬로 실행하고 앞 호출의 결과를 다음 호출에 넘기며 Claude가 읽어야 할 부분만 돌려줍니다.</p>
-<details class="more"><summary><span>공식 문서의 예시 코드와 화면에서 코드를 보는 방법</span></summary><div class="more-body prose">
-<p>아래는 공식 문서의 예시입니다. 재시도 한도를 올려 달라는 요청에 Claude가 파일을 찾아 수정하고 테스트까지 실행하는 코드를 작성합니다. 마지막 줄이 수정한 파일의 경로와 테스트 출력을 Claude에게 돌려줍니다.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">javascript</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>const files = await $`rg -l "function retryPolicy" src`.text();
-const target = files.trim().split("\n")[0];
-await edit(target, "maxAttempts: 3", "maxAttempts: 5");
-({ edited: target, tests: $`npm test -- retryPolicy`.nothrow() });</code></pre></div>
-<p>대화 화면에는 코드 대신 수정 diff 같은 도구 호출이 표시됩니다. 코드를 보려면 <code>Ctrl+O</code>로 기록 보기(transcript viewer)를 열고 접혀 있는 Code 행을 펼칩니다.</p>
-</div></details>
-<h3>API 요청에서 달라지는 것</h3>
-<p>Claude Code는 세션 기록 파일에 API로 보낸 요청의 형태를 남깁니다. 같은 프로젝트에서 Code Mode를 끈 세션과 켠 세션의 기록을 비교했습니다.</p>
-<figure class="fig"><div class="canvas wide"><img src="claude-code-code-mode-token-measurement-assets/fig02-request.png" alt="Code Mode를 끈 세션은 요청마다 도구 정의 16개를 싣고 도구 호출 결과를 읽을 때마다 모델에 다시 요청합니다. 켠 세션은 도구 3개만 싣고 스크립트 하나가 여러 도구를 호출한 뒤 필요한 결과만 돌려주는 구조를 나란히 놓은 그림" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> Code Mode를 끈 세션과 켠 세션의 요청 구조</figcaption></figure>
-<div class="scroll"><table>
-<thead>
-<tr><th>항목</th><th>Code Mode 끔</th><th>Code Mode 켬</th></tr>
-</thead>
-<tbody>
-<tr><td>API 요청의 도구 수</td><td class="num">16개</td><td>3개 (<code>REPL</code>, <code>Poll</code>, <code>advisor</code>)</td></tr>
-<tr><td>도구 정의 크기</td><td class="num">74,886자</td><td>36,392자. 이 가운데 REPL 설명문이 32,392자</td></tr>
-<tr><td>첫 요청의 입력 토큰</td><td class="num">35.0k</td><td class="num">22.8k</td></tr>
-<tr><td><code>/context</code>의 System tools 추정치</td><td class="num">21.9k</td><td class="num">6.1k</td></tr>
-<tr><td>MCP 도구 9개를 연결했을 때</td><td>이름만 먼저 싣고 ToolSearch 뒤에 스키마를 불러와 26개</td><td>그대로 3개</td></tr>
-</tbody>
-</table></div>
-<p class="cap"><b>표 1.</b> Code Mode를 끈 세션과 켠 세션의 API 요청 비교. v2.1.325, Sonnet 5.5, 플러그인과 MCP 서버를 뺀 구성</p>
-<p>Code Mode를 끈 세션에서도 응답 하나에 도구 호출 여러 개를 담을 수 있습니다. 요청마다 도구 정의와 앞선 대화를 다시 보내지만 이 부분은 프롬프트 캐시(prompt cache)에서 읽혀 낮은 단가로 계산됩니다. 측정 결과가 기대와 달랐던 이유가 이 두 가지입니다. 요청마다 앞부분을 다시 보내는 구조와 캐시의 관계는 <a href="https://whchoi98.github.io/docs/techblog/aiml/claude-code-token-economy-01/" target="_blank" rel="noopener">Claude Code 토큰 비용 최적화하기 1부</a>에서 다뤘습니다.</p>
-<h3>REPL 도구 하나에 담긴 것</h3>
-<p>Claude가 작성한 코드는 <code>REPL</code>이라는 도구로 실행됩니다. 도구 수는 줄었지만 기존 도구가 없어진 것은 아닙니다. REPL 설명문 안에 Bash, Read, Edit, Write, Glob, Grep, Agent를 포함한 도구 15개가 TypeScript 시그니처로 들어 있습니다. 덜 사용하는 기본 도구 20개는 이름만 나열돼 있고 <code>describeTool(name)</code>으로 스키마를 조회합니다. MCP 도구는 이름도 실리지 않으며 설명문은 <code>searchTools</code>로 찾으라고 안내합니다.</p>
-<p>설명문은 비용 구조도 모델에게 직접 알려 줍니다. REPL 호출 하나하나가 모델 왕복이고 그때마다 대화 전체를 다시 읽지만 스크립트 안에서 하는 일은 상대적으로 비용이 들지 않는다는 내용입니다. 왕복을 줄이는 것이 설계 의도라는 점은 여기서 확인됩니다.</p>
-</div></section>
-
-<section class="sec" id="ko-s3"><header class="sec-head"><h2>2. 기본 도구 작업의 결과</h2><p class="lede">절감의 대부분은 요청마다 실리는 도구 정의가 줄어든 데서 나왔고 비용은 토큰만큼 줄지 않았습니다.</p></header><div class="prose">
-<p>같은 작업을 Code Mode를 끈 세션과 켠 세션에서 실행하고 세션 기록 파일에 남은 응답별 <code>usage</code>를 더해 토큰을 구했습니다. 두 세션의 실행 옵션은 같고 켠 세션에만 <code>CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1</code>을 넣었습니다.</p>
-<p>30회 모두 정답이었습니다. 아래 표의 API 왕복은 앞 값이 Code Mode를 끈 세션, 뒤 값이 켠 세션입니다.</p>
-<div class="scroll"><table>
-<thead>
-<tr><th>작업</th><th>API 왕복</th><th>총 토큰 변화</th><th>비용 변화</th></tr>
-</thead>
-<tbody>
-<tr><td>T1 깨진 링크</td><td class="num">3.0에서 2.0</td><td class="num">-56%</td><td class="num">-19%</td></tr>
-<tr><td>T2 반복 수정</td><td class="num">3.0에서 3.0</td><td class="num">-34%</td><td class="num">-9%</td></tr>
-<tr><td>T3 할 일 주석 집계</td><td class="num">2.0에서 2.0</td><td class="num">-34%</td><td class="num">-5%</td></tr>
-<tr><td>T4 단일 조회</td><td class="num">2.0에서 2.0</td><td class="num">-35%</td><td class="num">-12%</td></tr>
-<tr><td>T5 버그 수정</td><td class="num">3.7에서 3.0</td><td class="num">-45%</td><td class="num">-16%</td></tr>
-<tr><td><b>합계</b></td><td class="num">13.7에서 12.0</td><td class="num">-42%</td><td class="num">-13%</td></tr>
-</tbody>
-</table></div>
-<p class="cap"><b>표 2.</b> 기본 도구 작업 5종의 왕복과 총 토큰, 비용의 변화. API 왕복은 Code Mode 끔과 켬의 순서이고 작업마다 3회 평균</p>
-<p>총 토큰은 다섯 작업 모두에서 34% 이상 줄었지만 왕복은 두 작업에서만 줄었습니다.</p>
-<ul>
-<li><b>절감은 대부분 도구 정의에서 나옵니다.</b> 첫 요청의 입력이 켠 세션에서 12.2k 토큰 작고 이 차이가 왕복마다 반복됩니다.</li>
-<li><b>끈 세션도 이미 묶어서 처리합니다.</b> Bash 안의 Python 스크립트나 <code>sed</code> 한 줄로 여러 파일을 한 번에 처리했고 켠 세션은 같은 일을 REPL 스크립트 하나로 했습니다.</li>
-<li><b>토큰 감소율과 비용 감소율은 다릅니다.</b> 줄어든 토큰의 대부분이 단가가 낮은 캐시 읽기 토큰입니다. 토큰 42% 절감을 비용 42% 절감으로 옮기면 틀립니다.</li>
-<li><b>빨라지지는 않았습니다.</b> 턴 시간은 같거나 길었습니다.</li>
-</ul>
-<details class="more"><summary><span>측정 방법: 실행 명령, 측정 조건, 작업 목록, 토큰을 읽는 스크립트</span></summary><div class="more-body prose">
-<p>Code Mode는 <code>-p</code>에서 동작하지 않고 OpenTelemetry가 켜져 있으면 시작되지 않습니다. 평소에 사용하던 헤드리스 실행과 OTel 지표를 둘 다 사용할 수 없어서 방법을 바꿨습니다.</p>
-<p>대화형 세션은 의사 터미널(PTY)에서 시작하고 터미널 에뮬레이터 라이브러리(pexpect, pyte)로 화면을 읽어 확인 화면과 권한 화면을 넘겼습니다. 실행 명령은 아래와 같습니다.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>claude --session-id &lt;uuid&gt; --setting-sources project,local --strict-mcp-config --model sonnet "&lt;prompt&gt;"</code></pre></div>
+<details class="more"><summary><span>측정 환경과 작업 목록: 버전과 게시일, 모델, 실행 횟수, 측정 조건</span></summary><div class="more-body prose">
+<p>Code Mode가 추가된 v2.1.323의 npm 게시일은 2026년 11월 12일입니다. 측정에 사용한 버전은 v2.1.325, 모델은 Sonnet 5.5이고 측정은 54회입니다.</p>
 <div class="scroll"><table>
 <thead>
 <tr><th>항목</th><th>값</th></tr>
@@ -324,6 +278,74 @@ await edit(target, "maxAttempts: 3", "maxAttempts: 5");
 </tbody>
 </table></div>
 <p class="cap">측정에 사용한 작업. T는 기본 도구, M은 MCP 도구, S는 여러 턴 세션</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><h2>1. Code Mode가 바꾸는 것</h2><p class="lede">API 요청에 실리는 도구는 16개에서 3개로 줄지만 기존 도구는 없어지지 않고 REPL 도구 하나의 설명문 안에 들어 있습니다.</p></header><div class="prose">
+<p>Code Mode가 줄이려는 왕복과 도구 정의는 모두 API 요청에서 확인됩니다. 그래서 토큰을 비교하기 전에 Code Mode를 켜면 요청에서 무엇이 줄고 무엇이 남는지를 먼저 확인했습니다.</p>
+<p><a href="https://code.claude.com/docs/en/code-mode" target="_blank" rel="noopener">공식 문서</a>에 따르면 Code Mode가 없을 때 Claude는 Bash, Read, Edit 같은 도구 호출을 직접 요청하고 결과를 하나씩 읽은 뒤 다음 행동을 정합니다. Code Mode에서는 Claude가 도구 호출을 담은 JavaScript를 작성하고 Claude Code가 그 코드를 세션 안에서 실행합니다. 코드 하나가 명령을 병렬로 실행하고 앞 호출의 결과를 다음 호출에 넘기며 Claude가 읽어야 할 부분만 돌려줍니다.</p>
+<details class="more"><summary><span>공식 문서의 예시 코드와 화면에서 코드를 보는 방법</span></summary><div class="more-body prose">
+<p>아래는 공식 문서의 예시입니다. 재시도 한도를 올려 달라는 요청에 Claude가 파일을 찾아 수정하고 테스트까지 실행하는 코드를 작성합니다. 마지막 줄이 수정한 파일의 경로와 테스트 출력을 Claude에게 돌려줍니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">javascript</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>const files = await $`rg -l "function retryPolicy" src`.text();
+const target = files.trim().split("\n")[0];
+await edit(target, "maxAttempts: 3", "maxAttempts: 5");
+({ edited: target, tests: $`npm test -- retryPolicy`.nothrow() });</code></pre></div>
+<p>대화 화면에는 코드 대신 수정 diff 같은 도구 호출이 표시됩니다. 코드를 보려면 <code>Ctrl+O</code>로 기록 보기(transcript viewer)를 열고 접혀 있는 Code 행을 펼칩니다.</p>
+</div></details>
+<h3>API 요청에서 달라지는 것</h3>
+<p>Claude Code는 세션 기록 파일에 API로 보낸 요청의 형태를 남깁니다. 같은 프로젝트에서 Code Mode를 끈 세션과 켠 세션의 기록을 비교했습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-code-code-mode-token-measurement-assets/fig02-request.png" alt="Code Mode를 끈 세션은 요청마다 도구 정의 16개를 싣고 도구 호출 결과를 읽을 때마다 모델에 다시 요청합니다. 켠 세션은 도구 3개만 싣고 스크립트 하나가 여러 도구를 호출한 뒤 필요한 결과만 돌려주는 구조를 나란히 놓은 그림" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> Code Mode를 끈 세션과 켠 세션의 요청 구조</figcaption></figure>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>Code Mode 끔</th><th>Code Mode 켬</th></tr>
+</thead>
+<tbody>
+<tr><td>API 요청의 도구 수</td><td class="num">16개</td><td>3개 (<code>REPL</code>, <code>Poll</code>, <code>advisor</code>)</td></tr>
+<tr><td>도구 정의 크기</td><td class="num">74,886자</td><td>36,392자. 이 가운데 REPL 설명문이 32,392자</td></tr>
+<tr><td>첫 요청의 입력 토큰</td><td class="num">35.0k</td><td class="num">22.8k</td></tr>
+<tr><td><code>/context</code>의 System tools 추정치</td><td class="num">21.9k</td><td class="num">6.1k</td></tr>
+<tr><td>MCP 도구 9개를 연결했을 때</td><td>이름만 먼저 싣고 ToolSearch 뒤에 스키마를 불러와 26개</td><td>그대로 3개</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> Code Mode를 끈 세션과 켠 세션의 API 요청 비교. v2.1.325, Sonnet 5.5, 플러그인과 MCP 서버를 뺀 구성</p>
+<p>표 1에서 도구 수와 함께 볼 것은 첫 요청의 입력 토큰입니다. 요청에 실리는 도구 정의가 줄어든 만큼 켠 세션의 첫 요청이 작습니다.</p>
+<p>Code Mode를 끈 세션에서도 응답 하나에 도구 호출 여러 개를 담을 수 있습니다. 요청마다 도구 정의와 앞선 대화를 다시 보내지만 이 부분은 프롬프트 캐시(prompt cache)에서 읽혀 낮은 단가로 계산됩니다. 측정 결과가 기대와 달랐던 이유가 이 두 가지입니다.</p>
+<p>프롬프트 캐시는 요청의 앞부분이 이전 요청과 같으면 그 부분을 다시 처리하지 않고 저장해 둔 데서 읽는 기능입니다. 요청마다 앞부분을 다시 보내는 구조와 캐시의 관계는 <a href="https://whchoi98.github.io/docs/techblog/aiml/claude-code-token-economy-01/" target="_blank" rel="noopener">Claude Code 토큰 비용 최적화하기 1부</a>에서 다뤘습니다.</p>
+<h3>REPL 도구 하나에 담긴 것</h3>
+<p>Claude가 작성한 코드는 <code>REPL</code>이라는 도구로 실행됩니다. 도구 수는 줄었지만 기존 도구가 없어진 것은 아닙니다.</p>
+<p>REPL 설명문 안에 Bash, Read, Edit, Write, Glob, Grep, Agent를 포함한 도구 15개가 TypeScript 시그니처로 들어 있습니다. 덜 사용하는 기본 도구 20개는 이름만 나열돼 있고 <code>describeTool(name)</code>으로 스키마를 조회합니다. MCP 도구는 이름도 실리지 않으며 설명문은 <code>searchTools</code>로 찾으라고 안내합니다.</p>
+<p>설명문은 비용 구조도 모델에게 직접 알려 줍니다. REPL 호출 하나하나가 모델 왕복이고 그때마다 대화 전체를 다시 읽지만 스크립트 안에서 하는 일은 상대적으로 비용이 들지 않는다는 내용입니다. 왕복을 줄이는 것이 설계 의도라는 점은 여기서 확인됩니다.</p>
+<p>요청은 가벼워지지만 MCP 도구는 설명문에 이름도 없어서 사용하려면 먼저 찾아야 합니다. 이 차이가 기본 도구 작업과 MCP 도구 작업의 결과를 다르게 만들었습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><h2>2. 기본 도구 작업의 결과</h2><p class="lede">절감의 대부분은 요청마다 실리는 도구 정의가 줄어든 데서 나왔고 비용은 토큰만큼 줄지 않았습니다.</p></header><div class="prose">
+<p>Code Mode의 설계 의도는 왕복을 줄이는 것입니다. 그래서 기본 도구만 사용하는 작업 다섯 가지에서 토큰이 얼마나 줄었는지와 함께 그 절감이 왕복에서 나왔는지 도구 정의에서 나왔는지를 확인했습니다.</p>
+<p>같은 작업을 Code Mode를 끈 세션과 켠 세션에서 실행하고 세션 기록 파일에 남은 응답별 <code>usage</code>를 더해 토큰을 구했습니다. 두 세션의 실행 옵션은 같고 켠 세션에만 <code>CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1</code>을 설정했습니다. 총 토큰은 입력, 캐시 쓰기, 캐시 읽기, 출력 토큰을 더한 값이고 비용은 Claude Code가 세션 기록에 남긴 API 요금 기준 환산치입니다.</p>
+<p>30회 모두 정답이었습니다. 아래 표의 API 왕복은 앞 값이 Code Mode를 끈 세션, 뒤 값이 켠 세션입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>작업</th><th>API 왕복</th><th>총 토큰 변화</th><th>비용 변화</th></tr>
+</thead>
+<tbody>
+<tr><td>T1 깨진 링크</td><td class="num">3.0에서 2.0</td><td class="num">-56%</td><td class="num">-19%</td></tr>
+<tr><td>T2 반복 수정</td><td class="num">3.0에서 3.0</td><td class="num">-34%</td><td class="num">-9%</td></tr>
+<tr><td>T3 할 일 주석 집계</td><td class="num">2.0에서 2.0</td><td class="num">-34%</td><td class="num">-5%</td></tr>
+<tr><td>T4 단일 조회</td><td class="num">2.0에서 2.0</td><td class="num">-35%</td><td class="num">-12%</td></tr>
+<tr><td>T5 버그 수정</td><td class="num">3.7에서 3.0</td><td class="num">-45%</td><td class="num">-16%</td></tr>
+<tr><td><b>합계</b></td><td class="num">13.7에서 12.0</td><td class="num">-42%</td><td class="num">-13%</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> 기본 도구 작업 5종의 왕복과 총 토큰, 비용의 변화. API 왕복은 Code Mode 끔과 켬의 순서이고 작업마다 3회 평균. 출력 토큰과 턴 시간을 포함한 전체 값은 접는 상자에 있습니다</p>
+<p>총 토큰은 다섯 작업 모두에서 34% 이상 줄었지만 왕복은 두 작업에서만 줄었습니다.</p>
+<p>절감은 대부분 도구 정의에서 나옵니다. 첫 요청의 입력이 켠 세션에서 12.2k 토큰 작고 이 차이가 왕복마다 반복됩니다. 왕복 횟수가 같았던 세 작업은 절감분 전체가 이 차이로 설명됩니다.</p>
+<p>끈 세션도 이미 묶어서 처리합니다. Bash 안의 Python 스크립트나 <code>sed</code> 한 줄로 여러 파일을 한 번에 처리했고 켠 세션은 같은 일을 REPL 스크립트 하나로 했습니다.</p>
+<p>토큰 감소율과 비용 감소율은 다릅니다. 줄어든 토큰의 대부분이 단가가 낮은 캐시 읽기 토큰입니다. 토큰 42% 절감을 비용 42% 절감으로 옮기면 틀립니다.</p>
+<p>빨라지지는 않았습니다. 턴 시간은 같거나 길었습니다. 그래서 기본 도구 위주의 작업에서 Code Mode에 기대할 것은 토큰과 비용의 절감이고 절감 폭은 표의 비용 변화를 기준으로 보아야 합니다.</p>
+<details class="more"><summary><span>측정 방법: 실행 명령과 토큰을 읽는 스크립트</span></summary><div class="more-body prose">
+<p>Code Mode는 <code>-p</code>에서 동작하지 않고 OpenTelemetry가 켜져 있으면 시작되지 않습니다. 평소에 사용하던 헤드리스 실행과 OTel 지표를 둘 다 사용할 수 없어서 방법을 바꿨습니다.</p>
+<p>대화형 세션은 의사 터미널(PTY)에서 시작하고 터미널 에뮬레이터 라이브러리(pexpect, pyte)로 화면을 읽어 확인 화면과 권한 화면을 넘겼습니다. 실행 명령은 아래와 같습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>claude --session-id &lt;uuid&gt; --setting-sources project,local --strict-mcp-config --model sonnet "&lt;prompt&gt;"</code></pre></div>
+<p>측정 조건과 작업 목록은 첫 챕터의 접는 상자에 있습니다.</p>
 <h3>세션 기록에서 토큰 읽기</h3>
 <p>세션 기록은 <code>~/.claude/projects/</code> 아래에 세션 ID 이름으로 저장되고 한 줄에 JSON 하나씩 쌓입니다. 필자가 v2.1.325의 기록에서 확인한 바로는 <code>requestId</code>가 있는 assistant 줄이 API 응답이고 <code>message.usage</code>에 토큰이 들어 있습니다. 응답 하나가 여러 줄로 나뉘어 기록되므로 <code>message.id</code>로 묶어야 중복으로 세지 않습니다. Code Mode 스크립트 안에서 일어난 도구 호출은 <code>requestId</code>가 없는 줄로 남고 토큰은 0입니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">python</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>import json, sys
@@ -379,6 +401,7 @@ const t = await $`npm test 2&gt;&amp;1`.nothrow();
 </div></section>
 
 <section class="sec" id="ko-s4"><header class="sec-head"><h2>3. MCP 도구 작업의 결과</h2><p class="lede">MCP 도구는 Code Mode의 프롬프트에 실리지 않아 찾는 데 왕복이 더 들었고 비용은 호출이 가장 많은 작업에서만 줄었습니다.</p></header><div class="prose">
+<p>MCP 도구는 MCP 서버를 연결해 Claude Code에 더하는 외부 도구이고 Code Mode의 REPL 설명문에는 이름도 실리지 않습니다. 그래서 기본 도구 작업의 절감이 MCP 도구 작업에서도 나오는지를 별도로 확인했습니다. 테스트에는 주문, 고객, 상품, 재고, 배송을 조회하는 읽기 전용 도구 9개를 가진 시험용 MCP 서버를 사용했습니다.</p>
 <p>18회 모두 정답이었습니다.</p>
 <div class="scroll"><table>
 <thead>
@@ -391,9 +414,9 @@ const t = await $`npm test 2&gt;&amp;1`.nothrow();
 <tr><td><b>합계</b></td><td class="num">11.0에서 18.0</td><td class="num">+19%</td><td class="num">+5%</td></tr>
 </tbody>
 </table></div>
-<p class="cap"><b>표 3.</b> MCP 도구 작업 3종의 왕복과 총 토큰, 비용의 변화. API 왕복은 Code Mode 끔과 켬의 순서이고 작업마다 3회 평균</p>
-<figure class="fig"><div class="canvas wide"><img src="claude-code-code-mode-token-measurement-assets/fig01-overview.png" alt="작업 8종의 총 토큰을 Code Mode를 끈 세션과 켠 세션으로 나눠 비교한 막대 그래프. 기본 도구 작업 5종은 34%에서 56% 줄었고 MCP 도구 작업 3종은 6% 감소에서 79% 증가까지 갈렸다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 작업별 총 토큰 비교. 기본 도구 작업은 모두 줄었고 MCP 도구 작업은 결과가 갈렸습니다</figcaption></figure>
-<p>세 작업 모두 켠 세션의 왕복이 더 많았습니다. Code Mode에서는 MCP 도구가 프롬프트에 없기 때문입니다. MCP 서버를 연결해도 켠 세션의 첫 요청은 17 토큰만 늘었습니다. 끈 세션은 도구 이름 목록이 실려 150 토큰 늘었습니다. <a href="https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search" target="_blank" rel="noopener">MCP 문서</a>에 따르면 끈 세션에서도 도구 검색(tool search)이 기본값이어서 시작할 때는 도구 이름만 실립니다.</p>
+<p class="cap"><b>표 3.</b> MCP 도구 작업 3종의 왕복과 총 토큰, 비용의 변화. API 왕복은 Code Mode 끔과 켬의 순서이고 작업마다 3회 평균. 출력 토큰과 턴 시간을 포함한 전체 값은 접는 상자에 있습니다</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-code-code-mode-token-measurement-assets/fig01-overview.png" alt="작업 8종의 총 토큰을 Code Mode를 끈 세션과 켠 세션으로 나눠 비교한 막대 그래프. 기본 도구 작업 5종은 34%에서 56% 줄었고 MCP 도구 작업 3종은 6% 감소에서 79% 증가까지 달랐다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 작업별 총 토큰 비교. 기본 도구 작업은 모두 줄었고 MCP 도구 작업은 결과가 작업마다 달랐습니다</figcaption></figure>
+<p>세 작업 모두 켠 세션의 왕복이 더 많았습니다. Code Mode에서는 MCP 도구가 프롬프트에 없기 때문입니다.</p>
 <p>그림 3은 호출 2회짜리 작업 M2의 한 실행을 왕복 순서대로 놓은 것입니다. 끈 세션은 ToolSearch 한 번으로 스키마를 받고 두 도구를 한 응답에서 병렬로 호출해 3회 만에 끝났습니다. 켠 세션은 7회가 걸렸습니다.</p>
 <figure class="fig"><div class="canvas wide"><img src="claude-code-code-mode-token-measurement-assets/fig03-mcp-roundtrips.png" alt="주문 한 건을 조회하는 작업에서 Code Mode를 끈 세션은 도구 검색, 병렬 호출, 답변의 3회 왕복으로 끝나고 켠 세션은 도구 검색, 목록 확인, 인자 이름 오류, 재호출, 스키마 조회, 배송 조회, 답변의 7회 왕복이 걸리는 과정을 비교한 그림" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 3.</b> 주문 한 건을 조회하는 작업 M2의 왕복 순서. 실행 한 번의 기록</figcaption></figure>
 <details class="more"><summary><span>M2에서 켠 세션이 차례로 작성한 스크립트 여섯 개</span></summary><div class="more-body prose">
@@ -411,13 +434,10 @@ const d = await describeTool('mcp__acme__get_shipment'); d.inputSchema
 // 6. 배송 조회
 await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 </div></details>
-<ul>
-<li><b>탐색에 왕복을 사용합니다.</b> 켠 세션은 처음 두세 번의 왕복을 <code>searchTools</code>, <code>tools.list()</code>, <code>describeTool</code>에 사용했습니다.</li>
-<li><b>끈 세션은 병렬 호출로 왕복을 줄입니다.</b> 왕복 횟수로는 Code Mode가 유리하지 않았습니다.</li>
-<li><b>유리한 지점은 출력 토큰입니다.</b> 호출이 31회인 M3에서 켠 세션은 반복문 하나로 끝내 출력 토큰이 적었고 왕복이 더 많았는데도 비용이 24% 줄었습니다.</li>
-<li><b>호출이 적으면 탐색 비용만 남습니다.</b> 호출이 2회뿐인 M2는 총 토큰이 79% 늘었습니다.</li>
-</ul>
-<details class="more"><summary><span>전체 결과와 세부 수치: 정답 판정, 병렬 호출, 출력 토큰</span></summary><div class="more-body prose">
+<p>켠 세션은 탐색에 왕복을 사용합니다. 처음 두세 번의 왕복을 <code>searchTools</code>, <code>tools.list()</code>, <code>describeTool</code>에 사용했습니다. 끈 세션은 병렬 호출로 왕복을 줄이므로 왕복 횟수로는 Code Mode가 유리하지 않았습니다.</p>
+<p>유리한 지점은 출력 토큰입니다. 호출이 31회인 M3에서 켠 세션은 반복문 하나로 끝내 출력 토큰이 적었고 왕복이 더 많았는데도 비용이 24% 줄었습니다. 호출이 적으면 탐색 비용만 남습니다. 호출이 2회뿐인 M2는 총 토큰이 79% 늘었습니다.</p>
+<p>그래서 MCP 도구 작업에서는 한 작업이 도구를 몇 번 호출하는지를 기준으로 판단합니다. 수십 번 호출하는 반복 작업에서는 비용이 내려갈 가능성이 있고 한두 번 호출하는 짧은 조회에서는 토큰과 비용이 모두 늘었습니다.</p>
+<details class="more"><summary><span>전체 결과와 세부 수치: 첫 요청의 증가분, 정답 판정, 병렬 호출, 출력 토큰</span></summary><div class="more-body prose">
 <p>출력 토큰, 비용, 턴 시간을 포함한 전체 결과입니다. 각 칸은 앞 값이 Code Mode를 끈 세션, 뒤 값이 켠 세션입니다.</p>
 <div class="scroll"><table>
 <thead>
@@ -431,6 +451,7 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 </tbody>
 </table></div>
 <p class="cap">MCP 도구 작업 3종의 결과. 각 칸은 Code Mode 끔과 켬의 순서이고 작업마다 3회 평균. 비용은 API 요금 기준 환산치</p>
+<p>MCP 서버를 연결해도 켠 세션의 첫 요청은 17 토큰만 늘었습니다. 끈 세션은 도구 이름 목록이 실려 150 토큰 늘었습니다. <a href="https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search" target="_blank" rel="noopener">MCP 문서</a>에 따르면 끈 세션에서도 도구 검색(tool search)이 기본값이어서 시작할 때는 도구 이름만 실립니다.</p>
 <p>M3의 4회는 검증 스크립트가 답변의 설명 문장에 나온 상품 ID까지 목록으로 세는 문제가 있었습니다. 검증 스크립트를 수정한 뒤 저장해 둔 답변으로 다시 판정했습니다.</p>
 <p>켠 세션에서는 반환 형태를 몰라 <code>o.items||o.lines||o.lineItems</code>처럼 여러 이름을 대비한 스크립트도 나왔습니다. 끈 세션은 ToolSearch로 스키마를 받은 뒤 응답 하나에 호출 10개 또는 30개를 담았습니다.</p>
 <p>호출이 31회인 M3에서 끈 세션은 도구 호출 블록 30개를 출력해야 해서 출력 토큰이 평균 2,338이었습니다. 켠 세션은 반복문 하나로 끝내 평균 1,011이었습니다. 출력 토큰의 단가가 높아서 왕복이 더 많았는데도 비용이 줄었습니다.</p>
@@ -456,6 +477,7 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 
 <section class="sec" id="ko-s5"><header class="sec-head"><h2>4. 권한 규칙과 훅</h2><p class="lede">default 모드에서는 스크립트 안의 도구 호출 하나하나에 차단 규칙과 PreToolUse 훅이 그대로 적용됐습니다.</p></header><div class="prose">
 <p>스크립트 하나가 도구를 수십 번 호출한다면 권한 규칙이 그대로 적용되는지가 중요합니다. 문서에 따르면 Claude의 코드가 하는 도구 호출 하나하나가 <code>deny</code>와 <code>ask</code> 권한 규칙, <code>PreToolUse</code> 훅을 거칩니다. auto 모드에서는 분류기가 도구 호출이 아니라 코드를 실행 전에 검토합니다.</p>
+<p>권한 규칙은 특정 도구 호출을 거부하거나 승인을 묻게 하는 설정이고 <code>PreToolUse</code> 훅은 도구 호출 직전에 실행되는 사용자 명령입니다. 권한 모드 가운데 default는 사용자가 승인 화면에서 호출을 승인하는 모드이고 auto는 분류기가 승인 여부를 정하는 모드입니다.</p>
 <p>필자는 <code>curl</code> 차단 규칙과 모든 도구 호출을 기록하는 <code>PreToolUse</code> 훅을 걸고 <code>git --version</code>과 <code>curl --version</code>을 실행하게 했습니다.</p>
 <div class="scroll"><table>
 <thead>
@@ -472,13 +494,14 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 </div></section>
 
 <section class="sec" id="ko-s6"><header class="sec-head"><h2>5. 활성화 방법과 시작 조건</h2><p class="lede">환경 변수 하나로 켜지만 Amazon Bedrock, <code>claude -p</code>, OpenTelemetry 내보내기와는 함께 사용할 수 없습니다.</p></header><div class="prose">
-<p>환경 변수 <code>CLAUDE_CODE_EXPERIMENTAL_CODE_MODE</code>를 <code>1</code>로 설정하고 <code>claude</code>를 시작합니다. 한 번 시험할 때는 셸에 넣고 새 세션마다 켜려면 사용자 설정 <code>~/.claude/settings.json</code>의 <code>env</code>에 넣습니다. 프로젝트 설정 파일에 넣은 값은 무시됩니다. 내려받은 저장소가 사용자 모르게 Code Mode를 켜지 못하게 막는 동작입니다.</p>
+<p>환경 변수 <code>CLAUDE_CODE_EXPERIMENTAL_CODE_MODE</code>를 <code>1</code>로 설정하고 <code>claude</code>를 시작합니다. 한 번 시험할 때는 셸에서 설정하고 새 세션마다 켜려면 사용자 설정 <code>~/.claude/settings.json</code>의 <code>env</code>에 설정합니다. 프로젝트 설정 파일에 설정한 값은 무시됩니다. 내려받은 저장소가 사용자 모르게 Code Mode를 켜지 못하게 막는 동작입니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 claude</code></pre></div>
 <details class="more"><summary><span>처음 실행할 때의 확인 화면과 켜진 상태를 확인하는 방법</span></summary><div class="more-body prose">
-<p>처음 실행하면 확인 화면이 나타납니다. 켜지 않고 시작(No, start without it)이 기본 선택이어서 Enter만 누르면 켜지지 않습니다. Code Mode 켜기(Yes, turn on Code Mode)를 고르면 Claude Code가 다시 시작하고 세션 위쪽에 아래 문구가 표시됩니다.</p>
+<p>처음 실행하면 확인 화면이 나타납니다. 켜지 않고 시작(No, start without it)이 기본 선택이어서 Enter만 누르면 켜지지 않습니다. Code Mode 켜기(Yes, turn on Code Mode)를 선택하면 Claude Code가 다시 시작하고 세션 위쪽에 아래 문구가 표시됩니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>Code Mode (experimental) is on · this session can be resumed only with Code Mode on</code></pre></div>
 <p><code>/status</code>에도 상태가 나옵니다. 필자의 화면에는 <code>Code Mode: on (experimental)</code>과 함께 변수를 셸 환경에서 읽었다는 설명이 표시됐습니다.</p>
 </div></details>
+<p>공식 문서의 요구 사항에는 계정, 모델, 실행 환경, 함께 켤 수 없는 설정이 있어 활성화하기 전에 내 환경이 해당하는지를 확인해야 합니다.</p>
 <details class="more"><summary><span>공식 문서의 요구 사항: 버전, 계정, 조직, 모델, 실행 환경, 함께 켤 수 없는 설정</span></summary><div class="more-body prose">
 <p>공식 문서가 밝힌 요구 사항을 옮겼습니다.</p>
 <ul>
@@ -493,11 +516,7 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 <p>Code Mode 세션에서는 Remote Control, Claude in Chrome, computer use도 사용할 수 없습니다. 세션을 데스크톱 앱이나 백그라운드 세션으로 옮기지도 못합니다. 백그라운드로 실행되지 않는 코드는 10분이 지나면 멈춥니다.</p>
 </div></details>
 <h3>시작되지 않는 조건을 화면에서 확인</h3>
-<p>조건이 맞지 않으면 Claude Code는 Code Mode 없이 시작하고 세션 위쪽에 <code>Code Mode (experimental) isn't available</code>과 이유를 표시합니다.</p>
-<p>필자의 장비는 평소 OpenTelemetry Collector로 사용량을 내보내고 있어서 환경 변수만 넣어서는 켜지지 않았습니다. 사용자 설정은 그대로 두고 <code>--settings</code>로 텔레메트리 변수만 0으로 덮어쓰자 시작됐습니다.</p>
-<p>사용량 수집이 조직의 정책이라면 이 방법을 사용하지 않는 것을 권고합니다. 이렇게 시작한 세션의 사용량은 OpenTelemetry로 나가지 않기 때문입니다.</p>
-<details class="more"><summary><span>시작 조건 시험 결과와 텔레메트리 변수만 덮어쓴 명령</span></summary><div class="more-body prose">
-<p>프롬프트를 보내지 않고 시작 화면만 확인한 결과입니다.</p>
+<p>조건이 맞지 않으면 Claude Code는 Code Mode 없이 시작하고 세션 위쪽에 <code>Code Mode (experimental) isn't available</code>과 이유를 표시합니다. 표 5는 프롬프트를 보내지 않고 시작 화면만 확인한 결과입니다.</p>
 <div class="scroll"><table>
 <thead>
 <tr><th>조건</th><th>결과</th><th>화면에 표시된 이유</th></tr>
@@ -510,7 +529,11 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 <tr><td>셸에는 1, <code>--settings</code>에는 0</td><td><span class="pill warn">비활성화</span></td><td>문구 없음</td></tr>
 </tbody>
 </table></div>
-<p class="cap">시작 조건 시험 결과. v2.1.325에서 2026년 11월 15일에 확인</p>
+<p class="cap"><b>표 5.</b> 시작 조건 시험 결과. v2.1.325에서 2026년 11월 15일에 확인</p>
+<p>표의 <code>claude -p</code>는 프롬프트 하나를 실행하고 끝나는 헤드리스 실행이고 OpenTelemetry 내보내기는 사용량 지표를 수집기로 보내는 설정입니다.</p>
+<p>필자의 장비는 평소 OpenTelemetry Collector로 사용량을 내보내고 있어서 환경 변수만 설정해서는 켜지지 않았습니다. 사용자 설정은 그대로 두고 <code>--settings</code>로 텔레메트리 변수만 0으로 덮어쓰자 시작됐습니다.</p>
+<p>사용량 수집이 조직의 정책이라면 이 방법을 사용하지 않는 것을 권고합니다. 이렇게 시작한 세션의 사용량은 OpenTelemetry로 나가지 않기 때문입니다.</p>
+<details class="more"><summary><span>텔레메트리 변수만 덮어쓴 명령</span></summary><div class="more-body prose">
 <p>사용자 설정은 그대로 두고 <code>--settings</code>로 텔레메트리 변수만 0으로 덮어쓴 명령입니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 claude --settings '{"env":{"CLAUDE_CODE_ENABLE_TELEMETRY":"0"}}'</code></pre></div>
 </div></details>
@@ -528,15 +551,15 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 </div></details>
 </div></section>
 
-<section class="sec" id="ko-s7"><header class="sec-head"><h2>6. 활성화 기준</h2><p class="lede">기본 도구 위주의 작업에는 활성화해 볼 만하고 MCP 도구를 한두 번 호출하는 짧은 조회가 많다면 비활성화하는 편이 낫습니다.</p></header><div class="prose">
+<section class="sec" id="ko-s7"><header class="sec-head"><h2>6. 활성화 기준</h2><p class="lede">기본 도구 위주의 작업에는 활성화해 볼 만하고 MCP 도구를 한두 번 호출하는 짧은 조회가 많다면 비활성화하는 것을 권고합니다.</p></header><div class="prose">
 <p>이번 측정을 근거로 한 필자의 판단입니다. 모델과 작업이 달라지면 결과도 달라질 수 있습니다.</p>
 <ul>
 <li><b>기본 도구 위주의 작업</b>에는 활성화 해 볼 만합니다. 다섯 작업 모두 총 토큰과 비용이 줄었고 정답률은 같았습니다. 속도는 기대하지 않는 편이 맞습니다.</li>
 <li><b>MCP 도구를 수십 번 호출하는 반복 작업</b>에서는 출력 토큰이 줄어 비용이 내려갈 가능성이 있습니다. 호출이 가장 많았던 작업 M3에서 비용이 줄었습니다.</li>
-<li><b>MCP 도구를 한두 번 호출하는 짧은 조회</b>가 많다면 비활성화 하는 편이 낫습니다. 호출이 가장 적었던 작업 M2에서 총 토큰과 비용이 모두 늘었습니다.</li>
+<li><b>MCP 도구를 한두 번 호출하는 짧은 조회</b>가 많다면 비활성화하는 것을 권고합니다. 호출이 가장 적었던 작업 M2에서 총 토큰과 비용이 모두 늘었습니다.</li>
 <li><b>Amazon Bedrock, <code>claude -p</code> 자동화, OpenTelemetry로 사용량을 수집하는 환경</b>에서는 지금은 사용할 수 없습니다.</li>
 </ul>
-<p>측정은 Sonnet 5.5 한 모델로 작업마다 3회씩 실행한 짧은 작업에 한정됩니다.</p>
+<p>측정은 Sonnet 5.5 한 모델로 작업마다 3회씩 실행한 짧은 작업에 한정됩니다. 긴 세션, 출력 스키마가 있는 MCP 서버, 조직 관리 설정으로 막는 동작은 확인하지 않았습니다.</p>
 <details class="more"><summary><span>한계: 측정한 모델, 반복 횟수, 작업 크기, 구성, 시험하지 않은 조건</span></summary><div class="more-body prose">
 <ul>
 <li><b>측정한 모델</b>: Code Mode는 Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2를 지원하지만 이 글은 Sonnet 5.5로만 측정했습니다. 다른 세 모델에서는 호출을 묶는 성향이 달라 결과가 다를 수 있습니다.</li>
@@ -549,7 +572,8 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 </ul>
 </div></details>
 <details class="more"><summary><span>다른 구현의 수치를 옮길 때</span></summary><div class="more-body prose">
-<p>Code Mode라는 이름은 다른 도구에서도 사용됩니다. <a href="https://mcp-toolkit.nuxt.dev/advanced/code-mode" target="_blank" rel="noopener">Nuxt MCP Toolkit 문서</a>는 Claude Sonnet 벤치마크(도구 9개, 작업 7개)에서 전체 토큰 15%, 복잡한 배치 작업에서 최대 33% 절감을 보고합니다. 이 기능은 MCP 서버 쪽에 구현한 것이고 문서에 모델 버전, 총 토큰의 정의, 원자료가 없습니다. Claude Code의 기대 절감률로 옮기기는 어렵습니다. 이번 측정에서 도구 9개인 MCP 서버 조건에서는 총 토큰이 늘었습니다.</p>
+<p>Code Mode라는 이름은 다른 도구에서도 사용됩니다. <a href="https://mcp-toolkit.nuxt.dev/advanced/code-mode" target="_blank" rel="noopener">Nuxt MCP Toolkit 문서</a>는 Claude Sonnet 벤치마크(도구 9개, 작업 7개)에서 전체 토큰 15%, 복잡한 배치 작업에서 최대 33% 절감을 보고합니다.</p>
+<p>이 기능은 MCP 서버 쪽에 구현한 것이고 문서에 모델 버전, 총 토큰의 정의, 원자료가 없습니다. Claude Code의 기대 절감률로 옮기기는 어렵습니다. 이번 측정에서 도구 9개인 MCP 서버 조건에서는 총 토큰이 늘었습니다.</p>
 </div></details>
 <p>Code Mode가 토큰을 얼마나 줄이는지는 작업이 어떤 도구를 사용하는지에 따라 달랐습니다. 기본 도구만 사용하는 작업에서는 요청에 실리는 도구 정의가 줄어 총 토큰이 줄었습니다. MCP 도구를 사용하는 작업에서는 도구를 찾는 왕복이 더해져 총 토큰이 늘었습니다. 비용 변화는 두 경우 모두 토큰 변화보다 작았습니다.</p>
 <p>왕복을 줄인다는 설계 의도는 분명하지만 Code Mode를 끈 세션도 셸 한 줄과 병렬 호출로 이미 왕복을 줄이고 있습니다. 필자의 측정에서 차이를 만든 것은 왕복 횟수보다 요청마다 실리는 도구 정의의 크기였습니다. 자신의 작업에서 켜기 전에 세션 기록으로 두 모드의 토큰을 직접 비교해 보는 것을 권고합니다.</p>
@@ -557,71 +581,14 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 </div>
 <div class="col l-en" lang="en">
 <section class="sec" id="en-s1"><header class="sec-head"><h2>Introduction</h2></header><div class="prose">
-<p>Claude Code v2.1.323 added Code Mode. It was published to npm on November 12, 2026. The <a href="https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md" target="_blank" rel="noopener">changelog</a> introduces it as an experimental opt-in in which Claude writes JavaScript to call its tools.</p>
-<p>The approach aims to cut two things: round trips and tool definitions. When several tool calls are packed into one piece of code, the model is consulted fewer times, and fewer tool definitions ride along with each request. To see how large the effect is, I ran the same tasks in sessions with Code Mode off and on and compared tokens, cost, and round trips. The version was v2.1.325, the model was Sonnet 5.5, and there were 54 measured runs.</p>
+<p>Claude Code v2.1.323 added Code Mode. The <a href="https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md" target="_blank" rel="noopener">changelog</a> introduces it as an experimental opt-in in which Claude writes JavaScript to call its tools.</p>
+<p>The approach aims to cut two things: round trips and tool definitions. A round trip is one request sent to the model and the response that comes back, and tool definitions are the descriptions of each tool's name and usage that ride along with every request. When several tool calls are packed into one piece of code, the model is consulted fewer times, and fewer tool definitions ride along with each request.</p>
+<p>My test did not match that expectation. Tokens fell on tasks that use only the tools built into Claude Code, such as Bash, Read, and Edit, and total tokens rose on tasks that use external tools connected through an MCP (Model Context Protocol) server. So whether to enable Code Mode depends on which tools your usual work mostly uses.</p>
+<p>To see how large the effect of Code Mode is, I ran the same tasks in sessions with Code Mode off and on and compared tokens, cost, and round trips. There were five tasks on built-in tools and three tasks on MCP tools, and I also measured the MCP tasks run one after another in one session.</p>
+<p>I compared, task by task, where tokens fell and where they rose, and whether cost changed by the same share as tokens. From those results I also worked out which kinds of work are worth enabling it for.</p>
 <blockquote><p>Code Mode is experimental and disabled by default. The official documentation gives notice that it may change or be removed in any release. The numbers in this post were measured on November 15, 2026 with v2.1.325.</p></blockquote>
-</div></section>
-
-<section class="sec" id="en-s2"><header class="sec-head"><h2>1. What Code Mode changes</h2><p class="lede">The tools in each API request go from 16 to 3, but the existing tools move into the description of the single REPL tool.</p></header><div class="prose">
-<p>According to the <a href="https://code.claude.com/docs/en/code-mode" target="_blank" rel="noopener">official documentation</a>, without Code Mode Claude asks for tool calls such as Bash, Read, or Edit directly and reads each result before it decides what to do next. With Code Mode, Claude writes JavaScript that makes the tool calls, and Claude Code runs that code in the session. One piece of code can run commands in parallel, pass one result to the next call, and return only the part that Claude needs to read.</p>
-<details class="more"><summary><span>The example from the documentation, and how to see the code on screen</span></summary><div class="more-body prose">
-<p>The example below is from the official documentation. Asked to raise a retry limit, Claude writes code that finds the file, edits it, and runs the tests. The last line returns the path of the edited file and the test output to Claude.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">javascript</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>const files = await $`rg -l "function retryPolicy" src`.text();
-const target = files.trim().split("\n")[0];
-await edit(target, "maxAttempts: 3", "maxAttempts: 5");
-({ edited: target, tests: $`npm test -- retryPolicy`.nothrow() });</code></pre></div>
-<p>The conversation shows the tool calls, such as the diff of an edit, in place of the code. To read the code, press <code>Ctrl+O</code> to open the transcript viewer and expand a collapsed Code row.</p>
-</div></details>
-<h3>What changes in the API request</h3>
-<p>Claude Code records the shape of each request it sends to the API in the session transcript. I compared the transcripts of a session with Code Mode off and a session with it on, in the same project.</p>
-<figure class="fig"><div class="canvas wide"><img src="claude-code-code-mode-token-measurement-assets/fig02-request-en.png" alt="Side by side: a session with Code Mode off sends 16 tool definitions with every request and goes back to the model after each tool result, and a session with Code Mode on sends 3 tools while one script calls several tools and returns only the needed result" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Request shape in sessions with Code Mode off and on</figcaption></figure>
-<div class="scroll"><table>
-<thead>
-<tr><th>Item</th><th>Code Mode off</th><th>Code Mode on</th></tr>
-</thead>
-<tbody>
-<tr><td>Tools in the API request</td><td class="num">16</td><td>3 (<code>REPL</code>, <code>Poll</code>, <code>advisor</code>)</td></tr>
-<tr><td>Size of the tool definitions</td><td class="num">74,886 characters</td><td>36,392 characters, of which the REPL description is 32,392</td></tr>
-<tr><td>Input tokens of the first request</td><td class="num">35.0k</td><td class="num">22.8k</td></tr>
-<tr><td>System tools estimate in <code>/context</code></td><td class="num">21.9k</td><td class="num">6.1k</td></tr>
-<tr><td>With 9 MCP tools connected</td><td>Names only at first, then 26 tools after ToolSearch loads the schemas</td><td>Still 3</td></tr>
-</tbody>
-</table></div>
-<p class="cap"><b>Table 1.</b> API requests in sessions with Code Mode off and on. v2.1.325, Sonnet 5.5, plugins and MCP servers removed</p>
-<p>A session with Code Mode off can also put several tool calls into one reply. Each request resends the tool definitions and the conversation so far, but that part is read from the prompt cache and billed at a low rate. These two points are why the measured results differed from what I expected. I covered how each request resends its prefix and how the cache relates to that in <a href="https://whchoi98.github.io/docs/techblog/aiml/claude-code-token-economy-01/" target="_blank" rel="noopener">Optimizing Claude Code token costs, Part 1</a>.</p>
-<h3>What the single REPL tool holds</h3>
-<p>The code Claude writes runs through a tool named <code>REPL</code>. There are fewer tools, but the existing ones are not gone. The REPL description holds TypeScript signatures of 15 tools, including Bash, Read, Edit, Write, Glob, Grep, and Agent. Twenty less used built-in tools are listed by name only, and <code>describeTool(name)</code> returns their schemas. MCP tools are not listed even by name, and the description says to find them with <code>searchTools</code>.</p>
-<p>The description also tells the model the cost structure directly. Each REPL call is a model round trip that rereads the whole conversation, while the work inside a script costs comparatively little. This confirms that fewer round trips is the design intent.</p>
-</div></section>
-
-<section class="sec" id="en-s3"><header class="sec-head"><h2>2. Results for tasks on built-in tools</h2><p class="lede">Most of the saving came from the smaller tool definitions carried by each request, and cost fell by less than tokens did.</p></header><div class="prose">
-<p>I ran the same tasks in a session with Code Mode off and a session with it on, and got the tokens by adding up the <code>usage</code> of each response in the session transcript. Both sessions used the same launch options, and only the session with Code Mode on had <code>CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1</code>.</p>
-<p>All 30 runs gave the right answer. In the API round trips column of the table below, the first value is the session with Code Mode off and the second is the session with it on.</p>
-<div class="scroll"><table>
-<thead>
-<tr><th>Task</th><th>API round trips</th><th>Total token change</th><th>Cost change</th></tr>
-</thead>
-<tbody>
-<tr><td>T1 Broken links</td><td class="num">3.0 to 2.0</td><td class="num">-56%</td><td class="num">-19%</td></tr>
-<tr><td>T2 Bulk edit</td><td class="num">3.0 to 3.0</td><td class="num">-34%</td><td class="num">-9%</td></tr>
-<tr><td>T3 To-do report</td><td class="num">2.0 to 2.0</td><td class="num">-34%</td><td class="num">-5%</td></tr>
-<tr><td>T4 Single read</td><td class="num">2.0 to 2.0</td><td class="num">-35%</td><td class="num">-12%</td></tr>
-<tr><td>T5 Bug fix</td><td class="num">3.7 to 3.0</td><td class="num">-45%</td><td class="num">-16%</td></tr>
-<tr><td><b>Total</b></td><td class="num">13.7 to 12.0</td><td class="num">-42%</td><td class="num">-13%</td></tr>
-</tbody>
-</table></div>
-<p class="cap"><b>Table 2.</b> Round trips, total tokens and cost of the five tasks on built-in tools. API round trips read Code Mode off, then on, as the mean of three runs per task</p>
-<p>Total tokens fell by 34% or more on all five tasks, but round trips fell on only two.</p>
-<ul>
-<li><b>Most of the saving comes from the tool definitions.</b> The first request's input is 12.2k tokens smaller in the session with Code Mode on, and that difference repeats on every round trip.</li>
-<li><b>The session with Code Mode off already batches.</b> It handled many files in one go with a Python script inside Bash or one <code>sed</code> line, and the session with Code Mode on did the same work with one REPL script.</li>
-<li><b>The token saving and the cost saving are different numbers.</b> Most of the tokens saved were cache read tokens, which are priced low. Turning a 42% token saving into a 42% cost saving is wrong.</li>
-<li><b>It was not faster.</b> Turn time was the same or longer.</li>
-</ul>
-<details class="more"><summary><span>How I measured: the launch command, the conditions, the tasks, and the script that reads the tokens</span></summary><div class="more-body prose">
-<p>Code Mode does not work with <code>-p</code> and does not start while OpenTelemetry is on. Neither headless runs nor OTel metrics, my usual tools, were available, so I changed the method.</p>
-<p>I started each interactive session in a pseudo-terminal (PTY) and read the screen with terminal emulation libraries (pexpect, pyte) to get past the confirmation and permission screens. This is the launch command.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>claude --session-id &lt;uuid&gt; --setting-sources project,local --strict-mcp-config --model sonnet "&lt;prompt&gt;"</code></pre></div>
+<details class="more"><summary><span>The test setup and the tasks: versions and release date, model, number of runs, and conditions</span></summary><div class="more-body prose">
+<p>v2.1.323, which added Code Mode, was published to npm on November 12, 2026. The version I measured was v2.1.325, the model was Sonnet 5.5, and there were 54 measured runs.</p>
 <div class="scroll"><table>
 <thead>
 <tr><th>Item</th><th>Value</th></tr>
@@ -656,6 +623,74 @@ await edit(target, "maxAttempts: 3", "maxAttempts: 5");
 </tbody>
 </table></div>
 <p class="cap">Tasks used. T uses built-in tools, M uses MCP tools, S is a multi-turn session</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><h2>1. What Code Mode changes</h2><p class="lede">The tools in each API request go from 16 to 3, but the existing tools are not gone and sit inside the description of the single REPL tool.</p></header><div class="prose">
+<p>Both things Code Mode aims to cut, round trips and tool definitions, show up in the API requests. So before comparing tokens, I first checked what leaves the request and what stays when Code Mode is on.</p>
+<p>According to the <a href="https://code.claude.com/docs/en/code-mode" target="_blank" rel="noopener">official documentation</a>, without Code Mode Claude asks for tool calls such as Bash, Read, or Edit directly and reads each result before it decides what to do next. With Code Mode, Claude writes JavaScript that makes the tool calls, and Claude Code runs that code in the session. One piece of code can run commands in parallel, pass one result to the next call, and return only the part that Claude needs to read.</p>
+<details class="more"><summary><span>The example from the documentation, and how to see the code on screen</span></summary><div class="more-body prose">
+<p>The example below is from the official documentation. Asked to raise a retry limit, Claude writes code that finds the file, edits it, and runs the tests. The last line returns the path of the edited file and the test output to Claude.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">javascript</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>const files = await $`rg -l "function retryPolicy" src`.text();
+const target = files.trim().split("\n")[0];
+await edit(target, "maxAttempts: 3", "maxAttempts: 5");
+({ edited: target, tests: $`npm test -- retryPolicy`.nothrow() });</code></pre></div>
+<p>The conversation shows the tool calls, such as the diff of an edit, in place of the code. To read the code, press <code>Ctrl+O</code> to open the transcript viewer and expand a collapsed Code row.</p>
+</div></details>
+<h3>What changes in the API request</h3>
+<p>Claude Code records the shape of each request it sends to the API in the session transcript. I compared the transcripts of a session with Code Mode off and a session with it on, in the same project.</p>
+<figure class="fig"><div class="canvas wide"><img src="claude-code-code-mode-token-measurement-assets/fig02-request-en.png" alt="Side by side: a session with Code Mode off sends 16 tool definitions with every request and goes back to the model after each tool result, and a session with Code Mode on sends 3 tools while one script calls several tools and returns only the needed result" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Request shape in sessions with Code Mode off and on</figcaption></figure>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Code Mode off</th><th>Code Mode on</th></tr>
+</thead>
+<tbody>
+<tr><td>Tools in the API request</td><td class="num">16</td><td>3 (<code>REPL</code>, <code>Poll</code>, <code>advisor</code>)</td></tr>
+<tr><td>Size of the tool definitions</td><td class="num">74,886 characters</td><td>36,392 characters, of which the REPL description is 32,392</td></tr>
+<tr><td>Input tokens of the first request</td><td class="num">35.0k</td><td class="num">22.8k</td></tr>
+<tr><td>System tools estimate in <code>/context</code></td><td class="num">21.9k</td><td class="num">6.1k</td></tr>
+<tr><td>With 9 MCP tools connected</td><td>Names only at first, then 26 tools after ToolSearch loads the schemas</td><td>Still 3</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> API requests in sessions with Code Mode off and on. v2.1.325, Sonnet 5.5, plugins and MCP servers removed</p>
+<p>Next to the number of tools, the row to read in Table 1 is the input tokens of the first request. The first request of the session with Code Mode on is smaller by the tool definitions it no longer carries.</p>
+<p>A session with Code Mode off can also put several tool calls into one reply. Each request resends the tool definitions and the conversation so far, but that part is read from the prompt cache and billed at a low rate. These two points are why the measured results differed from what I expected.</p>
+<p>The prompt cache stores the prefix of a request, and when the next request starts with the same prefix, that part is read from the cache without being processed again. I covered how each request resends its prefix and how the cache relates to that in <a href="https://whchoi98.github.io/docs/techblog/aiml/claude-code-token-economy-01/" target="_blank" rel="noopener">Optimizing Claude Code token costs, Part 1</a>.</p>
+<h3>What the single REPL tool holds</h3>
+<p>The code Claude writes runs through a tool named <code>REPL</code>. There are fewer tools, but the existing ones are not gone.</p>
+<p>The REPL description holds TypeScript signatures of 15 tools, including Bash, Read, Edit, Write, Glob, Grep, and Agent. Twenty less used built-in tools are listed by name only, and <code>describeTool(name)</code> returns their schemas. MCP tools are not listed even by name, and the description says to find them with <code>searchTools</code>.</p>
+<p>The description also tells the model the cost structure directly. Each REPL call is a model round trip that rereads the whole conversation, while the work inside a script costs comparatively little. This confirms that fewer round trips is the design intent.</p>
+<p>The request gets lighter, but MCP tools are not in the description even by name, so they have to be found before they can be used. That difference is what made the results for tasks on built-in tools and tasks on MCP tools come out differently.</p>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><h2>2. Results for tasks on built-in tools</h2><p class="lede">Most of the saving came from the smaller tool definitions carried by each request, and cost fell by less than tokens did.</p></header><div class="prose">
+<p>The design intent of Code Mode is fewer round trips. So on five tasks that use only built-in tools, I checked how many tokens were saved and also whether the saving came from round trips or from tool definitions.</p>
+<p>I ran the same tasks in a session with Code Mode off and a session with it on, and got the tokens by adding up the <code>usage</code> of each response in the session transcript. Both sessions used the same launch options, and only the session with Code Mode on had <code>CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1</code>. Total tokens are the sum of input, cache write, cache read, and output tokens, and cost is the API-price equivalent that Claude Code wrote to the session transcript.</p>
+<p>All 30 runs gave the right answer. In the API round trips column of the table below, the first value is the session with Code Mode off and the second is the session with it on.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Task</th><th>API round trips</th><th>Total token change</th><th>Cost change</th></tr>
+</thead>
+<tbody>
+<tr><td>T1 Broken links</td><td class="num">3.0 to 2.0</td><td class="num">-56%</td><td class="num">-19%</td></tr>
+<tr><td>T2 Bulk edit</td><td class="num">3.0 to 3.0</td><td class="num">-34%</td><td class="num">-9%</td></tr>
+<tr><td>T3 To-do report</td><td class="num">2.0 to 2.0</td><td class="num">-34%</td><td class="num">-5%</td></tr>
+<tr><td>T4 Single read</td><td class="num">2.0 to 2.0</td><td class="num">-35%</td><td class="num">-12%</td></tr>
+<tr><td>T5 Bug fix</td><td class="num">3.7 to 3.0</td><td class="num">-45%</td><td class="num">-16%</td></tr>
+<tr><td><b>Total</b></td><td class="num">13.7 to 12.0</td><td class="num">-42%</td><td class="num">-13%</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Round trips, total tokens and cost of the five tasks on built-in tools. API round trips read Code Mode off, then on, as the mean of three runs per task. The full values, with output tokens and turn time, are in the folding box</p>
+<p>Total tokens fell by 34% or more on all five tasks, but round trips fell on only two.</p>
+<p>Most of the saving comes from the tool definitions. The first request's input is 12.2k tokens smaller in the session with Code Mode on, and that difference repeats on every round trip. For the three tasks with the same number of round trips, this difference explains the whole saving.</p>
+<p>The session with Code Mode off already batches. It handled many files in one go with a Python script inside Bash or one <code>sed</code> line, and the session with Code Mode on did the same work with one REPL script.</p>
+<p>The token saving and the cost saving are different numbers. Most of the tokens saved were cache read tokens, which are priced low. Turning a 42% token saving into a 42% cost saving is wrong.</p>
+<p>It was not faster. Turn time was the same or longer. So what to expect from Code Mode on work that is mostly built-in tools is a saving in tokens and cost, and the size of the saving should be read from the cost change in the table.</p>
+<details class="more"><summary><span>How I measured: the launch command and the script that reads the tokens</span></summary><div class="more-body prose">
+<p>Code Mode does not work with <code>-p</code> and does not start while OpenTelemetry is on. Neither headless runs nor OTel metrics, my usual tools, were available, so I changed the method.</p>
+<p>I started each interactive session in a pseudo-terminal (PTY) and read the screen with terminal emulation libraries (pexpect, pyte) to get past the confirmation and permission screens. This is the launch command.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>claude --session-id &lt;uuid&gt; --setting-sources project,local --strict-mcp-config --model sonnet "&lt;prompt&gt;"</code></pre></div>
+<p>The measurement conditions and the task list are in the folding box of the first chapter.</p>
 <h3>Reading tokens from the session transcript</h3>
 <p>A session transcript is stored under <code>~/.claude/projects/</code> in a file named after the session ID, one JSON object per line. From what I saw in v2.1.325 transcripts, an assistant line with a <code>requestId</code> is an API response, and <code>message.usage</code> holds its tokens. One response is written across several lines, so group by <code>message.id</code> to avoid counting it twice. A tool call made inside a Code Mode script is written as a line without a <code>requestId</code>, with zero tokens.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">python</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>import json, sys
@@ -711,6 +746,7 @@ const t = await $`npm test 2&gt;&amp;1`.nothrow();
 </div></section>
 
 <section class="sec" id="en-s4"><header class="sec-head"><h2>3. Results for tasks on MCP tools</h2><p class="lede">MCP tools are not in the prompt in Code Mode, so finding them took extra round trips, and cost fell only on the task with the most calls.</p></header><div class="prose">
+<p>MCP tools are external tools added to Claude Code by connecting an MCP server, and the REPL description in Code Mode does not list them even by name. So I checked separately whether the saving on built-in tools also appears on tasks that use MCP tools. The test used an MCP test server with 9 read-only tools that look up orders, customers, products, inventory, and shipments.</p>
 <p>All 18 runs gave the right answer.</p>
 <div class="scroll"><table>
 <thead>
@@ -723,9 +759,9 @@ const t = await $`npm test 2&gt;&amp;1`.nothrow();
 <tr><td><b>Total</b></td><td class="num">11.0 to 18.0</td><td class="num">+19%</td><td class="num">+5%</td></tr>
 </tbody>
 </table></div>
-<p class="cap"><b>Table 3.</b> Round trips, total tokens and cost of the three tasks on MCP tools. API round trips read Code Mode off, then on, as the mean of three runs per task</p>
+<p class="cap"><b>Table 3.</b> Round trips, total tokens and cost of the three tasks on MCP tools. API round trips read Code Mode off, then on, as the mean of three runs per task. The full values, with output tokens and turn time, are in the folding box</p>
 <figure class="fig"><div class="canvas wide"><img src="claude-code-code-mode-token-measurement-assets/fig01-overview-en.png" alt="Bar chart of total tokens for eight tasks in sessions with Code Mode off and on. The five tasks on built-in tools used 34% to 56% fewer tokens, and the three tasks on MCP tools ranged from 6% fewer to 79% more" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Total tokens per task. Every task on built-in tools used fewer tokens, and the tasks on MCP tools went both ways</figcaption></figure>
-<p>On all three tasks the session with Code Mode on made more round trips. The reason is that MCP tools are not in the prompt in Code Mode. With the MCP server connected, the first request of the session with Code Mode on grew by only 17 tokens. The session with it off grew by 150 tokens for the list of tool names. According to the <a href="https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search" target="_blank" rel="noopener">MCP documentation</a>, tool search is the default in that session as well, so only tool names load at the start.</p>
+<p>On all three tasks the session with Code Mode on made more round trips. The reason is that MCP tools are not in the prompt in Code Mode.</p>
 <p>Figure 3 lays out one run of M2, the task with two calls, in round-trip order. The session with Code Mode off got the schemas with one ToolSearch, called the two tools in parallel in one reply, and finished in 3 round trips. The session with Code Mode on took 7.</p>
 <figure class="fig"><div class="canvas wide"><img src="claude-code-code-mode-token-measurement-assets/fig03-mcp-roundtrips-en.png" alt="For a task that looks up one order, a session with Code Mode off finishes in 3 round trips: tool search, parallel calls, answer. A session with Code Mode on takes 7: tool search, listing tools, a call refused for a wrong argument name, a second call, a schema lookup, the shipment lookup, answer" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 3.</b> Round trips of task M2, which looks up one order. The record of a single run</figcaption></figure>
 <details class="more"><summary><span>The six scripts the session with Code Mode on wrote in turn for M2</span></summary><div class="more-body prose">
@@ -743,13 +779,10 @@ const d = await describeTool('mcp__acme__get_shipment'); d.inputSchema
 // 6. shipment lookup
 await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 </div></details>
-<ul>
-<li><b>Round trips go to discovery.</b> The session with Code Mode on spent its first two or three round trips on <code>searchTools</code>, <code>tools.list()</code>, and <code>describeTool</code>.</li>
-<li><b>The session with Code Mode off saves round trips with parallel calls.</b> Counted in round trips, Code Mode had no advantage.</li>
-<li><b>The advantage is in output tokens.</b> On M3, with 31 calls, the session with Code Mode on finished with one loop and wrote fewer output tokens, so cost fell 24% even with more round trips.</li>
-<li><b>With few calls, only the discovery cost is left.</b> M2, with just two calls, used 79% more total tokens.</li>
-</ul>
-<details class="more"><summary><span>The full results and the numbers behind them: judging the answers, parallel calls, output tokens</span></summary><div class="more-body prose">
+<p>The session with Code Mode on spends round trips on discovery. Its first two or three round trips went to <code>searchTools</code>, <code>tools.list()</code>, and <code>describeTool</code>. The session with Code Mode off saves round trips with parallel calls, so counted in round trips, Code Mode had no advantage.</p>
+<p>The advantage is in output tokens. On M3, with 31 calls, the session with Code Mode on finished with one loop and wrote fewer output tokens, so cost fell 24% even with more round trips. With few calls, only the discovery cost is left. M2, with just two calls, used 79% more total tokens.</p>
+<p>So for tasks on MCP tools, the measure to judge by is how many times one task calls the tools. Repetitive work that calls them dozens of times may cost less, and short lookups that call them once or twice used more tokens and cost more.</p>
+<details class="more"><summary><span>The full results and the numbers behind them: growth of the first request, judging the answers, parallel calls, output tokens</span></summary><div class="more-body prose">
 <p>The full results with output tokens, cost and turn time. In each cell the first value is the session with Code Mode off and the second is the session with it on.</p>
 <div class="scroll"><table>
 <thead>
@@ -763,6 +796,7 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 </tbody>
 </table></div>
 <p class="cap">Results for the three tasks on MCP tools. Each cell reads Code Mode off, then on, as the mean of three runs per task. Cost is the API-price equivalent</p>
+<p>With the MCP server connected, the first request of the session with Code Mode on grew by only 17 tokens. The session with it off grew by 150 tokens for the list of tool names. According to the <a href="https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search" target="_blank" rel="noopener">MCP documentation</a>, tool search is the default in that session as well, so only tool names load at the start.</p>
 <p>For four runs of M3, the checking script also counted product IDs that the answer mentioned in its explanatory sentences. I fixed the checking script and judged those runs again from the saved answers.</p>
 <p>Not knowing the shape of a result, the session with Code Mode on also wrote scripts that allowed for several names, such as <code>o.items||o.lines||o.lineItems</code>. After ToolSearch returned the schemas, the session with Code Mode off put 10 or 30 calls into one reply.</p>
 <p>On M3, with 31 calls, the session with Code Mode off had to write out 30 tool call blocks, so its output averaged 2,338 tokens. The session with Code Mode on finished with one loop and averaged 1,011. Output tokens are priced high, so cost fell even with more round trips.</p>
@@ -788,6 +822,7 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 
 <section class="sec" id="en-s5"><header class="sec-head"><h2>4. Permission rules and hooks</h2><p class="lede">In default mode the deny rule and the PreToolUse hook applied to each tool call inside the script as usual.</p></header><div class="prose">
 <p>If one script calls tools dozens of times, it matters whether the permission rules still apply. According to the documentation, each tool call that Claude's code makes goes through the <code>deny</code> and <code>ask</code> permission rules and the <code>PreToolUse</code> hooks. In auto mode the classifier reviews the code before it runs, not each tool call.</p>
+<p>A permission rule is a setting that denies a given tool call or makes Claude Code ask for approval, and a <code>PreToolUse</code> hook is a user command that runs right before a tool call. Of the permission modes, default has the user approve calls on an approval screen, and auto has a classifier decide.</p>
 <p>I set a deny rule for <code>curl</code> and a <code>PreToolUse</code> hook that logs every tool call, then had Claude run <code>git --version</code> and <code>curl --version</code>.</p>
 <div class="scroll"><table>
 <thead>
@@ -811,6 +846,7 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 <div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>Code Mode (experimental) is on · this session can be resumed only with Code Mode on</code></pre></div>
 <p><code>/status</code> shows the state too. On my screen it showed <code>Code Mode: on (experimental)</code> together with a note that the variable was read from the shell environment.</p>
 </div></details>
+<p>The requirements in the official documentation cover the account, the model, the surface, and settings that cannot be on at the same time, so check whether your environment meets them before enabling it.</p>
 <details class="more"><summary><span>The requirements in the official documentation: version, account, organization, model, surface, and settings that cannot be on with it</span></summary><div class="more-body prose">
 <p>These are the requirements stated in the official documentation.</p>
 <ul>
@@ -825,11 +861,7 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 <p>A Code Mode session also cannot use Remote Control, Claude in Chrome, or computer use. The session cannot be moved to the Desktop app or turned into a background session. Code that does not run in the background stops after ten minutes.</p>
 </div></details>
 <h3>Checking on screen when it does not start</h3>
-<p>When a condition is not met, Claude Code starts without Code Mode and shows <code>Code Mode (experimental) isn't available</code> with the reason near the top of the session.</p>
-<p>My machine normally exports usage to an OpenTelemetry Collector, so setting the environment variable alone did not turn Code Mode on. It started once I left the user settings as they were and overrode only the telemetry variable to 0 with <code>--settings</code>.</p>
-<p>If collecting usage is your organization's policy, I recommend not using this method. The usage of a session started this way is not sent to OpenTelemetry.</p>
-<details class="more"><summary><span>The start conditions I tested, and the command that overrides only the telemetry variable</span></summary><div class="more-body prose">
-<p>This is what the start screen showed, with no prompt sent.</p>
+<p>When a condition is not met, Claude Code starts without Code Mode and shows <code>Code Mode (experimental) isn't available</code> with the reason near the top of the session. Table 5 lists what the start screen showed, with no prompt sent.</p>
 <div class="scroll"><table>
 <thead>
 <tr><th>Condition</th><th>Result</th><th>Reason shown on screen</th></tr>
@@ -842,7 +874,11 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 <tr><td>1 in the shell, 0 in <code>--settings</code></td><td><span class="pill warn">Disabled</span></td><td>No message</td></tr>
 </tbody>
 </table></div>
-<p class="cap">Start conditions tested. Checked on November 15, 2026 with v2.1.325</p>
+<p class="cap"><b>Table 5.</b> Start conditions tested. Checked on November 15, 2026 with v2.1.325</p>
+<p>In the table, <code>claude -p</code> is the headless run that executes one prompt and exits, and OpenTelemetry export is the setting that sends usage metrics to a collector.</p>
+<p>My machine normally exports usage to an OpenTelemetry Collector, so setting the environment variable alone did not turn Code Mode on. It started once I left the user settings as they were and overrode only the telemetry variable to 0 with <code>--settings</code>.</p>
+<p>If collecting usage is your organization's policy, I recommend not using this method. The usage of a session started this way is not sent to OpenTelemetry.</p>
+<details class="more"><summary><span>The command that overrides only the telemetry variable</span></summary><div class="more-body prose">
 <p>The command that leaves the user settings as they are and overrides only the telemetry variable to 0 with <code>--settings</code>.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 claude --settings '{"env":{"CLAUDE_CODE_ENABLE_TELEMETRY":"0"}}'</code></pre></div>
 </div></details>
@@ -868,7 +904,7 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 <li><b>If you mostly do short lookups that call an MCP tool once or twice</b>, leaving it disabled is better. On M2, the task with the fewest calls, both total tokens and cost rose.</li>
 <li><b>With Amazon Bedrock, <code>claude -p</code> automation, or usage collected through OpenTelemetry</b>, it cannot be used for now.</li>
 </ul>
-<p>The measurements are limited to one model, Sonnet 5.5, three runs per task, and short tasks.</p>
+<p>The measurements are limited to one model, Sonnet 5.5, three runs per task, and short tasks. I did not check long sessions, an MCP server with output schemas, or blocking through the organization's managed settings.</p>
 <details class="more"><summary><span>Limitations: the model measured, repetitions, task size, configuration, and conditions not tested</span></summary><div class="more-body prose">
 <ul>
 <li><b>Model measured</b>: Code Mode supports Opus 5.5, Sonnet 5.5, Haiku 5.5, and Fable 5.2, but this post measured only Sonnet 5.5. The other three models may batch calls differently, so their results may differ.</li>
@@ -881,7 +917,8 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 </ul>
 </div></details>
 <details class="more"><summary><span>Carrying over numbers from another implementation</span></summary><div class="more-body prose">
-<p>The name Code Mode is used by other tools too. The <a href="https://mcp-toolkit.nuxt.dev/advanced/code-mode" target="_blank" rel="noopener">Nuxt MCP Toolkit documentation</a> reports that a Claude Sonnet benchmark (9 tools, 7 tasks) saved 15% of total tokens overall and up to 33% on complex batch operations. That feature is implemented on the MCP server side, and the documentation does not give the model version, the definition of total tokens, or the raw data. It is hard to carry those numbers over as the saving to expect from Claude Code. In my measurement, the condition with a 9-tool MCP server ended with more total tokens.</p>
+<p>The name Code Mode is used by other tools too. The <a href="https://mcp-toolkit.nuxt.dev/advanced/code-mode" target="_blank" rel="noopener">Nuxt MCP Toolkit documentation</a> reports that a Claude Sonnet benchmark (9 tools, 7 tasks) saved 15% of total tokens overall and up to 33% on complex batch operations.</p>
+<p>That feature is implemented on the MCP server side, and the documentation does not give the model version, the definition of total tokens, or the raw data. It is hard to carry those numbers over as the saving to expect from Claude Code. In my measurement, the condition with a 9-tool MCP server ended with more total tokens.</p>
 </div></details>
 <p>How many tokens Code Mode saves depended on which tools the task used. On tasks that use only built-in tools, total tokens fell because each request carries fewer tool definitions. On tasks that use MCP tools, the round trips spent finding tools added up to more total tokens. In both cases cost changed less than tokens did.</p>
 <p>The design intent of fewer round trips is clear, but a session with Code Mode off already cuts round trips with one shell line and with parallel calls. In my measurement, what made the difference was the size of the tool definitions carried by each request more than the number of round trips. Before you turn it on for your own work, I recommend comparing the tokens of the two modes yourself from the session transcripts.</p>
@@ -903,7 +940,8 @@ await tools.mcp__acme__get_shipment({orderId:"ORD-1017"})</code></pre></div>
 <ul>
 <li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
 </ul>
-<p><span class="l-ko">이 글의 수치는 2026년 11월 15일에 Claude Code v2.1.325, Sonnet 5.5, Claude 구독 계정으로 측정한 값입니다. 작업마다 모드별로 3회 실행한 평균이며 비용은 Claude Code가 세션 기록에 남긴 API 요금 기준 환산치입니다. 공식 문서와 Changelog는 2026년 11월 16일에 확인했습니다. Code Mode는 실험 기능이어서 수치와 동작이 이후 버전에서 달라질 수 있습니다.</span><span class="l-en">The numbers in this post were measured on November 15, 2026 with Claude Code v2.1.325, Sonnet 5.5, and a Claude subscription account. Each is the mean of three runs per task and mode, and cost is the API-price equivalent that Claude Code wrote to the session transcript. The official documentation and changelog were checked on November 16, 2026. Code Mode is experimental, so the numbers and behavior can change in later versions.</span></p>
+<p><span class="l-ko">이 글의 수치는 2026년 11월 15일에 Claude Code v2.1.325, Sonnet 5.5, Claude 구독 계정으로 측정한 값입니다. 작업마다 모드별로 3회 실행한 평균이며 비용은 Claude Code가 세션 기록에 남긴 API 요금 기준 환산치입니다.</span><span class="l-en">The numbers in this post were measured on November 15, 2026 with Claude Code v2.1.325, Sonnet 5.5, and a Claude subscription account. Each is the mean of three runs per task and mode, and cost is the API-price equivalent that Claude Code wrote to the session transcript.</span></p>
+<p><span class="l-ko">공식 문서와 Changelog는 2026년 11월 16일에 확인했습니다. Code Mode는 실험 기능이어서 수치와 동작이 이후 버전에서 달라질 수 있습니다.</span><span class="l-en">The official documentation and changelog were checked on November 16, 2026. Code Mode is experimental, so the numbers and behavior can change in later versions.</span></p>
 </footer>
 
 </div>
