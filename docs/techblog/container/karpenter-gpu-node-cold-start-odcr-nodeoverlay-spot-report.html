@@ -1,0 +1,1616 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Karpenter 1.15 GPU 노드 운영 1부: 콜드 스타트, 예약 용량, Spot 중단</title>
+<meta name="description" content="Karpenter 1.15로 GPU 노드를 확보하는 과정을 콜드 스타트, 예약 용량, NodeOverlay 가격 조정, Spot 중단으로 나누어 직접 테스트했습니다. 디스크 성능을 높이고 FastImagePull을 활성화하면 콜드 스타트가 절반 이하로 줄었습니다. 예약 용량과 Spot을 사용할 때 미리 정해 둘 조건도 정리했습니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/container/karpenter-gpu-node-cold-start-odcr-nodeoverlay-spot/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+/* 고지: 게시일 줄 아래에 한 줄을 통째로 쓴다. 옮겨 싣는 글에는 없다 */
+.meta-top .notice{flex-basis:100%}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:4px 0 0;font-size:17px;line-height:1.6;color:var(--ink)}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 맥 터미널 창 모양의 상자. 제목 줄에 창 버튼 셋, 언어 이름, 복사 버튼이 있고 두 테마에서 같은 어두운 창이다 */
+.snippet{border:1px solid #404754;border-radius:10px;background:#181d25;color:#edf1f7;overflow:hidden;min-width:0;color-scheme:dark}
+.snippet-bar{display:flex;align-items:center;gap:12px;min-height:40px;padding:6px 10px 6px 14px;background:linear-gradient(#343b46,#292f39);border-bottom:1px solid #141922}
+.snippet-bar::before{content:"";flex:0 0 auto;width:11px;height:11px;margin-right:36px;border-radius:50%;background:#ff5f57;box-shadow:18px 0 0 #febc2e,36px 0 0 #28c840}
+.snippet-bar .lang{flex:1 1 auto;min-width:0;font-family:var(--f-mono);font-size:12px;color:#aab7c8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent;color:inherit}
+button.copy{flex:0 0 auto;font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid #8d99a8;border-radius:6px;background:transparent;color:#e5e9ef;cursor:pointer}
+button.copy:hover{background:#414d5c;border-color:#e5e9ef}
+button.copy:focus-visible{outline:2px solid #e5e9ef;outline-offset:2px}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:#7fd6a1;color:#7fd6a1}
+/* 접는 상자: 명령, 로그, 전체 결과처럼 따라 하거나 검증하려는 독자가 펼쳐 보는 내용 */
+details.more{border:1px solid var(--line);border-radius:10px;background:var(--surface);min-width:0}
+details.more>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;font-size:13.5px;font-weight:700;color:var(--ink);cursor:pointer;list-style:none;border-radius:10px}
+details.more>summary::-webkit-details-marker{display:none}
+details.more>summary::before{content:"";flex:none;width:6px;height:6px;margin-left:2px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s}
+details.more[open]>summary::before{transform:rotate(45deg)}
+details.more>summary::after{content:"펼치기";margin-left:auto;font-size:12px;font-weight:400;color:var(--muted);white-space:nowrap}
+details.more[open]>summary::after{content:"접기"}
+html[data-lang="en"] details.more>summary::after{content:"Show"}
+html[data-lang="en"] details.more[open]>summary::after{content:"Hide"}
+details.more>summary:hover{color:var(--accent)}
+details.more[open]>summary{background:var(--soft);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.more-body{padding:16px 16px 18px}
+.more-body>:first-child{margin-top:0}
+.prose>details.more{margin-top:20px}
+.prose>details.more+*{margin-top:20px}
+.prose>details.more+details.more{margin-top:8px}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{font-weight:700;white-space:nowrap}
+.pill.good{color:var(--good)}
+.pill.warn{color:var(--warn)}
+.pill.bad{color:var(--bad)}
+.pill.info{color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy,details.more>summary::after{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  .snippet{background:#ffffff;color:#15202b;border-color:#d9e0e7}
+  .snippet-bar{background:none;border-bottom-color:#d9e0e7}
+  .snippet-bar::before{display:none}
+  .snippet-bar .lang{color:#5a6774}
+  details.more{break-inside:auto}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-21</span><span class="l-en">Published 2026-12-21</span></span><span>Container</span><span><span class="l-ko">읽는 시간 10분</span><span class="l-en">10 min read</span></span><span class="wide basis" data-storyline="measure"><span class="l-ko">직접 테스트: 오레곤 리전 Amazon EKS 1.37과 Karpenter 1.15.5, GPU 인스턴스 g5.xlarge, g5.2xlarge, g6.xlarge, g6.2xlarge, g4dn.xlarge, 콜드 스타트는 조건당 3회에서 5회, Spot 중단은 3회, 예약 용량과 가격 조정은 1회 실행</span><span class="l-en">Tested first-hand: Amazon EKS 1.37 and Karpenter 1.15.5 in the Oregon Region, GPU instances g5.xlarge, g5.2xlarge, g6.xlarge, g6.2xlarge and g4dn.xlarge, 3 to 5 runs per cold start condition, 3 Spot interruption runs, 1 run each for reserved capacity and price adjustment</span></span><span class="wide notice"><span class="l-ko">이 글은 AWS의 공식 입장과 무관하며 개인이 테스트한 환경과 결과입니다.</span><span class="l-en">This post does not represent the official position of AWS. It reports the environment and the results of the author's own tests.</span></span></div>
+<h1><span class="l-ko">Karpenter 1.15 GPU 노드 운영 1부: 콜드 스타트, 예약 용량, Spot 중단</span><span class="l-en">Operating GPU nodes with Karpenter 1.15, Part 1: Cold start, reserved capacity, and Spot interruption</span></h1>
+<p class="thesis"><span class="l-ko">GPU 노드를 필요한 때에 만드는 구성에서는 노드가 준비되는 시간과 용량을 얻는 방법이 응답 시간과 비용을 결정합니다. Amazon EKS에서 노드를 자동으로 만드는 Karpenter 1.15로 GPU 노드를 확보하는 과정을 콜드 스타트, 예약 용량, 가격 조정, Spot 중단의 네 단계로 나누어 직접 테스트했습니다.
+<br><br>
+콜드 스타트를 가장 크게 줄인 것은 노드의 디스크 설정이었습니다. 컨테이너 이미지를 병렬로 받는 FastImagePull은 기본 성능의 gp3 볼륨에서는 전체 시간을 줄이지 못했고 IOPS와 처리량을 높인 볼륨에서는 이미지 pull을 156초에서 76초로 줄였습니다.
+<br><br>
+큰 이미지와 모델을 받는 GPU 노드에는 FastImagePull과 함께 루트 볼륨의 성능을 높이는 것을 권고합니다. 용량을 미리 예약하는 ODCR(On-Demand Capacity Reservation)을 사용할 때는 예약이 끝난 뒤 Pod가 다른 용량으로 넘어가도 되는지를 먼저 정해야 합니다.</span><span class="l-en">When GPU nodes are created only when they are needed, the time a node takes to get ready and the way it gets capacity decide the response time and the cost. I tested how Karpenter 1.15, which creates nodes automatically on Amazon EKS, gets GPU nodes, in four steps: cold start, reserved capacity, price adjustment, and Spot interruption.
+<br><br>
+What cut the cold start most was the disk setting of the node. FastImagePull, which downloads a container image in parallel, did not cut the total time on a gp3 volume at its baseline performance, and on a volume with higher IOPS and throughput it cut the image pull from 156 seconds to 76 seconds.
+<br><br>
+For GPU nodes that download a large image and model, I recommend raising the performance of the root volume together with FastImagePull. When you use an ODCR (On-Demand Capacity Reservation), which reserves capacity in advance, decide first whether a Pod may move to other capacity after the reservation ends.</span></p>
+<div class="tags"><span>#Karpenter</span><span>#Amazon EKS</span><span>#GPU</span><span>#FastImagePull</span><span>#ODCR</span><span>#NodeOverlay</span><span>#Spot</span><span>#AWS FIS</span></div>
+<ul class="facts"><li><span class="l-ko"><b>콜드 스타트</b>: g5.2xlarge에서 노드 요청부터 서빙 Pod의 준비까지 걸린 시간은 gp3 볼륨의 성능을 높이고 FastImagePull을 활성화했을 때 632초에서 290초로 줄었습니다.</span><span class="l-en"><b>Cold start</b>: On g5.2xlarge the time from the node request to a ready serving Pod fell from 632 seconds to 290 seconds with higher gp3 volume performance and FastImagePull enabled.</span></li><li><span class="l-ko"><b>인스턴스 스토어</b>: 테스트한 g5.2xlarge와 g6.2xlarge의 인스턴스 스토어는 NVMe가 1개여서 RAID0로 묶어도 FastImagePull이 이미지 pull을 줄인 폭은 8초 이내였습니다.</span><span class="l-en"><b>Instance store</b>: The instance store of the g5.2xlarge and g6.2xlarge I tested is a single NVMe disk, so even as RAID0 FastImagePull cut the image pull by 8 seconds or less.</span></li><li><span class="l-ko"><b>예약 용량</b>: Karpenter는 ODCR로 예약한 2 대를 먼저 채웠고 예약을 취소하자 7초 안에 노드의 레이블이 on-demand로 바뀌었으며 실행 중인 Pod는 그대로였습니다.</span><span class="l-en"><b>Reserved capacity</b>: Karpenter filled the two instances reserved by the ODCR first, and within 7 seconds of the cancellation the node label changed to on-demand while the running Pods stayed as they were.</span></li><li><span class="l-ko"><b>가격 조정</b>: Karpenter가 비교하는 가격을 덮어쓰는 리소스인 NodeOverlay로 g5의 가격을 60% 낮추자 선택되는 인스턴스가 g4dn.xlarge에서 g5.xlarge로 바뀌었습니다.</span><span class="l-en"><b>Price adjustment</b>: When a NodeOverlay, a resource that overrides the price Karpenter compares, lowered the g5 price by 60%, the selected instance changed from g4dn.xlarge to g5.xlarge.</span></li><li><span class="l-ko"><b>Spot 중단</b>: 중단 알림을 받은 Karpenter는 약 2초 뒤 대체 노드를 요청했고 체크포인트를 저장한 작업은 54~56초 뒤 같은 step에서 재개됐습니다.</span><span class="l-en"><b>Spot interruption</b>: After the interruption notice Karpenter requested a replacement node in about 2 seconds, and the job that saved a checkpoint resumed from the same step 54 to 56 seconds later.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">필요한 때에 만드는 GPU 노드의 준비 시간과 용량 확보</a><a href="#ko-s2">1. 콜드 스타트의 단계별 시간</a><a href="#ko-s3">2. 예약 용량 우선 배치와 ODCR 만료</a><a href="#ko-s4">3. NodeOverlay 가격 조정</a><a href="#ko-s5">4. Spot 중단 알림에서 재개까지</a><a href="#ko-s6">5. 비용과 시간으로 본 판단</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">Readiness time and capacity for GPU nodes created on demand</a><a href="#en-s2">1. Cold start time by phase</a><a href="#en-s3">2. Reserved capacity first, and ODCR expiry</a><a href="#en-s4">3. NodeOverlay price adjustment</a><a href="#en-s5">4. From the Spot interruption notice to the resumed job</a><a href="#en-s6">5. Verdict by cost and time</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>필요한 때에 만드는 GPU 노드의 준비 시간과 용량 확보</h2></header><div class="prose">
+<p>GPU 인스턴스는 시간당 요금이 높아서 추론과 학습 워크로드의 GPU 노드는 요청이 있을 때 만들고 끝나면 지우는 구성이 많습니다. 이 구성에서는 노드를 새로 만들 때 걸리는 시간과 그때 용량을 얻는 방법이 응답 시간과 비용을 함께 결정합니다.</p>
+<p>이 글은 Amazon EKS에서 노드를 자동으로 만드는 Karpenter 1.15로 GPU 노드를 확보하는 과정을 네 단계로 나누어 직접 테스트한 결과입니다. 시간을 가장 크게 줄인 것은 노드의 디스크 설정이었습니다. 컨테이너 이미지를 병렬로 받는 FastImagePull은 gp3 볼륨의 성능을 높였을 때만 효과가 컸습니다. 예약 용량, 가격 조정, Spot 중단 처리는 문서대로 동작했고 운영 전에 정해 둘 조건이 하나씩 있었습니다.</p>
+<p>테스트하기 전에는 FastImagePull을 활성화하면 어느 디스크에서나 이미지 pull이 빨라질 것으로 예상했습니다. 인스턴스 스토어를 RAID0로 묶으면 EBS 볼륨보다 빠를 것이라는 예상도 했습니다. g5와 g6 인스턴스에서 첫째 예상은 맞지 않았고 둘째 예상은 기본 성능의 gp3 볼륨과 비교할 때만 맞았습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-gpu-node-cold-start-odcr-nodeoverlay-spot-assets/fig01-setup.png" alt="GPU 노드 테스트의 구성과 순서. 오레곤 리전의 기존 VPC에 있는 프라이빗 서브넷 4개와 가용 영역 4개에 Amazon EKS 클러스터(Kubernetes 1.37)를 두고 시스템 노드 m8g.large 2 대에서 Karpenter 1.15.5를 실행한 구성. Karpenter가 NodeClaim을 만들면 테스트마다 새로 만든 GPU NodePool과 EC2NodeClass에 따라 GPU 노드가 만들어지고, 노드는 Amazon S3의 모델과 Amazon ECR의 서빙 이미지를 받는 흐름. 아래 표는 번호 1부터 4까지 콜드 스타트, 예약 용량, NodeOverlay 가격, Spot 중단 테스트에서 바꾼 것, 측정한 것, 노드와 반복 횟수를 정리한 내용" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 테스트 구성과 네 가지 테스트의 순서</figcaption></figure>
+<p>그림 1은 테스트 구성과 순서입니다. 오레곤 리전의 Amazon EKS 1.37 클러스터에 Karpenter 1.15.5를 설치하고 테스트마다 GPU용 NodePool(Karpenter가 만들 노드의 조건을 정하는 리소스)을 따로 만들었습니다. 그림의 번호 1부터 4까지는 이 글에서 다루는 순서입니다.</p>
+<p>GPU 노드를 확보하는 설정이 시간과 비용을 얼마나 줄이는지, 각 설정에 어떤 조건이 따르는지가 이 글이 답할 내용입니다. GPU 장치를 요청하는 방식의 변화, GPU 장애의 수리, 설정 변경에 따른 노드 교체처럼 GPU 노드를 운영하는 동안 생기는 상황은 <a href="https://whchoi98.github.io/docs/techblog/container/karpenter-gpu-node-dra-node-repair-drift/" target="_blank" rel="noopener">2부</a>에서 다룹니다.</p>
+<details class="more"><summary><span>테스트 환경과 버전</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>값</th></tr>
+</thead>
+<tbody>
+<tr><td>리전과 네트워크</td><td>오레곤 리전(us-west-2), 기존 VPC의 프라이빗 서브넷 4개(가용 영역 4개)</td></tr>
+<tr><td>클러스터</td><td>Amazon EKS, Kubernetes 1.37(kubelet v1.37.3)</td></tr>
+<tr><td>시스템 노드</td><td>m8g.large 2 대(관리형 노드 그룹). Karpenter 컨트롤러 1개를 실행</td></tr>
+<tr><td>Karpenter</td><td>1.15.5(Helm 차트)</td></tr>
+<tr><td>GPU 노드의 AMI</td><td>Amazon Linux 2023의 NVIDIA 변형(<code>al2023@v20261216</code>), 커널 6.18.65, containerd 2.3.7, NVIDIA 드라이버 580.196.11</td></tr>
+<tr><td>GPU 자원 등록</td><td>NVIDIA device plugin 0.20.2</td></tr>
+<tr><td>서빙 이미지</td><td>vLLM 0.35.0, Amazon ECR, 압축 크기 9,998,304,875바이트</td></tr>
+<tr><td>모델</td><td>Qwen2.5-7B-Instruct, Amazon S3, 파일 14개 15,242,807,270바이트</td></tr>
+<tr><td>테스트한 시각</td><td>2026-12-20 23:47부터 2026-12-21 02:39까지(UTC)</td></tr>
+</tbody>
+</table></div>
+<p class="cap">테스트 환경과 버전</p>
+<ul>
+<li>GPU 인스턴스: 콜드 스타트는 g5.2xlarge, g5.xlarge, g6.2xlarge를, 예약 용량은 g6.xlarge를 사용했습니다. 가격 조정은 g4dn.xlarge와 g5.xlarge, Spot 중단은 g5.xlarge입니다.</li>
+<li>GPU 노드에는 <code>nvidia.com/gpu</code> taint를 설정했고 테스트용 Pod만 이 taint를 허용합니다.</li>
+<li>NodePool은 모두 <code>consolidationPolicy: WhenEmpty</code>, <code>consolidateAfter: 30s</code>이고 노드는 2시간 또는 3시간 뒤에 만료되도록 설정했습니다.</li>
+</ul>
+</div></details>
+<details class="more"><summary><span>Karpenter 기능 게이트 구성</span></summary><div class="more-body prose">
+<p>Karpenter는 Helm으로 설치했고 기능 게이트를 바꿀 때마다 같은 명령을 값만 바꿔 다시 실행했습니다. 명령을 실행하면 컨트롤러가 재시작됩니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># Karpenter 설치와 기능 게이트 설정. 가격 조정의 오버레이 적용 실행에서만 nodeOverlay=true
+helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter --version 1.15.5 \
+  --namespace kube-system --reset-values \
+  --set settings.clusterName=&lt;CLUSTER_NAME&gt; --set settings.interruptionQueue=&lt;QUEUE_NAME&gt; \
+  --set replicas=1 --set nodeSelector.role=system \
+  --set controller.resources.requests.cpu=250m --set controller.resources.requests.memory=512Mi \
+  --set settings.featureGates.nodeRepair=true \
+  --set settings.featureGates.nodeOverlay=false \
+  --set settings.featureGates.terminateFirstDrift=false \
+  --set settings.featureGates.terminateFirstRepair=false \
+  --set settings.awsFeatureGates.draNVIDIAGPU=null \
+  --set settings.awsFeatureGates.rebootForRepair=false \
+  --set settings.legacyNodeRepair=false \
+  --wait --timeout 10m
+
+# 적용된 값 확인
+kubectl -n kube-system get deploy karpenter -o json \
+  | jq -r '.spec.template.spec.containers[0] as $c
+      | "image=" + ($c.image | sub("@.*";"")),
+        ($c.env[] | select(.name|test("^(FEATURE_GATES|AWS_FEATURE_GATES|IGNORE_DRA_REQUESTS|LEGACY_NODE_REPAIR)$")) | "\(.name)=\(.value)")'</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>image=public.ecr.aws/karpenter/controller:1.15.5
+FEATURE_GATES=ReservedCapacity=true,SpotToSpotConsolidation=false,NodeRepair=true,NodeOverlay=false,StaticCapacity=false,CapacityBuffer=false,TerminateFirstDrift=false,TerminateFirstRepair=false,PodDeletionCostManagement=false
+AWS_FEATURE_GATES=NodeClassCEL=false,DRANVIDIAGPU=false,DRAEFA=false,RebootForRepair=false
+IGNORE_DRA_REQUESTS=true</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>테스트</th><th>NodeOverlay 게이트</th><th>그 밖의 게이트</th></tr>
+</thead>
+<tbody>
+<tr><td>콜드 스타트, 예약 용량, Spot 중단과 가격 조정의 오버레이 없는 실행</td><td>false</td><td>ReservedCapacity와 NodeRepair만 true</td></tr>
+<tr><td>가격 조정의 오버레이 적용 실행</td><td>true</td><td>2부의 테스트와 같은 시간에 실행해서 TerminateFirstDrift, DRANVIDIAGPU, RebootForRepair도 true</td></tr>
+</tbody>
+</table></div>
+<p class="cap">테스트별 기능 게이트. ReservedCapacity는 Karpenter 1.15의 기본값이 true</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><h2>1. 콜드 스타트의 단계별 시간</h2><p class="lede">g5.2xlarge의 콜드 스타트는 gp3 볼륨의 성능을 높이고 FastImagePull을 활성화했을 때 632초에서 290초로 줄었습니다.</p></header><div class="prose">
+<p>GPU 노드를 새로 만들면 노드가 클러스터에 등록되는 시간보다 모델과 서빙 이미지를 받는 시간이 더 깁니다. 그래서 Karpenter가 NodeClaim(노드 1 대를 요청하고 추적하는 리소스)을 만든 때부터 서빙 Pod가 Ready가 될 때까지를 다섯 단계로 나누어 측정했습니다.</p>
+<p>노드 준비는 NodeClaim 생성부터 Pod가 노드에 배정될 때까지입니다. 모델 내려받기는 Amazon S3에서 모델 15.2 GB를 받는 시간이고 이미지 pull은 Amazon ECR에서 압축 크기 약 10.0 GB인 서빙 이미지를 받아 압축을 푸는 시간입니다. 쓰기 마무리는 내려받기가 끝난 뒤 이미지 pull이 시작될 때까지의 간격이고 엔진 준비는 pull이 끝난 뒤 Pod가 Ready가 될 때까지입니다.</p>
+<p>조건은 디스크 세 가지와 FastImagePull의 활성화 여부를 조합한 여섯 가지입니다. 디스크는 EC2NodeClass(노드의 AMI, 서브넷, 디스크 같은 AWS 설정을 정하는 리소스)에서 설정합니다. 기본 gp3는 추가 요금이 없는 기본 성능(3,000 IOPS, 125 MiB/s)이고 빠른 gp3는 16,000 IOPS와 1,000 MiB/s로 높인 볼륨입니다. 셋째는 인스턴스 스토어를 RAID0로 묶어 이미지와 모델을 저장하는 구성입니다.</p>
+<p>FastImagePull은 Amazon EKS 노드를 초기화하는 도구인 nodeadm의 기능 게이트입니다. 활성화하면 containerd가 SOCI snapshotter라는 스냅샷 플러그인으로 이미지의 레이어를 병렬로 받고 압축을 풉니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-gpu-node-cold-start-odcr-nodeoverlay-spot-assets/fig02-coldstart-phases.png" alt="조건별 콜드 스타트 단계 시간의 누적 막대. g5.2xlarge의 합계는 기본 gp3에서 FastImagePull 비활성화 632초와 활성화 637초, 빠른 gp3에서 365초와 290초, 인스턴스 스토어 RAID0에서 474초와 470초이고 g6.2xlarge는 같은 순서로 634.5초와 636초, 333초와 248초, 406초와 404초. 이미지 pull은 빠른 gp3에서만 80초 이상 줄어든 결과" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> 조건별 콜드 스타트의 단계 시간(중앙값). g5.2xlarge는 조건당 5회, g6.2xlarge는 3회이고 기본 gp3의 비활성화 조건만 4회</figcaption></figure>
+<p>기본 gp3에서는 FastImagePull을 활성화해도 이미지 pull이 252초에서 245초로 줄었을 뿐이고 합계는 줄지 않았습니다. 빠른 gp3에서는 같은 설정으로 pull이 156초에서 76초로 줄었습니다. 인스턴스 스토어 RAID0에서는 233초에서 225초였습니다. g6.2xlarge도 같은 방향이었고 빠른 gp3와 FastImagePull을 함께 설정한 조건이 248초로 가장 짧았습니다.</p>
+<p>디스크만 빠른 gp3로 바꿔도 모델 내려받기와 엔진 준비가 함께 줄었습니다. g5.2xlarge의 합계는 FastImagePull 없이도 365초가 됐습니다.</p>
+<p>원인은 디스크의 쓰기 속도로 추정합니다. 노드에서 <code>dd</code>로 순차 쓰기를 직접 측정한 결과가 표 1이고 빠른 gp3의 속도는 측정하지 않았습니다. 테스트한 g5.2xlarge와 g6.2xlarge의 인스턴스 스토어는 NVMe가 1개여서 RAID0로 묶어도 디스크 1개의 속도이고 기본 gp3의 1.2배에서 1.6배 수준이었습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>디스크</th><th>인스턴스</th><th>순차 쓰기</th><th>순차 읽기</th></tr>
+</thead>
+<tbody>
+<tr><td>기본 gp3</td><td>g5.2xlarge</td><td class="num">131~133 MB/s</td><td class="num">131 MB/s</td></tr>
+<tr><td>기본 gp3</td><td>g6.2xlarge</td><td class="num">135 MB/s</td><td class="num">131 MB/s</td></tr>
+<tr><td>인스턴스 스토어 RAID0</td><td>g5.2xlarge</td><td class="num">156~162 MB/s</td><td class="num">349 MB/s</td></tr>
+<tr><td>인스턴스 스토어 RAID0</td><td>g6.2xlarge</td><td class="num">201~214 MB/s</td><td class="num">445 MB/s</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> 노드에서 직접 측정한 디스크의 순차 쓰기와 읽기 속도(1 MiB 블록, direct I/O). 빠른 gp3는 측정하지 않음</p>
+<p>병렬로 받은 레이어를 디스크에 기록하는 속도가 한계이면 내려받기를 병렬로 해도 pull이 빨라지지 않는다고 해석했습니다. g5.2xlarge와 g6.2xlarge의 기본 gp3에서 약 40초였던 쓰기 마무리 단계는 내려받은 모델을 페이지 캐시에서 디스크로 기록하는 시간으로 추정하며 따로 확인하지는 않았습니다.</p>
+<p>큰 이미지와 모델을 받는 GPU 노드에는 FastImagePull과 함께 루트 볼륨의 IOPS와 처리량을 높이는 것을 권고합니다. nodeadm 문서도 이 기능에 처리량 600 MiB/s 이상을 권고하고 vCPU와 메모리가 기준보다 작은 인스턴스에서는 설정을 무시한다고 적고 있습니다. 합계에는 용량 부족으로 NodeClaim 생성이 늦어진 시간이 들어 있지 않고 이 대기는 가장 길었던 회차에서 975초였습니다.</p>
+<details class="more"><summary><span>인스턴스 3종의 조건별 전체 결과</span></summary><div class="more-body prose">
+<p>단위는 초이고 단계별 값과 합계는 회차의 중앙값입니다. 합계는 회차별 합계의 중앙값이어서 단계별 중앙값을 더한 값과 몇 초 다릅니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>인스턴스</th><th>디스크</th><th>FastImagePull</th><th>횟수</th><th>노드 준비</th><th>모델 내려받기</th><th>쓰기 마무리</th><th>이미지 pull</th><th>엔진 준비</th><th>합계</th><th>합계의 범위</th></tr>
+</thead>
+<tbody>
+<tr><td>g5.2xlarge</td><td>기본 gp3</td><td>비활성화</td><td class="num">5</td><td class="num">45</td><td class="num">96</td><td class="num">39</td><td class="num">252</td><td class="num">200</td><td class="num">632</td><td class="num">629~638</td></tr>
+<tr><td>g5.2xlarge</td><td>기본 gp3</td><td>활성화</td><td class="num">5</td><td class="num">47</td><td class="num">91</td><td class="num">41</td><td class="num">245</td><td class="num">213</td><td class="num">637</td><td class="num">635~709</td></tr>
+<tr><td>g5.2xlarge</td><td>빠른 gp3</td><td>비활성화</td><td class="num">5</td><td class="num">40</td><td class="num">35</td><td class="num">12</td><td class="num">156</td><td class="num">121</td><td class="num">365</td><td class="num">354~368</td></tr>
+<tr><td>g5.2xlarge</td><td>빠른 gp3</td><td>활성화</td><td class="num">5</td><td class="num">42</td><td class="num">32</td><td class="num">12</td><td class="num">76</td><td class="num">128</td><td class="num">290</td><td class="num">288~298</td></tr>
+<tr><td>g5.2xlarge</td><td>인스턴스 스토어 RAID0</td><td>비활성화</td><td class="num">5</td><td class="num">46</td><td class="num">77</td><td class="num">0</td><td class="num">233</td><td class="num">120</td><td class="num">474</td><td class="num">470~479</td></tr>
+<tr><td>g5.2xlarge</td><td>인스턴스 스토어 RAID0</td><td>활성화</td><td class="num">5</td><td class="num">49</td><td class="num">73</td><td class="num">1</td><td class="num">225</td><td class="num">122</td><td class="num">470</td><td class="num">470~473</td></tr>
+<tr><td>g5.xlarge</td><td>기본 gp3</td><td>비활성화</td><td class="num">5</td><td class="num">45</td><td class="num">116</td><td class="num">19</td><td class="num">306</td><td class="num">229</td><td class="num">716</td><td class="num">704~739</td></tr>
+<tr><td>g5.xlarge</td><td>인스턴스 스토어 RAID0</td><td>활성화</td><td class="num">5</td><td class="num">49</td><td class="num">90</td><td class="num">0</td><td class="num">229</td><td class="num">127</td><td class="num">495</td><td class="num">490~498</td></tr>
+<tr><td>g6.2xlarge</td><td>기본 gp3</td><td>비활성화</td><td class="num">4</td><td class="num">44.5</td><td class="num">96.5</td><td class="num">39.5</td><td class="num">258.5</td><td class="num">199</td><td class="num">634.5</td><td class="num">630~641</td></tr>
+<tr><td>g6.2xlarge</td><td>기본 gp3</td><td>활성화</td><td class="num">3</td><td class="num">46</td><td class="num">92</td><td class="num">41</td><td class="num">248</td><td class="num">209</td><td class="num">636</td><td class="num">630~648</td></tr>
+<tr><td>g6.2xlarge</td><td>빠른 gp3</td><td>비활성화</td><td class="num">3</td><td class="num">42</td><td class="num">27</td><td class="num">8</td><td class="num">138</td><td class="num">118</td><td class="num">333</td><td class="num">329~338</td></tr>
+<tr><td>g6.2xlarge</td><td>빠른 gp3</td><td>활성화</td><td class="num">3</td><td class="num">41</td><td class="num">26</td><td class="num">8</td><td class="num">55</td><td class="num">118</td><td class="num">248</td><td class="num">238~250</td></tr>
+<tr><td>g6.2xlarge</td><td>인스턴스 스토어 RAID0</td><td>비활성화</td><td class="num">3</td><td class="num">46</td><td class="num">62</td><td class="num">1</td><td class="num">186</td><td class="num">110</td><td class="num">406</td><td class="num">403~406</td></tr>
+<tr><td>g6.2xlarge</td><td>인스턴스 스토어 RAID0</td><td>활성화</td><td class="num">3</td><td class="num">50</td><td class="num">61</td><td class="num">1</td><td class="num">183</td><td class="num">109</td><td class="num">404</td><td class="num">403~405</td></tr>
+</tbody>
+</table></div>
+<p class="cap">인스턴스 3종의 조건별 단계 시간(초, 중앙값). g5.xlarge는 두 조건만 측정</p>
+<p>g5.xlarge의 인스턴스 스토어는 250 GB NVMe 1개이고 FastImagePull은 이 크기에서도 적용됐습니다. nodeadm의 소스는 vCPU 4개와 메모리 7 GiB 이상인 인스턴스에서 이 기능을 적용합니다.</p>
+</div></details>
+<details class="more"><summary><span>측정 방법과 단계의 정의</span></summary><div class="more-body prose">
+<ul>
+<li>회차: 한 회차는 새 노드 1 대입니다. 서빙 Pod를 만들고 Ready가 되면 시각을 수집한 뒤 Pod와 NodeClaim을 지우고 다음 회차를 시작했습니다.</li>
+<li>조건: 여섯 조건은 조건마다 NodePool을 따로 두고 같은 시간에 진행했습니다. 구매 옵션은 온디맨드이고 가용 영역은 4개를 모두 허용했습니다.</li>
+<li>노드 준비: NodeClaim의 생성 시각부터 Pod의 <code>PodScheduled</code> 조건 시각까지입니다.</li>
+<li>모델 내려받기: Pod 배정부터 init 컨테이너의 종료 시각까지입니다. <code>aws s3 sync</code>로 <code>emptyDir</code>에 받았고 AWS CLI 이미지를 받는 몇 초가 들어 있습니다.</li>
+<li>쓰기 마무리: init 컨테이너의 종료부터 kubelet의 서빙 이미지 <code>Pulling</code> 이벤트까지입니다.</li>
+<li>이미지 pull: <code>Pulling</code> 이벤트부터 <code>Pulled</code> 이벤트까지입니다.</li>
+<li>엔진 준비: <code>Pulled</code> 이벤트부터 Pod의 <code>Ready</code> 조건 시각까지입니다. vLLM이 모델을 읽어 들이는 시간이 들어 있고 <code>startupProbe</code>가 2초 간격이므로 오차는 2초 이내입니다.</li>
+<li>합계: NodeClaim 생성부터 Pod Ready까지입니다. Pod 생성부터 NodeClaim 생성까지의 대기는 들어 있지 않습니다.</li>
+</ul>
+<p>시각은 <code>kubectl get -o json</code>으로 읽은 NodeClaim, Pod, 이벤트에서 가져왔습니다. 아래는 g5.2xlarge 1회차의 kubelet <code>Pulled</code> 이벤트이고 위에서부터 기본 gp3, 빠른 gp3, 빠른 gp3와 FastImagePull 조건입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>Successfully pulled image "&lt;ACCOUNT_ID&gt;.dkr.ecr.us-west-2.amazonaws.com/&lt;ECR_REPO&gt;/vllm-openai:v0.35.0" in 4m8.554s (4m8.554s including waiting). Image size: 9998304875 bytes.
+Successfully pulled image "&lt;ACCOUNT_ID&gt;.dkr.ecr.us-west-2.amazonaws.com/&lt;ECR_REPO&gt;/vllm-openai:v0.35.0" in 2m32.502s (2m32.502s including waiting). Image size: 9998304875 bytes.
+Successfully pulled image "&lt;ACCOUNT_ID&gt;.dkr.ecr.us-west-2.amazonaws.com/&lt;ECR_REPO&gt;/vllm-openai:v0.35.0" in 1m16.072s (1m16.072s including waiting). Image size: 9998304875 bytes.</code></pre></div>
+</div></details>
+<details class="more"><summary><span>EC2NodeClass와 NodeConfig</span></summary><div class="more-body prose">
+<p>여섯 조건의 EC2NodeClass는 <code>iops</code>, <code>throughput</code>, <code>instanceStorePolicy</code>, <code>userData</code>만 다릅니다. 아래는 빠른 gp3와 FastImagePull을 함께 설정한 조건이고 메타데이터 옵션과 태그는 줄였습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: cs-ebsfast-fip
+spec:
+  role: KarpenterNodeRole-&lt;CLUSTER_NAME&gt;
+  amiSelectorTerms:
+    - alias: al2023@v20261216
+  subnetSelectorTerms:
+    - tags:
+        &lt;SUBNET_TAG_KEY&gt;: &lt;SUBNET_TAG_VALUE&gt;
+  securityGroupSelectorTerms:
+    - id: &lt;CLUSTER_SG_ID&gt;
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs:
+        volumeSize: 100Gi
+        volumeType: gp3
+        iops: 16000        # 기본 gp3 조건은 3000
+        throughput: 1000   # 기본 gp3 조건은 125
+        encrypted: true
+        deleteOnTermination: true
+  # 인스턴스 스토어 조건은 iops 3000, throughput 125에 아래 한 줄을 추가
+  # instanceStorePolicy: RAID0
+  userData: |
+    apiVersion: node.eks.aws/v1alpha1
+    kind: NodeConfig
+    spec:
+      featureGates:
+        FastImagePull: true</code></pre></div>
+<p>FastImagePull을 활성화한 노드에서 읽은 설정입니다. containerd의 snapshotter가 <code>soci</code>이고 병렬 pull과 압축 해제 모드가 활성화되어 있습니다. 비활성화한 노드에서는 soci-snapshotter 서비스가 <code>inactive</code>였습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 노드에서 실행
+grep -n -i "snapshotter" /etc/containerd/config.toml
+systemctl is-active soci-snapshotter
+grep -v -E "^[[:space:]]*(#|$)" /etc/soci-snapshotter-grpc/config.toml</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>10:snapshotter = "soci"
+active
+[pull_modes.parallel_pull_unpack]
+enable = true
+concurrent_download_chunk_size = "16mb"
+discard_unpacked_layers = true
+max_concurrent_downloads = -1
+max_concurrent_downloads_per_image = 20
+max_concurrent_unpacks = -1
+max_concurrent_unpacks_per_image = 12
+[pull_modes.parallel_pull_unpack.decompress_streams."gzip"]
+path = '/usr/bin/igzip'
+args = ['-d', '-c']</code></pre></div>
+</div></details>
+<details class="more"><summary><span>디스크 속도 측정 명령과 출력</span></summary><div class="more-body prose">
+<p>인스턴스 스토어 RAID0 조건의 노드에서 인스턴스 스토어와 EBS 루트 볼륨에 같은 명령을 실행했습니다. 아래는 g5.2xlarge의 명령과 출력이고 g6.2xlarge는 크기만 4 GiB로 줄였습니다. 디스크 구성은 노드 정보에서 필요한 줄만 옮겼습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 순차 쓰기, 같은 파일 다시 쓰기, 순차 읽기. DIR은 /mnt/k8s-disks/0 또는 EBS 루트 볼륨의 폴더
+dd if=/dev/zero of="$DIR/ddtest" bs=1M count=8192 oflag=direct 2&gt;&amp;1 | tail -1
+dd if=/dev/zero of="$DIR/ddtest" bs=1M count=8192 oflag=direct conv=notrunc 2&gt;&amp;1 | tail -1
+dd if="$DIR/ddtest" of=/dev/null bs=1M iflag=direct 2&gt;&amp;1 | tail -1
+
+# 디스크 구성 확인
+lsblk -d -o NAME,SIZE,MODEL
+cat /proc/mdstat</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>NAME      SIZE MODEL
+nvme0n1   100G Amazon Elastic Block Store
+nvme1n1 419.1G Amazon EC2 NVMe Instance Storage
+md127 : active raid0 nvme1n1[0]
+
+== instance-store RAID0: 8 GiB 순차 쓰기 (direct, 1 MiB 블록)
+8589934592 bytes (8.6 GB, 8.0 GiB) copied, 54.9039 s, 156 MB/s
+== instance-store RAID0: 같은 파일 다시 쓰기
+8589934592 bytes (8.6 GB, 8.0 GiB) copied, 52.8741 s, 162 MB/s
+== instance-store RAID0: 8 GiB 순차 읽기 (direct)
+8589934592 bytes (8.6 GB, 8.0 GiB) copied, 24.6044 s, 349 MB/s
+== EBS root gp3 3000 IOPS 125 MiB/s: 8 GiB 순차 쓰기 (direct, 1 MiB 블록)
+8589934592 bytes (8.6 GB, 8.0 GiB) copied, 64.4516 s, 133 MB/s
+== EBS root gp3 3000 IOPS 125 MiB/s: 같은 파일 다시 쓰기
+8589934592 bytes (8.6 GB, 8.0 GiB) copied, 65.4631 s, 131 MB/s
+== EBS root gp3 3000 IOPS 125 MiB/s: 8 GiB 순차 읽기 (direct)
+8589934592 bytes (8.6 GB, 8.0 GiB) copied, 65.4855 s, 131 MB/s</code></pre></div>
+<p>인스턴스 스토어에 스트림 4개로 4 GiB씩 동시에 기록했을 때 합계는 g5.2xlarge가 166 MB/s였습니다. 스트림 1개일 때와 같은 수준이어서 동시에 기록해도 속도가 늘지 않았습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><h2>2. 예약 용량 우선 배치와 ODCR 만료</h2><p class="lede">Karpenter는 예약 용량을 먼저 채웠고 ODCR을 취소하자 7초 안에 노드의 레이블이 on-demand로 바뀌었습니다.</p></header><div class="prose">
+<p>GPU 인스턴스는 필요한 때에 용량이 없어 받지 못하는 경우가 있습니다. 이번 테스트 중에도 g6.xlarge의 온디맨드 용량이 가용 영역 4개 모두에서 부족했던 때가 있었습니다. ODCR(On-Demand Capacity Reservation, 온디맨드 용량 예약)은 특정 가용 영역의 인스턴스 용량을 원하는 기간 동안 미리 확보하는 예약입니다.</p>
+<p>Karpenter는 ODCR을 온디맨드와 구분해 <code>reserved</code>라는 구매 옵션으로 다룹니다. EC2NodeClass의 <code>capacityReservationSelectorTerms</code>에 예약을 지정하고 NodePool이 <code>reserved</code>를 허용하면 됩니다. 문서에 따르면 Karpenter는 예약 용량을 이미 지불한 것으로 보고 가장 먼저 사용하며 예약이 끝난 인스턴스의 레이블을 <code>on-demand</code>로 바꿉니다.</p>
+<p>g6.xlarge 2 대의 ODCR을 만들고 <code>reserved</code>, <code>spot</code>, <code>on-demand</code>를 모두 허용한 NodePool에 GPU를 1개씩 요청하는 Pod 3개를 배포했습니다. 그런 다음 예약을 필수로 요구하는 Pod와 선호만 하는 Pod를 예약 노드에 1개씩 두고 ODCR을 취소했습니다. 필수 조건은 <code>nodeSelector</code>로, 선호 조건은 preferred 노드 어피니티로 설정했고 그림 3에는 각각 nodeSelector Pod와 preferred affinity Pod로 표시했습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-gpu-node-cold-start-odcr-nodeoverlay-spot-assets/fig03-reserved-capacity.png" alt="예약 용량 배치와 ODCR 취소 뒤의 변화를 세 단계로 표시한 그림. 1단계는 구매 옵션을 지정하지 않은 Pod 3개 가운데 2개가 us-west-2c의 예약 노드 2 대에, 셋째 Pod가 us-west-2b의 Spot 노드에 배치된 모습. 2단계는 ODCR을 취소한 지 7초 안에 두 노드의 레이블이 reserved에서 on-demand로 바뀌고 nodeSelector Pod와 preferred affinity Pod가 계속 Running인 모습. 3단계는 롤아웃을 다시 시작한 뒤 preferred affinity Pod의 새 Pod가 새 Spot 노드에서 Running이고 nodeSelector Pod의 새 Pod가 5분 넘게 Pending인 모습" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 3.</b> 예약 용량의 우선 배치와 ODCR 취소 뒤의 변화</figcaption></figure>
+<p>Pod 3개 가운데 2개는 예약 노드에, 나머지 1개는 Spot 노드에 배치됐습니다. ODCR을 취소하고 7초 뒤에 확인했을 때 두 노드와 NodeClaim의 레이블은 모두 <code>on-demand</code>였고 실행 중인 Pod는 그대로였습니다. 상태를 5초 간격으로 확인했으므로 실제 변경은 이보다 빨랐을 가능성이 있습니다.</p>
+<p>이후 두 Deployment의 롤아웃을 다시 시작했습니다. 선호 조건의 새 Pod는 Karpenter가 새로 만든 Spot 노드에서 실행됐습니다. 필수 조건의 새 Pod는 <code>reserved</code> 레이블이 있는 노드가 없어 5분이 지나도 Pending이었고 롤아웃이 끝나지 않았습니다.</p>
+<p>선호 조건은 예약 노드 배치를 보장하지 않았습니다. 첫 시도에서는 예약 노드에 있던 앞 단계의 Pod가 종료되는 중에 배포한 선호 조건의 Pod가 Spot 노드에 배치되어 다시 배포했습니다.</p>
+<p>예약이 끝나면 다른 용량으로 넘어가도 되는 워크로드에는 선호 조건을 권고합니다. 예약 용량에서만 실행해야 해서 필수 조건을 설정했다면 ODCR의 종료 시각 전에 예약을 연장하거나 Pod를 옮기는 절차가 필요합니다. 필수 조건의 Pod는 실행 중에는 영향을 받지 않지만 재시작하거나 새로 배포하면 Pending으로 남기 때문입니다.</p>
+<details class="more"><summary><span>NodePool과 EC2NodeClass</span></summary><div class="more-body prose">
+<p>Karpenter는 ODCR의 open 매칭을 지원하지 않으므로 사용할 예약을 EC2NodeClass에 모두 지정해야 합니다. 디스크와 메타데이터 설정은 줄였습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: s2-odcr
+spec:
+  role: KarpenterNodeRole-&lt;CLUSTER_NAME&gt;
+  amiSelectorTerms:
+    - alias: al2023@v20261216
+  subnetSelectorTerms:
+    - tags:
+        &lt;SUBNET_TAG_KEY&gt;: &lt;SUBNET_TAG_VALUE&gt;
+  securityGroupSelectorTerms:
+    - id: &lt;CLUSTER_SG_ID&gt;
+  capacityReservationSelectorTerms:
+    - id: &lt;ODCR_ID&gt;
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: s2
+spec:
+  limits:
+    nvidia.com/gpu: "4"
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 30s
+  template:
+    spec:
+      expireAfter: 3h
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: s2-odcr
+      requirements:
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["g6.xlarge"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["reserved", "spot", "on-demand"]
+      taints:
+        - key: nvidia.com/gpu
+          effect: NoSchedule</code></pre></div>
+</div></details>
+<details class="more"><summary><span>ODCR을 만들고 취소한 명령</span></summary><div class="more-body prose">
+<p>us-west-2b에서는 용량 부족으로 예약을 만들지 못했고 us-west-2c에서 만들었습니다. Pod를 배포한 뒤의 예약 상태와 취소 명령의 출력을 함께 실었습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># g6.xlarge 2 대의 targeted ODCR 생성. 종료 시각은 4시간 뒤
+aws ec2 create-capacity-reservation --instance-type g6.xlarge --instance-platform Linux/UNIX \
+  --availability-zone us-west-2c --instance-count 2 --instance-match-criteria targeted \
+  --end-date-type limited --end-date &lt;END_DATE&gt; \
+  --query 'CapacityReservation.CapacityReservationId' --output text
+
+# 예약 상태 확인
+aws ec2 describe-capacity-reservations --capacity-reservation-ids &lt;ODCR_ID&gt; \
+  --query 'CapacityReservations[0].{state:State,type:InstanceType,zone:AvailabilityZone,total:TotalInstanceCount,available:AvailableInstanceCount}' \
+  --output json
+
+# 예약 취소
+aws ec2 cancel-capacity-reservation --capacity-reservation-id &lt;ODCR_ID&gt; --query Return --output text</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># Pod 3개를 배포한 뒤의 예약 상태 (23:57:46Z)
+{"state":"active","type":"g6.xlarge","zone":"us-west-2c","total":2,"available":0}
+
+# 취소 (00:15:18Z)
+True
+2026-12-21T00:15:19Z cancelled
+2026-12-21T00:15:26Z reserved 레이블이 남은 노드 0대, 취소 후 7초</code></pre></div>
+</div></details>
+<details class="more"><summary><span>취소 전후의 레이블과 예약 상태</span></summary><div class="more-body prose">
+<p>NodeClaim의 레이블, 노드에 있는 Pod, EC2 인스턴스가 예약에 속하는지, 예약 상태를 취소 직전과 직후에 읽었습니다. 노드 이름은 가렸습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># NodeClaim의 구매 옵션과 예약 레이블
+kubectl get nodeclaims.karpenter.sh -l karpenter.sh/nodepool=s2 -o json | jq -r '
+  .items[] | [.metadata.name,
+    .metadata.labels["karpenter.sh/capacity-type"],
+    (.metadata.labels["karpenter.k8s.aws/capacity-reservation-type"] // "-"),
+    (if .metadata.labels["karpenter.k8s.aws/capacity-reservation-id"] then "cr-id=yes" else "cr-id=no" end),
+    .metadata.labels["node.kubernetes.io/instance-type"],
+    .metadata.labels["topology.kubernetes.io/zone"]] | @tsv'
+
+# EC2 인스턴스가 예약 안에서 실행 중인지
+aws ec2 describe-instances \
+  --filters "Name=tag:karpenter.sh/nodepool,Values=s2" "Name=instance-state-name,Values=pending,running" \
+  --query 'Reservations[].Instances[].[InstanceType,Placement.AvailabilityZone,CapacityReservationId!=`null`]' \
+  --output text</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>## 00:15:11Z 취소 직전
+# nodeclaims
+s2-rr5v5   reserved    default   cr-id=yes   g6.xlarge   us-west-2c
+s2-zcwnw   reserved    default   cr-id=yes   g6.xlarge   us-west-2c
+# pods
+s2-hard-7c649c5869-cjstt   Running   node=reserved
+s2-soft-556d4dc6f4-8frzl   Running   node=reserved
+# ec2
+g6.xlarge us-west-2c in-reservation=True
+g6.xlarge us-west-2c in-reservation=True
+# odcr
+{"state":"active","type":"g6.xlarge","zone":"us-west-2c","total":2,"available":0}
+
+## 00:15:26Z 취소 뒤
+# nodeclaims
+s2-rr5v5   on-demand   -         cr-id=no    g6.xlarge   us-west-2c
+s2-zcwnw   on-demand   -         cr-id=no    g6.xlarge   us-west-2c
+# pods
+s2-hard-7c649c5869-cjstt   Running   node=on-demand
+s2-soft-556d4dc6f4-8frzl   Running   node=on-demand
+# ec2
+g6.xlarge us-west-2c in-reservation=False
+g6.xlarge us-west-2c in-reservation=False
+# odcr
+{"state":"cancelled","type":"g6.xlarge","zone":"us-west-2c","total":2,"available":2}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>필수 조건과 선호 조건의 Deployment</span></summary><div class="more-body prose">
+<p>두 Deployment는 예약 용량을 요구하는 부분만 다릅니다. 컨테이너는 둘 다 GPU 1개를 요청합니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># s2-hard: 필수 조건
+      nodeSelector:
+        karpenter.sh/nodepool: s2
+        karpenter.sh/capacity-type: reserved
+
+# s2-soft: 선호 조건
+      nodeSelector:
+        karpenter.sh/nodepool: s2
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: karpenter.sh/capacity-type
+                    operator: In
+                    values: ["reserved"]</code></pre></div>
+</div></details>
+<details class="more"><summary><span>롤아웃 뒤의 Pod 상태와 Pending 이벤트</span></summary><div class="more-body prose">
+<p>롤아웃을 다시 시작하고 5분 52초 뒤의 상태와 필수 조건 Pod의 이벤트입니다. Karpenter의 이벤트에서 다른 NodePool과 비교한 부분은 줄였습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>kubectl -n &lt;NAMESPACE&gt; rollout restart deploy/s2-hard deploy/s2-soft
+kubectl -n &lt;NAMESPACE&gt; rollout status deploy/s2-hard --timeout=5m
+kubectl -n &lt;NAMESPACE&gt; describe pod -l app=s2-hard</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>## 00:21:58Z 롤아웃 재시작 뒤
+# nodeclaims
+s2-rr5v5   on-demand   -   cr-id=no   g6.xlarge   us-west-2c
+s2-szqv2   spot        -   cr-id=no   g6.xlarge   us-west-2c
+s2-zcwnw   on-demand   -   cr-id=no   g6.xlarge   us-west-2c
+# pods
+s2-hard-6bd7687dd8-9d22j   Pending   node=-
+s2-hard-7c649c5869-cjstt   Running   node=on-demand
+s2-soft-69dbbb7665-8tng6   Running   node=spot
+
+error: timed out waiting for the condition
+
+# s2-hard의 새 Pod 이벤트
+default-scheduler  FailedScheduling  0/12 nodes are available: 12 node(s) didn't match Pod's node affinity/selector. ...
+karpenter  FailedScheduling  (00:16:09Z) Failed to schedule pod, incompatible requirements, key karpenter.sh/capacity-type, karpenter.sh/capacity-type In [reserved] not in karpenter.sh/capacity-type In [spot]; ... the only compatible reserved offering is full; falling through to other NodePools; ...
+karpenter  FailedScheduling  (00:21:16Z) Failed to schedule pod, ... no instance type met the scheduling requirements or had enough resources or had a required offering, requirements=..., karpenter.sh/capacity-type In [reserved], ..., node.kubernetes.io/instance-type In [g6.xlarge], ...</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><h2>3. NodeOverlay 가격 조정</h2><p class="lede">g5의 가격을 60% 낮춘 NodeOverlay를 적용하자 Karpenter는 g4dn.xlarge 대신 g5.xlarge를 선택했습니다.</p></header><div class="prose">
+<p>Karpenter가 인스턴스 타입을 비교할 때 사용하는 가격은 AWS가 공개한 가격이어서 Savings Plans 같은 할인이 반영되어 있지 않습니다. NodeOverlay는 이 계산에 사용하는 인스턴스 타입의 가격과 자원 정보를 덮어쓰는 리소스입니다. Karpenter 1.15에서도 알파 단계이고 <code>NodeOverlay</code> 기능 게이트를 활성화해야 동작합니다.</p>
+<p>g4dn.xlarge와 g5.xlarge만 허용한 온디맨드 NodePool에 GPU 1개를 요청하는 Pod를 배포해 Karpenter가 선택하는 타입을 확인했습니다. 그런 다음 g5 계열의 온디맨드 가격을 60% 낮추는 NodeOverlay를 적용하고 같은 Pod를 다시 배포했습니다. g5에 Savings Plans가 적용된 상황을 가정한 값입니다. 그림 4의 위쪽은 두 조건에서 Karpenter가 비교한 가격과 만든 인스턴스입니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-gpu-node-cold-start-odcr-nodeoverlay-spot-assets/fig04-nodeoverlay.png" alt="NodeOverlay 적용 전후의 인스턴스 선택을 두 부분으로 표시한 그림. 위쪽의 가격 조정에서는 오버레이가 없을 때와 g5의 가격을 60% 낮춘 오버레이를 적용했을 때 모두 NodePool의 후보가 g4dn.xlarge와 g5.xlarge이고, Karpenter가 비교한 가격이 0.526과 1.006 USD/h에서 0.526과 0.402 USD/h로 바뀌어 만든 인스턴스가 g4dn.xlarge에서 g5.xlarge로 달라지며 요금은 온디맨드 가격 그대로인 모습. 아래쪽의 자원 정보 추가에서는 EC2 API의 GPU 개수가 0인 g6f에 오버레이가 없으면 NodeClaim이 만들어지지 않고, GPU 용량을 더한 오버레이를 적용하면 4초 뒤 NodeClaim이 만들어지지만 용량 부족 이벤트가 18회 기록되고 Pod가 Pending인 모습" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 4.</b> NodeOverlay가 없을 때와 적용했을 때의 후보, 비교한 가격, 만든 인스턴스. 요금 칸은 Karpenter 문서의 설명을 따른 값</figcaption></figure>
+<div class="scroll"><table>
+<thead>
+<tr><th>조건</th><th>g4dn.xlarge의 가격</th><th>g5.xlarge의 가격</th><th>선택된 타입</th></tr>
+</thead>
+<tbody>
+<tr><td>오버레이 없음</td><td class="num">0.526 USD/h</td><td class="num">1.006 USD/h</td><td>g4dn.xlarge</td></tr>
+<tr><td>g5의 가격을 60% 낮춘 오버레이</td><td class="num">0.526 USD/h</td><td class="num">0.402 USD/h</td><td>g5.xlarge</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> NodeOverlay 적용 전후에 Karpenter가 선택한 인스턴스 타입. 가격은 테스트한 날의 오레곤 리전 온디맨드 가격이고 0.402는 60%를 낮춘 계산값</p>
+<p>두 번 모두 NodeClaim이 허용한 후보는 두 타입 그대로였고 Karpenter가 실제로 만든 인스턴스만 달랐습니다. 오버레이는 후보를 그대로 두고 가격의 순서만 바꾼 것입니다.</p>
+<p>오버레이는 청구 금액을 바꾸지 않습니다. 문서는 가격 조정이 Karpenter의 스케줄링 결정에만 영향을 주고 실제 요금에는 영향을 주지 않는다고 적고 있습니다. 할인이 실제로 적용되지 않는데 가격을 낮춰 두면 Karpenter는 더 비싼 인스턴스를 선택하고 요금은 온디맨드 가격대로 청구됩니다.</p>
+<p>약정 할인이 실제로 적용되는 계열에만 그 할인율과 같은 값으로 설정하는 것을 권고합니다. 알파 단계이므로 이후 버전에서 API가 바뀔 가능성도 고려해야 합니다.</p>
+<p>자원 정보를 더하는 용도는 노드에서 확인하지 못했습니다. 그림 4의 아래쪽처럼 GPU를 나누어 제공하는 g6f 인스턴스에 GPU 용량을 더하는 오버레이를 적용하자 Karpenter가 NodeClaim을 만들었지만 g6f의 용량 부족으로 인스턴스를 받지 못했습니다. 용량이 생기면 결과를 이 챕터에 더할 예정입니다.</p>
+<details class="more"><summary><span>NodeOverlay 매니페스트와 적용 전후의 출력</span></summary><div class="more-body prose">
+<p>NodePool은 g4dn.xlarge와 g5.xlarge의 온디맨드만 허용합니다. 오버레이는 g5 계열의 온디맨드에만 적용했습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: karpenter.sh/v1alpha1
+kind: NodeOverlay
+metadata:
+  name: g5-savings-plan
+spec:
+  requirements:
+    - key: karpenter.k8s.aws/instance-family
+      operator: In
+      values: ["g5"]
+    - key: karpenter.sh/capacity-type
+      operator: In
+      values: ["on-demand"]
+  priceAdjustment: "-60%"</code></pre></div>
+<p>오버레이의 상태 조건과 NodeClaim, Karpenter 로그를 읽은 결과입니다. 로그는 시각, 메시지, 인스턴스 타입만 남겼습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>kubectl get nodeoverlay g5-savings-plan -o json | jq -c '.status.conditions | map({type, status, reason})'
+kubectl get nodeclaims.karpenter.sh -l karpenter.sh/nodepool=s6b -o json | jq -r '
+  .items[] | [.metadata.name, .metadata.labels["node.kubernetes.io/instance-type"],
+    .metadata.labels["karpenter.sh/capacity-type"], .metadata.labels["topology.kubernetes.io/zone"]] | @tsv'</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>## 01:17:28Z 오버레이 없음 (NodeOverlay 게이트 false)
+s6b-c4mdd   g4dn.xlarge   on-demand   us-west-2c
+{"time":"2026-12-21T01:16:39.924Z","message":"created nodeclaim","instance-types":"g4dn.xlarge, g5.xlarge"}
+{"time":"2026-12-21T01:16:41.986Z","message":"launched nodeclaim","instance-type":"g4dn.xlarge","capacity-type":"on-demand","zone":"us-west-2c"}
+
+## 01:51:47Z g5의 가격을 60% 낮춘 오버레이 (NodeOverlay 게이트 true)
+[{"type":"ValidationSucceeded","status":"True","reason":"ValidationSucceeded"},{"type":"Ready","status":"True","reason":"Ready"}]
+s6b-fgtg2   g5.xlarge   on-demand   us-west-2a
+{"time":"2026-12-21T01:50:58.495Z","message":"created nodeclaim","instance-types":"g4dn.xlarge, g5.xlarge"}
+{"time":"2026-12-21T01:51:00.585Z","message":"launched nodeclaim","instance-type":"g5.xlarge","capacity-type":"on-demand","zone":"us-west-2a"}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>가격 캐시와 오버레이 적용 뒤의 대기</span></summary><div class="more-body prose">
+<ul>
+<li>Karpenter 문서는 미리보기 인스턴스 타입의 가격을 설명하는 부분에서 오버레이의 가격이 5분 동안 캐시되고 변경은 캐시가 만료된 뒤에 적용된다고 적고 있습니다.</li>
+<li>이 값을 기준으로 오버레이를 적용한 뒤 5분 30초를 기다리고 Pod를 배포했습니다. 기다리지 않고 배포한 경우는 테스트하지 않았습니다.</li>
+<li>오버레이를 적용한 실행은 2부의 테스트와 같은 시간에 진행해서 NodeOverlay 외에 TerminateFirstDrift, DRANVIDIAGPU, RebootForRepair 게이트도 활성화된 상태였습니다. Pod는 <code>nvidia.com/gpu</code> 자원을 요청하는 기존 방식입니다.</li>
+<li>오버레이가 여러 개 겹칠 때의 우선순위(<code>weight</code>)는 테스트하지 않았습니다.</li>
+</ul>
+</div></details>
+<details class="more"><summary><span>g6f 분할 GPU 오버레이에서 확인한 것</span></summary><div class="more-body prose">
+<p>g6f는 NVIDIA L4 GPU를 나누어 제공하는 인스턴스입니다. EC2 API가 g6f의 GPU 개수를 0으로 알려 주기 때문에 Karpenter 문서는 GPU를 요청하는 Pod가 g6f에 배치되지 않는다고 설명합니다. 아래는 2026년 12월 21일에 조회한 값입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 인스턴스 타입, GPU 이름, GPU 개수, 분할 크기, GPU 메모리(MiB)
+aws ec2 describe-instance-types --region us-west-2 --filters Name=instance-type,Values='g6f.*' \
+  --query 'InstanceTypes[].[InstanceType,GpuInfo.Gpus[0].Name,GpuInfo.Gpus[0].Count,GpuInfo.Gpus[0].GpuPartitionSize,GpuInfo.Gpus[0].MemoryInfo.SizeInMiB]' \
+  --output text | sort</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>g6f.2xlarge   L4   0   0.25    5722
+g6f.4xlarge   L4   0   0.5     11444
+g6f.large     L4   0   0.125   2861
+g6f.xlarge    L4   0   0.125   2861</code></pre></div>
+<p>g6f만 허용한 NodePool에 GPU 1개를 요청하는 Pod를 배포했을 때 오버레이가 없으면 Karpenter는 NodeClaim을 만들지 않았습니다. Karpenter 문서의 예와 같은 오버레이를 적용하자 Karpenter는 4초 뒤에 NodeClaim을 만들었습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: karpenter.sh/v1alpha1
+kind: NodeOverlay
+metadata:
+  name: g6f-fractional-gpu
+spec:
+  requirements:
+    - key: karpenter.k8s.aws/instance-family
+      operator: In
+      values: ["g6f"]
+  capacity:
+    nvidia.com/gpu: "1"</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 오버레이 없음: Pod는 Pending, NodeClaim 없음
+01:13:29Z  karpenter  FailedScheduling  Failed to schedule pod, ... no instance type has enough resources, requirements=..., karpenter.k8s.aws/instance-family In [g6f], ..., resources={"cpu":"160m","memory":"30Mi","nvidia.com/gpu":"1","pods":"7"}
+
+# 오버레이 적용 (01:31:13Z)
+01:31:17Z  karpenter  Nominated  Pod should schedule on: nodeclaim/s6a-ddg8q
+{"message":"created nodeclaim","instance-types":"g6f.2xlarge, g6f.large, g6f.xlarge"}
+01:31:26Z  karpenter  InsufficientCapacityError  NodeClaim s6a-ddg8q nominated for this pod failed to launch: creating instance, insufficient capacity, with fleet error(s), InsufficientInstanceCapacity: We currently do not have sufficient g6f.2xlarge capacity in the Availability Zone you requested (us-west-2d). ...</code></pre></div>
+<p>Pod는 78분 동안 Pending이었고 용량 부족 이벤트가 18회 기록됐습니다. 노드를 받지 못했으므로 NVIDIA device plugin이 g6f 노드에 GPU를 등록하는지는 확인하지 못했습니다. 2026년 12월 22일 현재 같은 Pod로 용량을 기다리고 있습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><h2>4. Spot 중단 알림에서 재개까지</h2><p class="lede">Spot 중단 알림을 받은 Karpenter는 약 2초 뒤 대체 노드를 요청했고 작업은 54~56초 뒤 같은 step에서 재개됐습니다.</p></header><div class="prose">
+<p>Spot 인스턴스는 온디맨드보다 싸지만 Amazon EC2가 2분 전에 알린 뒤 회수할 수 있습니다. 학습이나 배치 작업을 Spot GPU 노드에서 실행하려면 중단 알림부터 작업이 다시 시작될 때까지의 시간과 그 사이에 잃는 작업량을 알아야 합니다.</p>
+<p>Karpenter는 Amazon SQS 대기열로 전달된 EC2 이벤트에서 Spot 중단 알림을 읽습니다. 문서에 따르면 알림을 받으면 노드를 비우기 시작하면서 동시에 대체 노드를 요청합니다. 중단은 AWS FIS(Fault Injection Service)의 Spot 중단 액션으로 일으켰고 3회 반복했습니다.</p>
+<p>워크로드는 GPU 1개를 요청하는 Deployment입니다. 1초에 1 step씩 진행하면서 5 step마다 Amazon S3에 체크포인트를 저장합니다. SIGTERM을 받으면 현재 step을 저장하고 끝나며 새 Pod는 저장된 step부터 이어서 진행합니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-gpu-node-cold-start-odcr-nodeoverlay-spot-assets/fig05-spot-timeline.png" alt="Spot 중단 알림부터 작업 재개까지의 타임라인. Karpenter가 알림을 받은 시각을 0초로 두고 AWS FIS, Karpenter, 기존 Spot 노드, 대체 Spot 노드, 학습 Pod의 상태를 번호 1부터 8까지 표시한 그림. 0.05초 안에 기존 노드에 taint가 설정되고 1.0초에 학습 Pod가 SIGTERM을 받아 step을 저장하며 1.6초에서 2.5초에 대체 NodeClaim이 만들어지고 약 5초에 기존 인스턴스의 종료가 요청되는 순서. 대체 노드는 26.6초에서 28.8초에 등록되고 46.2초에서 48.8초에 초기화를 마치며 새 Pod는 53.8초에서 56.2초에 저장한 step에서 다시 시작한 세 회차의 범위" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 5.</b> Spot 중단 알림부터 같은 step에서 재개할 때까지의 타임라인(3회의 범위)</figcaption></figure>
+<p>그림 5와 아래의 시간은 Karpenter가 중단 알림을 처리하기 시작한 로그 시각을 0초로 둔 값입니다. 세 회차 모두 그림의 번호 순서대로 진행됐습니다.</p>
+<p>Karpenter는 0.05초 안에 기존 노드에 taint를 설정했고 1.6초에서 2.5초 사이에 대체 NodeClaim을 만들었습니다. 학습 Pod는 약 1초에 SIGTERM을 받아 현재 step의 저장을 마쳤습니다. Karpenter는 2분을 기다리지 않고 약 5초에 기존 인스턴스의 종료를 요청했습니다.</p>
+<p>대체 노드는 NodeClaim 생성 44.6초에서 46.3초 뒤에 초기화를 마쳤고 새 Pod는 저장된 step에서 다시 시작했습니다. 0초부터 재개까지는 53.8초에서 56.2초였고 세 회차 모두 잃은 step이 없었습니다.</p>
+<p>재개가 1분 안에 끝난 데에는 두 가지 조건이 있었습니다. Karpenter가 노드를 비우는 일과 대체 노드를 요청하는 일을 동시에 시작했고 워크로드의 이미지가 약 147 MB로 작았습니다. 서빙 이미지와 모델이 큰 워크로드라면 앞에서 측정한 콜드 스타트 시간이 여기에 더해집니다.</p>
+<p>Spot GPU 노드에는 SIGTERM에서 상태를 저장하고 시작할 때 이어받는 워크로드를 배치하는 것을 권고합니다. 이 테스트의 종료 유예 시간은 30초였고 저장은 1초 안에 끝났습니다. 저장이 종료 유예 시간보다 오래 걸리는 작업은 테스트하지 않았습니다.</p>
+<details class="more"><summary><span>AWS FIS 실험 템플릿과 실행 명령</span></summary><div class="more-body prose">
+<p>대상은 워크로드가 실행 중인 Spot 인스턴스 1 대이고 <code>durationBeforeInterruption</code>은 최소값인 2분입니다. FIS 문서에 따르면 액션이 시작되면 대상 인스턴스는 먼저 재조정 권고(rebalance recommendation)를 받고 중단 2분 전에 중단 알림을 받습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 실험 템플릿 생성
+aws fis create-experiment-template --description "spot interruption" --role-arn &lt;FIS_ROLE_ARN&gt; \
+  --stop-conditions source=none \
+  --targets '{"spot":{"resourceType":"aws:ec2:spot-instance","resourceArns":["arn:aws:ec2:us-west-2:&lt;ACCOUNT_ID&gt;:instance/&lt;INSTANCE_ID&gt;"],"selectionMode":"ALL"}}' \
+  --actions '{"interrupt":{"actionId":"aws:ec2:send-spot-instance-interruptions","parameters":{"durationBeforeInterruption":"PT2M"},"targets":{"SpotInstances":"spot"}}}' \
+  --query 'experimentTemplate.id' --output text
+
+# 실험 시작과 상태 확인
+aws fis start-experiment --experiment-template-id &lt;TEMPLATE_ID&gt; --query 'experiment.id' --output text
+aws fis get-experiment --id &lt;EXPERIMENT_ID&gt; \
+  --query 'experiment.{state:state.status,reason:state.reason,start:startTime,end:endTime,action:actions.interrupt.state.status}' \
+  --output json</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>{
+    "state": "completed",
+    "reason": "Experiment completed.",
+    "start": "2026-12-21T00:17:38.340000+00:00",
+    "end": "2026-12-21T00:17:50.514000+00:00",
+    "action": "completed"
+}</code></pre></div>
+<p>Karpenter는 재조정 권고에는 이벤트만 남기고 노드를 비우지 않았습니다. 문서도 재조정 권고에는 taint, drain, 종료를 지원하지 않는다고 적고 있습니다. Karpenter가 중단 알림을 받으려면 Helm 값 <code>settings.interruptionQueue</code>에 대기열 이름이 설정되어 있어야 합니다.</p>
+</div></details>
+<details class="more"><summary><span>체크포인트를 저장하는 워크로드</span></summary><div class="more-body prose">
+<p>NodePool은 Spot만 허용하고 g6.xlarge, g6.2xlarge, g5.xlarge, g5.2xlarge를 후보로 두었습니다. 세 회차의 노드는 모두 g5.xlarge였습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: s7-train
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: s7-train}
+  template:
+    metadata:
+      labels: {app: s7-train}
+    spec:
+      serviceAccountName: &lt;SERVICE_ACCOUNT&gt;
+      terminationGracePeriodSeconds: 30
+      nodeSelector:
+        karpenter.sh/nodepool: s7
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: train
+          image: public.ecr.aws/aws-cli/aws-cli:2.44.5
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              key="s3://&lt;BUCKET&gt;/checkpoints/s7/state.txt"
+              step=$(aws s3 cp "$key" - 2&gt;/dev/null || echo 0)
+              echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) START resumed_from=$step node=$NODE_NAME"
+              save() { echo "$step" | aws s3 cp - "$key" --only-show-errors; }
+              trap 'save; echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) SIGTERM saved step=$step"; exit 0' TERM
+              while true; do
+                step=$((step + 1))
+                if [ $((step % 5)) -eq 0 ]; then save; echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) step=$step checkpoint"; fi
+                sleep 1 &amp; wait $!
+              done
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef: {fieldPath: spec.nodeName}
+          resources:
+            limits:
+              nvidia.com/gpu: "1"</code></pre></div>
+<p>1회차에서 기존 Pod와 새 Pod의 로그입니다. 앞의 시각은 kubelet이 기록한 시각이고 노드 이름은 가렸습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 기존 Pod
+2026-12-21T00:17:45.811342800Z 2026-12-21T00:17:45Z step=75 checkpoint
+2026-12-21T00:17:51.673045770Z 2026-12-21T00:17:51Z step=80 checkpoint
+2026-12-21T00:17:52.709712492Z 2026-12-21T00:17:52Z SIGTERM saved step=80
+
+# 새 Pod
+2026-12-21T00:18:47.372502300Z 2026-12-21T00:18:47Z START resumed_from=80 node=&lt;NODE_NAME&gt;
+2026-12-21T00:18:52.243858068Z 2026-12-21T00:18:52Z step=85 checkpoint</code></pre></div>
+</div></details>
+<details class="more"><summary><span>세 회차의 시각과 간격</span></summary><div class="more-body prose">
+<p>기준 시각은 Karpenter 로그의 <code>initiating delete from interruption message</code>입니다. 기존 인스턴스의 종료 요청 시각은 EC2가 초 단위로 기록한 값이어서 약 5초로 적었습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>사건</th><th>1회차</th><th>2회차</th><th>3회차</th></tr>
+</thead>
+<tbody>
+<tr><td>노드에 taint 설정</td><td class="num">0.04초</td><td class="num">0.03초</td><td class="num">0.05초</td></tr>
+<tr><td>Pod가 SIGTERM을 받고 step 저장</td><td class="num">1.0초</td><td class="num">1.0초</td><td class="num">1.0초</td></tr>
+<tr><td>대체 NodeClaim 생성</td><td class="num">1.8초</td><td class="num">2.5초</td><td class="num">1.6초</td></tr>
+<tr><td>대체 인스턴스 시작</td><td class="num">3.9초</td><td class="num">4.5초</td><td class="num">3.9초</td></tr>
+<tr><td>기존 인스턴스 종료 요청</td><td class="num">약 5초</td><td class="num">약 5초</td><td class="num">약 5초</td></tr>
+<tr><td>대체 노드 등록</td><td class="num">28.1초</td><td class="num">28.8초</td><td class="num">26.6초</td></tr>
+<tr><td>대체 노드 초기화 완료</td><td class="num">48.0초</td><td class="num">48.8초</td><td class="num">46.2초</td></tr>
+<tr><td>새 Pod가 저장된 step에서 재개</td><td class="num">55.6초</td><td class="num">56.2초</td><td class="num">53.8초</td></tr>
+<tr><td>기존 노드와 NodeClaim 삭제</td><td class="num">311.7초</td><td class="num">313.4초</td><td class="num">318.9초</td></tr>
+<tr><td>저장한 step과 재개한 step</td><td class="num">80, 80</td><td class="num">344, 344</td><td class="num">604, 604</td></tr>
+<tr><td>대체 노드의 가용 영역</td><td>us-west-2b</td><td>us-west-2c</td><td>us-west-2b</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Karpenter가 중단 알림을 처리하기 시작한 때부터 각 사건까지의 시간</p>
+<p>1회차의 Karpenter 로그와 EC2의 종료 사유입니다. 로그는 일부 필드만 남겼습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>{"time":"2026-12-21T00:17:51.739Z","message":"initiating delete from interruption message","messageKind":"spot_interrupted","action":"CordonAndDrain","NodeClaim":"s7-5v5xn"}
+{"time":"2026-12-21T00:17:51.774Z","message":"tainted node","taint.Key":"karpenter.sh/disrupted","taint.Effect":"NoSchedule","NodeClaim":"s7-5v5xn"}
+{"time":"2026-12-21T00:17:53.547Z","message":"created nodeclaim","instance-types":"g5.2xlarge, g5.xlarge, g6.2xlarge, g6.xlarge","NodeClaim":"s7-qkq2q"}
+{"time":"2026-12-21T00:17:55.672Z","message":"launched nodeclaim","instance-type":"g5.xlarge","capacity-type":"spot","zone":"us-west-2b","NodeClaim":"s7-qkq2q"}
+{"time":"2026-12-21T00:18:19.799Z","message":"registered nodeclaim","NodeClaim":"s7-qkq2q"}
+{"time":"2026-12-21T00:18:39.719Z","message":"initialized nodeclaim","NodeClaim":"s7-qkq2q"}
+
+# 기존 인스턴스의 StateTransitionReason과 StateReason.Code
+User initiated (2026-12-21 00:17:57 GMT)   Client.UserInitiatedShutdown</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><h2>5. 비용과 시간으로 본 판단</h2><p class="lede">빠른 gp3와 FastImagePull은 노드 1 대에 시간당 약 0.14 USD를 더 내고 콜드 스타트를 5분 넘게 줄이는 설정입니다.</p></header><div class="prose">
+<p>네 단계 가운데 시간을 가장 크게 줄인 것은 빠른 gp3와 FastImagePull의 조합이고 요금을 가장 크게 줄인 것은 체크포인트를 저장하는 워크로드를 Spot 노드에서 실행하는 구성입니다. 예약 용량과 NodeOverlay는 시간이나 요금을 직접 줄이지 않고 용량과 인스턴스 선택을 정합니다. 표 3에 측정한 효과와 계산한 비용을 함께 정리했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>설정</th><th>측정한 효과</th><th>비용의 변화(계산값)</th><th>계산의 가정</th></tr>
+</thead>
+<tbody>
+<tr><td>빠른 gp3와 FastImagePull</td><td>콜드 스타트 5분 42초 단축</td><td>볼륨 요금이 시간당 0.137 USD 증가. 콜드 스타트 1회의 인스턴스 요금은 0.115 USD 감소</td><td>g5.2xlarge 온디맨드, 100 GiB 볼륨, 한 달 730시간</td></tr>
+<tr><td>인스턴스 스토어 RAID0</td><td>콜드 스타트 2분 38초 단축</td><td>추가 요금 없음. 콜드 스타트 1회의 인스턴스 요금은 0.053 USD 감소</td><td>g5.2xlarge 온디맨드</td></tr>
+<tr><td>ODCR과 예약 용량 우선 배치</td><td>예약한 2 대를 먼저 사용. 시간은 줄지 않음</td><td>사용하지 않는 예약 1 대에 시간당 0.805 USD</td><td>g6.xlarge. 예약은 사용 여부와 관계없이 온디맨드 요금으로 과금</td></tr>
+<tr><td>NodeOverlay 가격 조정</td><td>선택되는 인스턴스 타입이 바뀜</td><td>실제 할인이 없으면 시간당 0.48 USD 증가</td><td>표 2의 두 온디맨드 가격의 차이</td></tr>
+<tr><td>Spot과 체크포인트</td><td>중단 1회에 약 55초 지연, 잃은 step 없음</td><td>인스턴스 요금이 온디맨드보다 47~51% 낮음</td><td>g5.xlarge, 테스트한 시각의 Spot 가격</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> 설정별로 측정한 효과와 비용의 변화. 비용은 2026년 12월 21일에 조회한 오레곤 리전 가격으로 계산한 값</p>
+<p>빠른 gp3는 요금을 줄이는 설정이 아닙니다. 콜드 스타트에서 줄어든 인스턴스 요금보다 볼륨 요금이 커지는 시점은 계산으로 노드 실행 약 50분입니다. 그 뒤로는 g5.2xlarge 요금의 약 11%를 더 내는 대신 노드를 만들 때마다 5분 넘게 일찍 응답하게 됩니다.</p>
+<ul>
+<li>요청이 올 때 GPU 노드를 만드는 추론 서비스: 루트 볼륨의 IOPS와 처리량을 높이고 FastImagePull을 활성화합니다.</li>
+<li>인스턴스 스토어가 있는 GPU 인스턴스: NVMe가 1개인 g5.2xlarge와 g6.2xlarge에서는 RAID0만으로 콜드 스타트가 2분 넘게 줄었습니다. FastImagePull을 더해도 합계는 4초 이내로만 줄었습니다.</li>
+<li>용량이 부족한 인스턴스를 정해진 때에 사용해야 하는 워크로드: ODCR로 예약하고 예약이 끝난 뒤의 동작을 필수 조건과 선호 조건 가운데 하나로 정합니다.</li>
+<li>중단되어도 이어서 실행되는 학습과 배치 작업: Spot 노드에 배치하고 SIGTERM에서 상태를 저장합니다.</li>
+<li>약정 할인이 적용되는 인스턴스 계열: 할인율과 같은 값의 NodeOverlay로 Karpenter의 선택을 실제 요금에 맞춥니다.</li>
+</ul>
+<p>빠른 gp3는 16,000 IOPS와 1,000 MiB/s의 한 가지 설정만 측정했습니다. 이 값은 두 인스턴스의 EBS 최대 처리량보다 높아서 더 낮은 설정으로 같은 시간이 나오는지는 확인하지 않았습니다. 최대 처리량은 계속 유지되는 값이 아니므로 시작한 뒤에도 디스크를 많이 쓰는 워크로드에서는 효과가 작아질 가능성이 있습니다. NVMe가 여러 개인 인스턴스 스토어와 Capacity Blocks도 측정하지 않았습니다.</p>
+<p>테스트하는 동안 가장 오래 기다린 것은 용량이었습니다. g6 계열은 가용 영역 4개에서 모두 용량이 부족한 때가 있었고 콜드 스타트 테스트에는 NodeClaim 생성을 기다린 시간이 설정으로 줄인 시간보다 긴 회차도 있었습니다. 그래서 콜드 스타트 설정보다 인스턴스 타입과 가용 영역의 후보를 넓히는 일과 예약을 먼저 검토하는 것을 권고합니다.</p>
+<p>DRA 요청으로 노드를 만드는 동작과 실행 중인 GPU 노드를 수리하거나 교체할 때의 동작은 <a href="https://whchoi98.github.io/docs/techblog/container/karpenter-gpu-node-dra-node-repair-drift/" target="_blank" rel="noopener">2부</a>에서 이어집니다.</p>
+<details class="more"><summary><span>비용 계산의 근거</span></summary><div class="more-body prose">
+<p>가격은 2026년 12월 21일에 AWS Price List API와 Spot 가격 기록에서 조회한 오레곤 리전의 값입니다. 계산값은 실제 청구 금액이 아닙니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>조회한 가격</th></tr>
+</thead>
+<tbody>
+<tr><td>g5.2xlarge 온디맨드</td><td class="num">1.212 USD/h</td></tr>
+<tr><td>g6.2xlarge 온디맨드</td><td class="num">0.9776 USD/h</td></tr>
+<tr><td>g6.xlarge 온디맨드</td><td class="num">0.8048 USD/h</td></tr>
+<tr><td>gp3의 IOPS(3,000 초과분)</td><td class="num">IOPS당 한 달 0.005 USD</td></tr>
+<tr><td>gp3의 처리량(125 MiB/s 초과분)</td><td class="num">MiB/s당 한 달 0.04 USD</td></tr>
+<tr><td>g5.xlarge Spot(us-west-2b, us-west-2c)</td><td class="num">0.5361, 0.4972 USD/h</td></tr>
+</tbody>
+</table></div>
+<p class="cap">계산에 사용한 오레곤 리전의 가격(2026-12-21 조회)</p>
+<ul>
+<li>빠른 gp3의 추가 요금: IOPS 13,000개의 65 USD와 처리량 875 MiB/s의 35 USD를 더한 한 달 100 USD입니다. 한 달을 730시간으로 나누면 시간당 0.137 USD입니다.</li>
+<li>콜드 스타트 1회의 인스턴스 요금: 줄어든 342초에 g5.2xlarge의 초당 요금을 곱한 0.115 USD입니다. g6.2xlarge는 386.5초가 줄어 0.105 USD입니다.</li>
+<li>볼륨 요금이 더 커지는 시점: 0.115 USD를 시간당 0.137 USD로 나눈 0.84시간, 약 50분입니다.</li>
+<li>인스턴스 스토어 RAID0: 줄어든 158초에 같은 초당 요금을 곱한 0.053 USD입니다.</li>
+<li>Spot: 중단 테스트의 대체 노드가 있던 두 가용 영역의 Spot 가격을 표 2의 g5.xlarge 온디맨드 가격과 비교했습니다.</li>
+<li>EBS 처리량 한도: EC2 API가 알려 주는 EBS 최적화 최대 처리량은 g5.2xlarge가 437.5 MB/s, g6.2xlarge가 625 MB/s입니다. 기준 처리량은 각각 106.25 MB/s와 250 MB/s입니다. Amazon EC2 사용 설명서는 이런 인스턴스가 최대 성능을 24시간에 한 번 이상 30분 동안 유지하고 그 뒤에는 기준 성능으로 돌아간다고 설명합니다.</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>Readiness time and capacity for GPU nodes created on demand</h2></header><div class="prose">
+<p>GPU instances have a high hourly price, so GPU nodes for inference and training workloads are often created when a request arrives and deleted when the work ends. In this setup, the time it takes to create a new node and the way the node gets capacity at that moment together decide the response time and the cost.</p>
+<p>This post is the result of my own test of how Karpenter 1.15, which creates nodes automatically on Amazon EKS, gets GPU nodes, divided into four steps. What cut the time most was the disk setting of the node. FastImagePull, which downloads a container image in parallel, had a large effect only when the performance of the gp3 volume was raised. Reserved capacity, price adjustment and Spot interruption handling worked as documented, and each came with one condition to settle before production use.</p>
+<p>Before the test I expected FastImagePull to speed up the image pull on any disk. I also expected an instance store in RAID0 to be faster than an EBS volume. On the g5 and g6 instances the first expectation did not hold, and the second held only in comparison with a gp3 volume at its baseline performance.</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-gpu-node-cold-start-odcr-nodeoverlay-spot-assets/fig01-setup-en.png" alt="Setup and order of the GPU node tests. An Amazon EKS cluster (Kubernetes 1.37) in an existing VPC in the Oregon Region with 4 private subnets in 4 Availability Zones, and Karpenter 1.15.5 running on two m8g.large system nodes. When Karpenter creates a NodeClaim, a GPU node is created from the GPU NodePool and EC2NodeClass made anew for each test, and the node downloads the model from Amazon S3 and the serving image from Amazon ECR. The table below lists, for tests 1 to 4 (cold start, reserved capacity, NodeOverlay price, Spot interruption), what changes, what is measured, and the nodes and runs" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Test setup and the order of the four tests</figcaption></figure>
+<p>Figure 1 shows the test setup and order. I installed Karpenter 1.15.5 on an Amazon EKS 1.37 cluster in the Oregon Region and created a separate GPU NodePool (the resource that defines the conditions of the nodes Karpenter creates) for each test. The numbers 1 to 4 in the figure are the order in which this post covers the tests.</p>
+<p>This post answers how much the settings for getting GPU nodes cut time and cost, and which conditions come with each setting. Situations that come up while GPU nodes are in operation, such as a new way of requesting GPU devices, repair of a GPU failure, and node replacement after a configuration change, are covered in <a href="https://whchoi98.github.io/docs/techblog/container/karpenter-gpu-node-dra-node-repair-drift/" target="_blank" rel="noopener">Part 2</a>.</p>
+<details class="more"><summary><span>Test environment and versions</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Value</th></tr>
+</thead>
+<tbody>
+<tr><td>Region and network</td><td>Oregon Region (us-west-2), 4 private subnets of an existing VPC (4 Availability Zones)</td></tr>
+<tr><td>Cluster</td><td>Amazon EKS, Kubernetes 1.37 (kubelet v1.37.3)</td></tr>
+<tr><td>System nodes</td><td>Two m8g.large (managed node group), running one Karpenter controller</td></tr>
+<tr><td>Karpenter</td><td>1.15.5 (Helm chart)</td></tr>
+<tr><td>AMI of the GPU nodes</td><td>NVIDIA variant of Amazon Linux 2023 (<code>al2023@v20261216</code>), kernel 6.18.65, containerd 2.3.7, NVIDIA driver 580.196.11</td></tr>
+<tr><td>GPU resource registration</td><td>NVIDIA device plugin 0.20.2</td></tr>
+<tr><td>Serving image</td><td>vLLM 0.35.0, Amazon ECR, compressed size 9,998,304,875 bytes</td></tr>
+<tr><td>Model</td><td>Qwen2.5-7B-Instruct, Amazon S3, 14 files, 15,242,807,270 bytes</td></tr>
+<tr><td>Time of the test</td><td>2026-12-20 23:47 to 2026-12-21 02:39 (UTC)</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Test environment and versions</p>
+<ul>
+<li>GPU instances: g5.2xlarge, g5.xlarge and g6.2xlarge for the cold start, and g6.xlarge for reserved capacity. The price adjustment used g4dn.xlarge and g5.xlarge, and the Spot interruption used g5.xlarge.</li>
+<li>The GPU nodes have the <code>nvidia.com/gpu</code> taint, and only the test Pods tolerate it.</li>
+<li>Every NodePool has <code>consolidationPolicy: WhenEmpty</code> and <code>consolidateAfter: 30s</code>, and nodes are set to expire after 2 or 3 hours.</li>
+</ul>
+</div></details>
+<details class="more"><summary><span>Karpenter feature gate configuration</span></summary><div class="more-body prose">
+<p>I installed Karpenter with Helm and reran the same command with different values each time a feature gate changed. Running the command restarts the controller.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Install Karpenter and set the feature gates. nodeOverlay=true only in the price adjustment run with the overlay
+helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter --version 1.15.5 \
+  --namespace kube-system --reset-values \
+  --set settings.clusterName=&lt;CLUSTER_NAME&gt; --set settings.interruptionQueue=&lt;QUEUE_NAME&gt; \
+  --set replicas=1 --set nodeSelector.role=system \
+  --set controller.resources.requests.cpu=250m --set controller.resources.requests.memory=512Mi \
+  --set settings.featureGates.nodeRepair=true \
+  --set settings.featureGates.nodeOverlay=false \
+  --set settings.featureGates.terminateFirstDrift=false \
+  --set settings.featureGates.terminateFirstRepair=false \
+  --set settings.awsFeatureGates.draNVIDIAGPU=null \
+  --set settings.awsFeatureGates.rebootForRepair=false \
+  --set settings.legacyNodeRepair=false \
+  --wait --timeout 10m
+
+# Check the applied values
+kubectl -n kube-system get deploy karpenter -o json \
+  | jq -r '.spec.template.spec.containers[0] as $c
+      | "image=" + ($c.image | sub("@.*";"")),
+        ($c.env[] | select(.name|test("^(FEATURE_GATES|AWS_FEATURE_GATES|IGNORE_DRA_REQUESTS|LEGACY_NODE_REPAIR)$")) | "\(.name)=\(.value)")'</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>image=public.ecr.aws/karpenter/controller:1.15.5
+FEATURE_GATES=ReservedCapacity=true,SpotToSpotConsolidation=false,NodeRepair=true,NodeOverlay=false,StaticCapacity=false,CapacityBuffer=false,TerminateFirstDrift=false,TerminateFirstRepair=false,PodDeletionCostManagement=false
+AWS_FEATURE_GATES=NodeClassCEL=false,DRANVIDIAGPU=false,DRAEFA=false,RebootForRepair=false
+IGNORE_DRA_REQUESTS=true</code></pre></div>
+<div class="scroll"><table>
+<thead>
+<tr><th>Test</th><th>NodeOverlay gate</th><th>Other gates</th></tr>
+</thead>
+<tbody>
+<tr><td>Cold start, reserved capacity, Spot interruption, and the price adjustment run without the overlay</td><td>false</td><td>Only ReservedCapacity and NodeRepair are true</td></tr>
+<tr><td>Price adjustment run with the overlay</td><td>true</td><td>TerminateFirstDrift, DRANVIDIAGPU and RebootForRepair were also true, because it ran at the same time as the Part 2 tests</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Feature gates by test. ReservedCapacity is true by default in Karpenter 1.15</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><h2>1. Cold start time by phase</h2><p class="lede">On g5.2xlarge the cold start fell from 632 seconds to 290 seconds with higher gp3 volume performance and FastImagePull enabled.</p></header><div class="prose">
+<p>When a GPU node is created, downloading the model and the serving image takes longer than registering the node with the cluster. So I measured the time from when Karpenter creates a NodeClaim (the resource that requests and tracks one node) to when the serving Pod becomes Ready, in five phases.</p>
+<p>Node ready runs from NodeClaim creation to the Pod being scheduled to the node. Model download is the time to download the 15.2 GB model from Amazon S3, and image pull is the time to download and decompress the serving image, about 10.0 GB compressed, from Amazon ECR. Write flush is the gap between the end of the download and the start of the image pull, and engine ready runs from the end of the pull to the Pod becoming Ready.</p>
+<p>There are six conditions: three disks, each with FastImagePull off and on. The disk is set in the EC2NodeClass (the resource that defines AWS settings of a node such as the AMI, subnets and disk). Default gp3 is the baseline performance that costs nothing extra (3,000 IOPS, 125 MiB/s), and fast gp3 is a volume raised to 16,000 IOPS and 1,000 MiB/s. The third stores the images and the model on an instance store in RAID0.</p>
+<p>FastImagePull is a feature gate of nodeadm, the tool that initializes Amazon EKS nodes. When it is enabled, containerd downloads and decompresses image layers in parallel through a snapshot plugin called the SOCI snapshotter.</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-gpu-node-cold-start-odcr-nodeoverlay-spot-assets/fig02-coldstart-phases-en.png" alt="Stacked bars of cold start time by phase and condition. Totals on g5.2xlarge: default gp3 632 s with FastImagePull off and 637 s with it on, fast gp3 365 s and 290 s, instance store RAID0 474 s and 470 s; on g6.2xlarge in the same order: 634.5 s and 636 s, 333 s and 248 s, 406 s and 404 s. The image pull is 80 s or more shorter only on fast gp3" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Cold start time by phase and condition (medians). 5 runs per condition on g5.2xlarge and 3 on g6.2xlarge, with 4 only for default gp3 with FastImagePull off</figcaption></figure>
+<p>On default gp3, enabling FastImagePull only cut the image pull from 252 seconds to 245 seconds, and the total did not fall. On fast gp3 the same setting cut the pull from 156 seconds to 76 seconds. On instance store RAID0 it went from 233 seconds to 225 seconds. g6.2xlarge moved in the same direction, and the condition with fast gp3 and FastImagePull together was the shortest at 248 seconds.</p>
+<p>Changing only the disk to fast gp3 also cut the model download and the engine ready phase. The total on g5.2xlarge came to 365 seconds even without FastImagePull.</p>
+<p>I estimate that the cause is the write speed of the disk. Table 1 shows the sequential write speed I measured on the nodes with <code>dd</code>, and I did not measure the speed of fast gp3. The instance store of the g5.2xlarge and g6.2xlarge I tested is a single NVMe disk, so RAID0 gives the speed of one disk, 1.2 to 1.6 times that of default gp3.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Disk</th><th>Instance</th><th>Sequential write</th><th>Sequential read</th></tr>
+</thead>
+<tbody>
+<tr><td>Default gp3</td><td>g5.2xlarge</td><td class="num">131 to 133 MB/s</td><td class="num">131 MB/s</td></tr>
+<tr><td>Default gp3</td><td>g6.2xlarge</td><td class="num">135 MB/s</td><td class="num">131 MB/s</td></tr>
+<tr><td>Instance store RAID0</td><td>g5.2xlarge</td><td class="num">156 to 162 MB/s</td><td class="num">349 MB/s</td></tr>
+<tr><td>Instance store RAID0</td><td>g6.2xlarge</td><td class="num">201 to 214 MB/s</td><td class="num">445 MB/s</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> Sequential write and read speed of the disks, measured on the nodes (1 MiB blocks, direct I/O). Fast gp3 was not measured</p>
+<p>My reading is that when the speed of writing the downloaded layers to disk is the limit, downloading in parallel does not make the pull faster. I estimate that the write flush phase, about 40 seconds on default gp3 on g5.2xlarge and g6.2xlarge, is the time to write the downloaded model from the page cache to disk, and I did not confirm it separately.</p>
+<p>For GPU nodes that download a large image and model, I recommend raising the IOPS and throughput of the root volume together with FastImagePull. The nodeadm documentation also recommends a throughput of at least 600 MiB/s for this feature and says the setting is ignored on instances with fewer vCPUs and less memory than a threshold. The total does not include the time by which a capacity shortage delayed NodeClaim creation, and that wait was 975 seconds in the longest run.</p>
+<details class="more"><summary><span>Full results for the three instance types by condition</span></summary><div class="more-body prose">
+<p>The unit is seconds, and the phase values and the total are medians over the runs. The total is the median of the run totals, so it differs by a few seconds from the sum of the phase medians.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Instance</th><th>Disk</th><th>FastImagePull</th><th>Runs</th><th>Node ready</th><th>Model download</th><th>Write flush</th><th>Image pull</th><th>Engine ready</th><th>Total</th><th>Range of the total</th></tr>
+</thead>
+<tbody>
+<tr><td>g5.2xlarge</td><td>Default gp3</td><td>Off</td><td class="num">5</td><td class="num">45</td><td class="num">96</td><td class="num">39</td><td class="num">252</td><td class="num">200</td><td class="num">632</td><td class="num">629 to 638</td></tr>
+<tr><td>g5.2xlarge</td><td>Default gp3</td><td>On</td><td class="num">5</td><td class="num">47</td><td class="num">91</td><td class="num">41</td><td class="num">245</td><td class="num">213</td><td class="num">637</td><td class="num">635 to 709</td></tr>
+<tr><td>g5.2xlarge</td><td>Fast gp3</td><td>Off</td><td class="num">5</td><td class="num">40</td><td class="num">35</td><td class="num">12</td><td class="num">156</td><td class="num">121</td><td class="num">365</td><td class="num">354 to 368</td></tr>
+<tr><td>g5.2xlarge</td><td>Fast gp3</td><td>On</td><td class="num">5</td><td class="num">42</td><td class="num">32</td><td class="num">12</td><td class="num">76</td><td class="num">128</td><td class="num">290</td><td class="num">288 to 298</td></tr>
+<tr><td>g5.2xlarge</td><td>Instance store RAID0</td><td>Off</td><td class="num">5</td><td class="num">46</td><td class="num">77</td><td class="num">0</td><td class="num">233</td><td class="num">120</td><td class="num">474</td><td class="num">470 to 479</td></tr>
+<tr><td>g5.2xlarge</td><td>Instance store RAID0</td><td>On</td><td class="num">5</td><td class="num">49</td><td class="num">73</td><td class="num">1</td><td class="num">225</td><td class="num">122</td><td class="num">470</td><td class="num">470 to 473</td></tr>
+<tr><td>g5.xlarge</td><td>Default gp3</td><td>Off</td><td class="num">5</td><td class="num">45</td><td class="num">116</td><td class="num">19</td><td class="num">306</td><td class="num">229</td><td class="num">716</td><td class="num">704 to 739</td></tr>
+<tr><td>g5.xlarge</td><td>Instance store RAID0</td><td>On</td><td class="num">5</td><td class="num">49</td><td class="num">90</td><td class="num">0</td><td class="num">229</td><td class="num">127</td><td class="num">495</td><td class="num">490 to 498</td></tr>
+<tr><td>g6.2xlarge</td><td>Default gp3</td><td>Off</td><td class="num">4</td><td class="num">44.5</td><td class="num">96.5</td><td class="num">39.5</td><td class="num">258.5</td><td class="num">199</td><td class="num">634.5</td><td class="num">630 to 641</td></tr>
+<tr><td>g6.2xlarge</td><td>Default gp3</td><td>On</td><td class="num">3</td><td class="num">46</td><td class="num">92</td><td class="num">41</td><td class="num">248</td><td class="num">209</td><td class="num">636</td><td class="num">630 to 648</td></tr>
+<tr><td>g6.2xlarge</td><td>Fast gp3</td><td>Off</td><td class="num">3</td><td class="num">42</td><td class="num">27</td><td class="num">8</td><td class="num">138</td><td class="num">118</td><td class="num">333</td><td class="num">329 to 338</td></tr>
+<tr><td>g6.2xlarge</td><td>Fast gp3</td><td>On</td><td class="num">3</td><td class="num">41</td><td class="num">26</td><td class="num">8</td><td class="num">55</td><td class="num">118</td><td class="num">248</td><td class="num">238 to 250</td></tr>
+<tr><td>g6.2xlarge</td><td>Instance store RAID0</td><td>Off</td><td class="num">3</td><td class="num">46</td><td class="num">62</td><td class="num">1</td><td class="num">186</td><td class="num">110</td><td class="num">406</td><td class="num">403 to 406</td></tr>
+<tr><td>g6.2xlarge</td><td>Instance store RAID0</td><td>On</td><td class="num">3</td><td class="num">50</td><td class="num">61</td><td class="num">1</td><td class="num">183</td><td class="num">109</td><td class="num">404</td><td class="num">403 to 405</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Phase times for the three instance types by condition (seconds, medians). Only two conditions were measured on g5.xlarge</p>
+<p>The instance store of g5.xlarge is a single 250 GB NVMe disk, and FastImagePull was applied at this size as well. The nodeadm source applies the feature on instances with at least 4 vCPUs and 7 GiB of memory.</p>
+</div></details>
+<details class="more"><summary><span>Measurement method and phase definitions</span></summary><div class="more-body prose">
+<ul>
+<li>Run: one run is one new node. I created the serving Pod, collected the timestamps once it was Ready, deleted the Pod and the NodeClaim, and started the next run.</li>
+<li>Conditions: each of the six conditions had its own NodePool, and they ran at the same time. The capacity type was On-Demand, and all 4 Availability Zones were allowed.</li>
+<li>Node ready: from the creation time of the NodeClaim to the time of the Pod's <code>PodScheduled</code> condition.</li>
+<li>Model download: from Pod scheduling to the end time of the init container. The model was downloaded into an <code>emptyDir</code> with <code>aws s3 sync</code>, and the phase includes a few seconds to pull the AWS CLI image.</li>
+<li>Write flush: from the end of the init container to the kubelet's <code>Pulling</code> event for the serving image.</li>
+<li>Image pull: from the <code>Pulling</code> event to the <code>Pulled</code> event.</li>
+<li>Engine ready: from the <code>Pulled</code> event to the time of the Pod's <code>Ready</code> condition. It includes the time vLLM takes to load the model, and the <code>startupProbe</code> runs every 2 seconds, so the error is within 2 seconds.</li>
+<li>Total: from NodeClaim creation to Pod Ready. The wait from Pod creation to NodeClaim creation is not included.</li>
+</ul>
+<p>The timestamps come from the NodeClaim, the Pod and the events read with <code>kubectl get -o json</code>. Below are the kubelet <code>Pulled</code> events of run 1 on g5.2xlarge: from the top, default gp3, fast gp3, and fast gp3 with FastImagePull.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>Successfully pulled image "&lt;ACCOUNT_ID&gt;.dkr.ecr.us-west-2.amazonaws.com/&lt;ECR_REPO&gt;/vllm-openai:v0.35.0" in 4m8.554s (4m8.554s including waiting). Image size: 9998304875 bytes.
+Successfully pulled image "&lt;ACCOUNT_ID&gt;.dkr.ecr.us-west-2.amazonaws.com/&lt;ECR_REPO&gt;/vllm-openai:v0.35.0" in 2m32.502s (2m32.502s including waiting). Image size: 9998304875 bytes.
+Successfully pulled image "&lt;ACCOUNT_ID&gt;.dkr.ecr.us-west-2.amazonaws.com/&lt;ECR_REPO&gt;/vllm-openai:v0.35.0" in 1m16.072s (1m16.072s including waiting). Image size: 9998304875 bytes.</code></pre></div>
+</div></details>
+<details class="more"><summary><span>EC2NodeClass and NodeConfig</span></summary><div class="more-body prose">
+<p>The EC2NodeClass of the six conditions differs only in <code>iops</code>, <code>throughput</code>, <code>instanceStorePolicy</code> and <code>userData</code>. Below is the condition with fast gp3 and FastImagePull together; the metadata options and tags are omitted.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: cs-ebsfast-fip
+spec:
+  role: KarpenterNodeRole-&lt;CLUSTER_NAME&gt;
+  amiSelectorTerms:
+    - alias: al2023@v20261216
+  subnetSelectorTerms:
+    - tags:
+        &lt;SUBNET_TAG_KEY&gt;: &lt;SUBNET_TAG_VALUE&gt;
+  securityGroupSelectorTerms:
+    - id: &lt;CLUSTER_SG_ID&gt;
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs:
+        volumeSize: 100Gi
+        volumeType: gp3
+        iops: 16000        # 3000 in the default gp3 conditions
+        throughput: 1000   # 125 in the default gp3 conditions
+        encrypted: true
+        deleteOnTermination: true
+  # The instance store conditions use iops 3000 and throughput 125 and add the line below
+  # instanceStorePolicy: RAID0
+  userData: |
+    apiVersion: node.eks.aws/v1alpha1
+    kind: NodeConfig
+    spec:
+      featureGates:
+        FastImagePull: true</code></pre></div>
+<p>These are the settings read on a node with FastImagePull enabled. The containerd snapshotter is <code>soci</code>, and the parallel pull and unpack mode is enabled. On a node with it disabled, the soci-snapshotter service was <code>inactive</code>.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Run on the node
+grep -n -i "snapshotter" /etc/containerd/config.toml
+systemctl is-active soci-snapshotter
+grep -v -E "^[[:space:]]*(#|$)" /etc/soci-snapshotter-grpc/config.toml</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>10:snapshotter = "soci"
+active
+[pull_modes.parallel_pull_unpack]
+enable = true
+concurrent_download_chunk_size = "16mb"
+discard_unpacked_layers = true
+max_concurrent_downloads = -1
+max_concurrent_downloads_per_image = 20
+max_concurrent_unpacks = -1
+max_concurrent_unpacks_per_image = 12
+[pull_modes.parallel_pull_unpack.decompress_streams."gzip"]
+path = '/usr/bin/igzip'
+args = ['-d', '-c']</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Disk speed measurement commands and output</span></summary><div class="more-body prose">
+<p>On a node of the instance store RAID0 condition I ran the same commands against the instance store and the EBS root volume. Below are the commands and output on g5.2xlarge; on g6.2xlarge only the size was reduced to 4 GiB. For the disk layout, only the lines needed are copied from the node information.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Sequential write, rewrite of the same file, sequential read. DIR is /mnt/k8s-disks/0 or a folder on the EBS root volume
+dd if=/dev/zero of="$DIR/ddtest" bs=1M count=8192 oflag=direct 2&gt;&amp;1 | tail -1
+dd if=/dev/zero of="$DIR/ddtest" bs=1M count=8192 oflag=direct conv=notrunc 2&gt;&amp;1 | tail -1
+dd if="$DIR/ddtest" of=/dev/null bs=1M iflag=direct 2&gt;&amp;1 | tail -1
+
+# Check the disk layout
+lsblk -d -o NAME,SIZE,MODEL
+cat /proc/mdstat</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>NAME      SIZE MODEL
+nvme0n1   100G Amazon Elastic Block Store
+nvme1n1 419.1G Amazon EC2 NVMe Instance Storage
+md127 : active raid0 nvme1n1[0]
+
+== instance-store RAID0: 8 GiB sequential write (direct, 1 MiB blocks)
+8589934592 bytes (8.6 GB, 8.0 GiB) copied, 54.9039 s, 156 MB/s
+== instance-store RAID0: rewrite of the same file
+8589934592 bytes (8.6 GB, 8.0 GiB) copied, 52.8741 s, 162 MB/s
+== instance-store RAID0: 8 GiB sequential read (direct)
+8589934592 bytes (8.6 GB, 8.0 GiB) copied, 24.6044 s, 349 MB/s
+== EBS root gp3 3000 IOPS 125 MiB/s: 8 GiB sequential write (direct, 1 MiB blocks)
+8589934592 bytes (8.6 GB, 8.0 GiB) copied, 64.4516 s, 133 MB/s
+== EBS root gp3 3000 IOPS 125 MiB/s: rewrite of the same file
+8589934592 bytes (8.6 GB, 8.0 GiB) copied, 65.4631 s, 131 MB/s
+== EBS root gp3 3000 IOPS 125 MiB/s: 8 GiB sequential read (direct)
+8589934592 bytes (8.6 GB, 8.0 GiB) copied, 65.4855 s, 131 MB/s</code></pre></div>
+<p>Writing 4 GiB in each of 4 streams to the instance store at the same time gave 166 MB/s in total on g5.2xlarge. That is the same level as one stream, so writing concurrently did not raise the speed.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><h2>2. Reserved capacity first, and ODCR expiry</h2><p class="lede">Karpenter filled the reserved capacity first, and within 7 seconds of the ODCR cancellation the node label changed to on-demand.</p></header><div class="prose">
+<p>A GPU instance is sometimes unavailable because there is no capacity when you need it. During this test, too, there was a time when On-Demand capacity for g6.xlarge was short in all 4 Availability Zones. An ODCR (On-Demand Capacity Reservation) reserves instance capacity in a specific Availability Zone in advance, for as long as you want.</p>
+<p>Karpenter treats an ODCR as a capacity type of its own, <code>reserved</code>, separate from On-Demand. You list the reservation in <code>capacityReservationSelectorTerms</code> of the EC2NodeClass and allow <code>reserved</code> in the NodePool. According to the documentation, Karpenter regards reserved capacity as already paid for and uses it first, and it changes the label of an instance whose reservation has ended to <code>on-demand</code>.</p>
+<p>I created an ODCR for two g6.xlarge and deployed three Pods, each requesting one GPU, to a NodePool that allows <code>reserved</code>, <code>spot</code> and <code>on-demand</code>. Then I placed one Pod that requires the reservation and one that only prefers it on the reserved nodes, and cancelled the ODCR. The requirement is set with a <code>nodeSelector</code> and the preference with preferred node affinity; Figure 3 labels them nodeSelector Pod and preferred affinity Pod.</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-gpu-node-cold-start-odcr-nodeoverlay-spot-assets/fig03-reserved-capacity-en.png" alt="Reserved capacity placement and what changes after the ODCR is cancelled, in three stages. Stage 1: of three Pods with no capacity type set, two land on the two reserved nodes in us-west-2c and the third on a Spot node in us-west-2b. Stage 2: within 7 s of the ODCR cancellation the label of both nodes changes from reserved to on-demand, and the nodeSelector Pod and the preferred affinity Pod stay Running. Stage 3: after a rollout restart the new preferred affinity Pod is Running on a new Spot node and the new nodeSelector Pod is Pending for over 5 minutes" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 3.</b> Reserved capacity first, and what changes after the ODCR is cancelled</figcaption></figure>
+<p>Of the three Pods, two were placed on the reserved nodes and the other on a Spot node. When I checked 7 seconds after cancelling the ODCR, the labels of both nodes and NodeClaims were <code>on-demand</code>, and the running Pods were unchanged. I checked the state every 5 seconds, so the actual change may have been earlier.</p>
+<p>Next I restarted the rollout of the two Deployments. The new Pod with the preference ran on a Spot node that Karpenter created. The new Pod with the requirement was still Pending after 5 minutes because no node had the <code>reserved</code> label, and the rollout did not finish.</p>
+<p>The preference did not guarantee placement on a reserved node. In the first attempt, a Pod with the preference deployed while the Pod of the previous step was terminating on the reserved node went to a Spot node, so I deployed it again.</p>
+<p>For workloads that may move to other capacity when the reservation ends, I recommend the preference. If you set the requirement because the workload must run only on reserved capacity, you need a procedure to extend the reservation or move the Pods before the end time of the ODCR. A Pod with the requirement is not affected while it runs, but it stays Pending once it restarts or is deployed again.</p>
+<details class="more"><summary><span>NodePool and EC2NodeClass</span></summary><div class="more-body prose">
+<p>Karpenter does not support open matching of ODCRs, so every reservation to use has to be listed in the EC2NodeClass. The disk and metadata settings are omitted.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: s2-odcr
+spec:
+  role: KarpenterNodeRole-&lt;CLUSTER_NAME&gt;
+  amiSelectorTerms:
+    - alias: al2023@v20261216
+  subnetSelectorTerms:
+    - tags:
+        &lt;SUBNET_TAG_KEY&gt;: &lt;SUBNET_TAG_VALUE&gt;
+  securityGroupSelectorTerms:
+    - id: &lt;CLUSTER_SG_ID&gt;
+  capacityReservationSelectorTerms:
+    - id: &lt;ODCR_ID&gt;
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: s2
+spec:
+  limits:
+    nvidia.com/gpu: "4"
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 30s
+  template:
+    spec:
+      expireAfter: 3h
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: s2-odcr
+      requirements:
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["g6.xlarge"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["reserved", "spot", "on-demand"]
+      taints:
+        - key: nvidia.com/gpu
+          effect: NoSchedule</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Commands that created and cancelled the ODCR</span></summary><div class="more-body prose">
+<p>The reservation could not be created in us-west-2b for lack of capacity, so I created it in us-west-2c. The reservation state after the Pods were deployed and the output of the cancel command are shown together.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Create a targeted ODCR for two g6.xlarge. The end time is 4 hours later
+aws ec2 create-capacity-reservation --instance-type g6.xlarge --instance-platform Linux/UNIX \
+  --availability-zone us-west-2c --instance-count 2 --instance-match-criteria targeted \
+  --end-date-type limited --end-date &lt;END_DATE&gt; \
+  --query 'CapacityReservation.CapacityReservationId' --output text
+
+# Check the reservation state
+aws ec2 describe-capacity-reservations --capacity-reservation-ids &lt;ODCR_ID&gt; \
+  --query 'CapacityReservations[0].{state:State,type:InstanceType,zone:AvailabilityZone,total:TotalInstanceCount,available:AvailableInstanceCount}' \
+  --output json
+
+# Cancel the reservation
+aws ec2 cancel-capacity-reservation --capacity-reservation-id &lt;ODCR_ID&gt; --query Return --output text</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Reservation state after the three Pods were deployed (23:57:46Z)
+{"state":"active","type":"g6.xlarge","zone":"us-west-2c","total":2,"available":0}
+
+# Cancel (00:15:18Z)
+True
+2026-12-21T00:15:19Z cancelled
+2026-12-21T00:15:26Z nodes still labeled reserved: 0, 7 s after the cancellation</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Labels and reservation state before and after the cancellation</span></summary><div class="more-body prose">
+<p>I read the NodeClaim labels, the Pods on the nodes, whether the EC2 instances belong to the reservation, and the reservation state right before and right after the cancellation. Node names are masked.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Capacity type and reservation labels of the NodeClaims
+kubectl get nodeclaims.karpenter.sh -l karpenter.sh/nodepool=s2 -o json | jq -r '
+  .items[] | [.metadata.name,
+    .metadata.labels["karpenter.sh/capacity-type"],
+    (.metadata.labels["karpenter.k8s.aws/capacity-reservation-type"] // "-"),
+    (if .metadata.labels["karpenter.k8s.aws/capacity-reservation-id"] then "cr-id=yes" else "cr-id=no" end),
+    .metadata.labels["node.kubernetes.io/instance-type"],
+    .metadata.labels["topology.kubernetes.io/zone"]] | @tsv'
+
+# Whether the EC2 instances run inside the reservation
+aws ec2 describe-instances \
+  --filters "Name=tag:karpenter.sh/nodepool,Values=s2" "Name=instance-state-name,Values=pending,running" \
+  --query 'Reservations[].Instances[].[InstanceType,Placement.AvailabilityZone,CapacityReservationId!=`null`]' \
+  --output text</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>## 00:15:11Z right before the cancellation
+# nodeclaims
+s2-rr5v5   reserved    default   cr-id=yes   g6.xlarge   us-west-2c
+s2-zcwnw   reserved    default   cr-id=yes   g6.xlarge   us-west-2c
+# pods
+s2-hard-7c649c5869-cjstt   Running   node=reserved
+s2-soft-556d4dc6f4-8frzl   Running   node=reserved
+# ec2
+g6.xlarge us-west-2c in-reservation=True
+g6.xlarge us-west-2c in-reservation=True
+# odcr
+{"state":"active","type":"g6.xlarge","zone":"us-west-2c","total":2,"available":0}
+
+## 00:15:26Z after the cancellation
+# nodeclaims
+s2-rr5v5   on-demand   -         cr-id=no    g6.xlarge   us-west-2c
+s2-zcwnw   on-demand   -         cr-id=no    g6.xlarge   us-west-2c
+# pods
+s2-hard-7c649c5869-cjstt   Running   node=on-demand
+s2-soft-556d4dc6f4-8frzl   Running   node=on-demand
+# ec2
+g6.xlarge us-west-2c in-reservation=False
+g6.xlarge us-west-2c in-reservation=False
+# odcr
+{"state":"cancelled","type":"g6.xlarge","zone":"us-west-2c","total":2,"available":2}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Deployments with the requirement and the preference</span></summary><div class="more-body prose">
+<p>The two Deployments differ only in how they ask for reserved capacity. Both containers request one GPU.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># s2-hard: requirement
+      nodeSelector:
+        karpenter.sh/nodepool: s2
+        karpenter.sh/capacity-type: reserved
+
+# s2-soft: preference
+      nodeSelector:
+        karpenter.sh/nodepool: s2
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: karpenter.sh/capacity-type
+                    operator: In
+                    values: ["reserved"]</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Pod status and Pending events after the rollout</span></summary><div class="more-body prose">
+<p>This is the state 5 minutes 52 seconds after the rollout restart, with the events of the Pod that has the requirement. The parts of the Karpenter events that compare other NodePools are omitted.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>kubectl -n &lt;NAMESPACE&gt; rollout restart deploy/s2-hard deploy/s2-soft
+kubectl -n &lt;NAMESPACE&gt; rollout status deploy/s2-hard --timeout=5m
+kubectl -n &lt;NAMESPACE&gt; describe pod -l app=s2-hard</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>## 00:21:58Z after the rollout restart
+# nodeclaims
+s2-rr5v5   on-demand   -   cr-id=no   g6.xlarge   us-west-2c
+s2-szqv2   spot        -   cr-id=no   g6.xlarge   us-west-2c
+s2-zcwnw   on-demand   -   cr-id=no   g6.xlarge   us-west-2c
+# pods
+s2-hard-6bd7687dd8-9d22j   Pending   node=-
+s2-hard-7c649c5869-cjstt   Running   node=on-demand
+s2-soft-69dbbb7665-8tng6   Running   node=spot
+
+error: timed out waiting for the condition
+
+# Events of the new s2-hard Pod
+default-scheduler  FailedScheduling  0/12 nodes are available: 12 node(s) didn't match Pod's node affinity/selector. ...
+karpenter  FailedScheduling  (00:16:09Z) Failed to schedule pod, incompatible requirements, key karpenter.sh/capacity-type, karpenter.sh/capacity-type In [reserved] not in karpenter.sh/capacity-type In [spot]; ... the only compatible reserved offering is full; falling through to other NodePools; ...
+karpenter  FailedScheduling  (00:21:16Z) Failed to schedule pod, ... no instance type met the scheduling requirements or had enough resources or had a required offering, requirements=..., karpenter.sh/capacity-type In [reserved], ..., node.kubernetes.io/instance-type In [g6.xlarge], ...</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><h2>3. NodeOverlay price adjustment</h2><p class="lede">With a NodeOverlay that lowers the g5 price by 60%, Karpenter selected g5.xlarge instead of g4dn.xlarge.</p></header><div class="prose">
+<p>The price Karpenter uses to compare instance types is the public AWS price, so discounts such as Savings Plans are not reflected in it. A NodeOverlay is a resource that overrides the price and resource information of instance types used in this calculation. It is still alpha in Karpenter 1.15 and works only when the <code>NodeOverlay</code> feature gate is enabled.</p>
+<p>I deployed a Pod requesting one GPU to an On-Demand NodePool that allows only g4dn.xlarge and g5.xlarge and checked which type Karpenter selects. Then I applied a NodeOverlay that lowers the On-Demand price of the g5 family by 60% and deployed the same Pod again. The value assumes that Savings Plans apply to g5. The upper part of Figure 4 shows the prices Karpenter compared and the instance it created in the two conditions.</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-gpu-node-cold-start-odcr-nodeoverlay-spot-assets/fig04-nodeoverlay-en.png" alt="Instance choice before and after a NodeOverlay, in two parts. In the upper part, price adjustment, the candidates of the NodePool are g4dn.xlarge and g5.xlarge both without an overlay and with an overlay that lowers the g5 price by 60%; the prices Karpenter compared change from 0.526 and 1.006 USD/h to 0.526 and 0.402 USD/h, the instance created changes from g4dn.xlarge to g5.xlarge, and the billed rate stays the On-Demand price. In the lower part, added resource, g6f has a GPU count of 0 in the EC2 API: without an overlay no NodeClaim is created, and with an overlay that adds GPU capacity a NodeClaim is created 4 seconds later, but 18 capacity error events are recorded and the Pod stays Pending" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 4.</b> Candidates, compared prices and the instance created without and with the NodeOverlay. The billing column follows the Karpenter documentation</figcaption></figure>
+<div class="scroll"><table>
+<thead>
+<tr><th>Condition</th><th>Price of g4dn.xlarge</th><th>Price of g5.xlarge</th><th>Selected type</th></tr>
+</thead>
+<tbody>
+<tr><td>No overlay</td><td class="num">0.526 USD/h</td><td class="num">1.006 USD/h</td><td>g4dn.xlarge</td></tr>
+<tr><td>Overlay that lowers the g5 price by 60%</td><td class="num">0.526 USD/h</td><td class="num">0.402 USD/h</td><td>g5.xlarge</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Instance type Karpenter selected before and after the NodeOverlay. Prices are the Oregon Region On-Demand prices on the day of the test, and 0.402 is calculated by lowering the price by 60%</p>
+<p>Both times the candidates allowed by the NodeClaim were the same two types, and only the instance Karpenter actually created differed. The overlay left the candidates as they were and changed only the order of the prices.</p>
+<p>The overlay does not change the bill. The documentation says price adjustments influence only Karpenter's scheduling decisions and do not affect actual billing. If you lower a price when no discount actually applies, Karpenter selects the more expensive instance and you are billed at the On-Demand price.</p>
+<p>I recommend setting it only for families where a commitment discount actually applies, with the same value as that discount rate. Because it is alpha, also take into account that the API may change in later versions.</p>
+<p>I could not confirm on a node the use that adds resource information. As in the lower part of Figure 4, when I applied an overlay that adds GPU capacity to g6f instances, which provide a fraction of a GPU, Karpenter created a NodeClaim but could not get an instance because g6f capacity was short. When capacity becomes available, I plan to add the result to this chapter.</p>
+<details class="more"><summary><span>NodeOverlay manifest and output before and after it was applied</span></summary><div class="more-body prose">
+<p>The NodePool allows only On-Demand g4dn.xlarge and g5.xlarge. The overlay applies only to On-Demand in the g5 family.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: karpenter.sh/v1alpha1
+kind: NodeOverlay
+metadata:
+  name: g5-savings-plan
+spec:
+  requirements:
+    - key: karpenter.k8s.aws/instance-family
+      operator: In
+      values: ["g5"]
+    - key: karpenter.sh/capacity-type
+      operator: In
+      values: ["on-demand"]
+  priceAdjustment: "-60%"</code></pre></div>
+<p>This is the result of reading the status conditions of the overlay, the NodeClaim and the Karpenter log. Only the time, message and instance type are kept from the log.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>kubectl get nodeoverlay g5-savings-plan -o json | jq -c '.status.conditions | map({type, status, reason})'
+kubectl get nodeclaims.karpenter.sh -l karpenter.sh/nodepool=s6b -o json | jq -r '
+  .items[] | [.metadata.name, .metadata.labels["node.kubernetes.io/instance-type"],
+    .metadata.labels["karpenter.sh/capacity-type"], .metadata.labels["topology.kubernetes.io/zone"]] | @tsv'</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>## 01:17:28Z no overlay (NodeOverlay gate false)
+s6b-c4mdd   g4dn.xlarge   on-demand   us-west-2c
+{"time":"2026-12-21T01:16:39.924Z","message":"created nodeclaim","instance-types":"g4dn.xlarge, g5.xlarge"}
+{"time":"2026-12-21T01:16:41.986Z","message":"launched nodeclaim","instance-type":"g4dn.xlarge","capacity-type":"on-demand","zone":"us-west-2c"}
+
+## 01:51:47Z overlay that lowers the g5 price by 60% (NodeOverlay gate true)
+[{"type":"ValidationSucceeded","status":"True","reason":"ValidationSucceeded"},{"type":"Ready","status":"True","reason":"Ready"}]
+s6b-fgtg2   g5.xlarge   on-demand   us-west-2a
+{"time":"2026-12-21T01:50:58.495Z","message":"created nodeclaim","instance-types":"g4dn.xlarge, g5.xlarge"}
+{"time":"2026-12-21T01:51:00.585Z","message":"launched nodeclaim","instance-type":"g5.xlarge","capacity-type":"on-demand","zone":"us-west-2a"}</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Price cache and the wait after applying the overlay</span></summary><div class="more-body prose">
+<ul>
+<li>In the part on pricing for preview instance types, the Karpenter documentation says overlay prices are cached for 5 minutes and changes take effect after the cache expires.</li>
+<li>Based on this value I waited 5 minutes 30 seconds after applying the overlay and then deployed the Pod. I did not test deploying without the wait.</li>
+<li>The run with the overlay took place at the same time as the Part 2 tests, so the TerminateFirstDrift, DRANVIDIAGPU and RebootForRepair gates were enabled in addition to NodeOverlay. The Pod requests the <code>nvidia.com/gpu</code> resource in the existing way.</li>
+<li>I did not test the priority (<code>weight</code>) when several overlays overlap.</li>
+</ul>
+</div></details>
+<details class="more"><summary><span>What the g6f fractional GPU overlay confirmed</span></summary><div class="more-body prose">
+<p>g6f is an instance that provides a fraction of an NVIDIA L4 GPU. Because the EC2 API reports the GPU count of g6f as 0, the Karpenter documentation explains that Pods requesting a GPU are never scheduled on g6f. Below are the values looked up on December 21, 2026.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Instance type, GPU name, GPU count, partition size, GPU memory (MiB)
+aws ec2 describe-instance-types --region us-west-2 --filters Name=instance-type,Values='g6f.*' \
+  --query 'InstanceTypes[].[InstanceType,GpuInfo.Gpus[0].Name,GpuInfo.Gpus[0].Count,GpuInfo.Gpus[0].GpuPartitionSize,GpuInfo.Gpus[0].MemoryInfo.SizeInMiB]' \
+  --output text | sort</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>g6f.2xlarge   L4   0   0.25    5722
+g6f.4xlarge   L4   0   0.5     11444
+g6f.large     L4   0   0.125   2861
+g6f.xlarge    L4   0   0.125   2861</code></pre></div>
+<p>When I deployed a Pod requesting one GPU to a NodePool that allows only g6f, Karpenter created no NodeClaim without the overlay. When I applied the same overlay as the example in the Karpenter documentation, Karpenter created a NodeClaim 4 seconds later.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: karpenter.sh/v1alpha1
+kind: NodeOverlay
+metadata:
+  name: g6f-fractional-gpu
+spec:
+  requirements:
+    - key: karpenter.k8s.aws/instance-family
+      operator: In
+      values: ["g6f"]
+  capacity:
+    nvidia.com/gpu: "1"</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># No overlay: the Pod is Pending and there is no NodeClaim
+01:13:29Z  karpenter  FailedScheduling  Failed to schedule pod, ... no instance type has enough resources, requirements=..., karpenter.k8s.aws/instance-family In [g6f], ..., resources={"cpu":"160m","memory":"30Mi","nvidia.com/gpu":"1","pods":"7"}
+
+# Overlay applied (01:31:13Z)
+01:31:17Z  karpenter  Nominated  Pod should schedule on: nodeclaim/s6a-ddg8q
+{"message":"created nodeclaim","instance-types":"g6f.2xlarge, g6f.large, g6f.xlarge"}
+01:31:26Z  karpenter  InsufficientCapacityError  NodeClaim s6a-ddg8q nominated for this pod failed to launch: creating instance, insufficient capacity, with fleet error(s), InsufficientInstanceCapacity: We currently do not have sufficient g6f.2xlarge capacity in the Availability Zone you requested (us-west-2d). ...</code></pre></div>
+<p>The Pod stayed Pending for 78 minutes, and 18 insufficient-capacity events were recorded. Because I got no node, I could not confirm whether the NVIDIA device plugin registers a GPU on a g6f node. As of December 22, 2026, I am still waiting for capacity with the same Pod.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><h2>4. From the Spot interruption notice to the resumed job</h2><p class="lede">After the Spot interruption notice Karpenter requested a replacement node in about 2 seconds, and the job resumed from the same step 54 to 56 seconds later.</p></header><div class="prose">
+<p>Spot Instances cost less than On-Demand, but Amazon EC2 can reclaim them after a 2-minute notice. To run training or batch jobs on Spot GPU nodes, you need to know the time from the interruption notice to the job starting again and how much work is lost in between.</p>
+<p>Karpenter reads Spot interruption notices from EC2 events delivered to an Amazon SQS queue. According to the documentation, when it receives the notice it starts draining the node and requests a replacement node in parallel. I triggered the interruption with the Spot interruption action of AWS FIS (Fault Injection Service) and repeated it 3 times.</p>
+<p>The workload is a Deployment that requests one GPU. It advances 1 step per second and saves a checkpoint to Amazon S3 every 5 steps. On SIGTERM it saves the current step and exits, and the new Pod continues from the saved step.</p>
+<figure class="fig"><div class="canvas wide"><img src="karpenter-gpu-node-cold-start-odcr-nodeoverlay-spot-assets/fig05-spot-timeline-en.png" alt="Timeline from the Spot interruption notice to the resumed job. With the time Karpenter received the notice as 0 s, the states of AWS FIS, Karpenter, the old Spot node, the new Spot node and the training Pod are marked with numbers 1 to 8. The old node is tainted within 0.05 s, the training Pod gets SIGTERM and saves its step at 1.0 s, the replacement NodeClaim is created at 1.6 to 2.5 s, and termination of the old instance is requested at about 5 s. The replacement node registers at 26.6 to 28.8 s and is initialized at 46.2 to 48.8 s, and the new Pod resumes from the saved step at 53.8 to 56.2 s over the three runs" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 5.</b> Timeline from the Spot interruption notice to resuming from the same step (range of 3 runs)</figcaption></figure>
+<p>The times in Figure 5 and below take as 0 s the log time at which Karpenter started handling the interruption notice. All three runs proceeded in the order of the numbers in the figure.</p>
+<p>Karpenter tainted the old node within 0.05 seconds and created the replacement NodeClaim between 1.6 and 2.5 seconds. The training Pod received SIGTERM at about 1 second and finished saving the current step. Karpenter did not wait the 2 minutes and requested termination of the old instance at about 5 seconds.</p>
+<p>The replacement node finished initializing 44.6 to 46.3 seconds after NodeClaim creation, and the new Pod started again from the saved step. From 0 s to the resume took 53.8 to 56.2 seconds, and no step was lost in any of the three runs.</p>
+<p>Two conditions made the resume finish within a minute. Karpenter started draining the node and requesting the replacement node at the same time, and the workload image was small at about 147 MB. For a workload with a large serving image and model, the cold start time measured earlier is added to this.</p>
+<p>For Spot GPU nodes I recommend workloads that save their state on SIGTERM and pick it up when they start. The termination grace period in this test was 30 seconds, and the save finished within 1 second. I did not test a job whose save takes longer than the termination grace period.</p>
+<details class="more"><summary><span>AWS FIS experiment template and run commands</span></summary><div class="more-body prose">
+<p>The target is the one Spot Instance running the workload, and <code>durationBeforeInterruption</code> is the minimum, 2 minutes. According to the FIS documentation, when the action starts the target instance first receives a rebalance recommendation and then the interruption notice 2 minutes before the interruption.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Create the experiment template
+aws fis create-experiment-template --description "spot interruption" --role-arn &lt;FIS_ROLE_ARN&gt; \
+  --stop-conditions source=none \
+  --targets '{"spot":{"resourceType":"aws:ec2:spot-instance","resourceArns":["arn:aws:ec2:us-west-2:&lt;ACCOUNT_ID&gt;:instance/&lt;INSTANCE_ID&gt;"],"selectionMode":"ALL"}}' \
+  --actions '{"interrupt":{"actionId":"aws:ec2:send-spot-instance-interruptions","parameters":{"durationBeforeInterruption":"PT2M"},"targets":{"SpotInstances":"spot"}}}' \
+  --query 'experimentTemplate.id' --output text
+
+# Start the experiment and check its state
+aws fis start-experiment --experiment-template-id &lt;TEMPLATE_ID&gt; --query 'experiment.id' --output text
+aws fis get-experiment --id &lt;EXPERIMENT_ID&gt; \
+  --query 'experiment.{state:state.status,reason:state.reason,start:startTime,end:endTime,action:actions.interrupt.state.status}' \
+  --output json</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>{
+    "state": "completed",
+    "reason": "Experiment completed.",
+    "start": "2026-12-21T00:17:38.340000+00:00",
+    "end": "2026-12-21T00:17:50.514000+00:00",
+    "action": "completed"
+}</code></pre></div>
+<p>For the rebalance recommendation Karpenter only recorded an event and did not drain the node. The documentation also says it does not support taint, drain or terminate logic for rebalance recommendations. For Karpenter to receive interruption notices, the queue name has to be set in the Helm value <code>settings.interruptionQueue</code>.</p>
+</div></details>
+<details class="more"><summary><span>Workload that saves a checkpoint</span></summary><div class="more-body prose">
+<p>The NodePool allows only Spot, with g6.xlarge, g6.2xlarge, g5.xlarge and g5.2xlarge as candidates. The nodes in all three runs were g5.xlarge.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: s7-train
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: s7-train}
+  template:
+    metadata:
+      labels: {app: s7-train}
+    spec:
+      serviceAccountName: &lt;SERVICE_ACCOUNT&gt;
+      terminationGracePeriodSeconds: 30
+      nodeSelector:
+        karpenter.sh/nodepool: s7
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: train
+          image: public.ecr.aws/aws-cli/aws-cli:2.44.5
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              key="s3://&lt;BUCKET&gt;/checkpoints/s7/state.txt"
+              step=$(aws s3 cp "$key" - 2&gt;/dev/null || echo 0)
+              echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) START resumed_from=$step node=$NODE_NAME"
+              save() { echo "$step" | aws s3 cp - "$key" --only-show-errors; }
+              trap 'save; echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) SIGTERM saved step=$step"; exit 0' TERM
+              while true; do
+                step=$((step + 1))
+                if [ $((step % 5)) -eq 0 ]; then save; echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) step=$step checkpoint"; fi
+                sleep 1 &amp; wait $!
+              done
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef: {fieldPath: spec.nodeName}
+          resources:
+            limits:
+              nvidia.com/gpu: "1"</code></pre></div>
+<p>These are the logs of the old Pod and the new Pod in run 1. The first timestamp is the one recorded by the kubelet, and the node name is masked.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Old Pod
+2026-12-21T00:17:45.811342800Z 2026-12-21T00:17:45Z step=75 checkpoint
+2026-12-21T00:17:51.673045770Z 2026-12-21T00:17:51Z step=80 checkpoint
+2026-12-21T00:17:52.709712492Z 2026-12-21T00:17:52Z SIGTERM saved step=80
+
+# New Pod
+2026-12-21T00:18:47.372502300Z 2026-12-21T00:18:47Z START resumed_from=80 node=&lt;NODE_NAME&gt;
+2026-12-21T00:18:52.243858068Z 2026-12-21T00:18:52Z step=85 checkpoint</code></pre></div>
+</div></details>
+<details class="more"><summary><span>Times and intervals of the three runs</span></summary><div class="more-body prose">
+<p>Time zero is the <code>initiating delete from interruption message</code> line in the Karpenter log. The termination request time of the old instance is recorded by EC2 in whole seconds, so it is given as about 5 s.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Event</th><th>Run 1</th><th>Run 2</th><th>Run 3</th></tr>
+</thead>
+<tbody>
+<tr><td>Node tainted</td><td class="num">0.04 s</td><td class="num">0.03 s</td><td class="num">0.05 s</td></tr>
+<tr><td>Pod gets SIGTERM and saves its step</td><td class="num">1.0 s</td><td class="num">1.0 s</td><td class="num">1.0 s</td></tr>
+<tr><td>Replacement NodeClaim created</td><td class="num">1.8 s</td><td class="num">2.5 s</td><td class="num">1.6 s</td></tr>
+<tr><td>Replacement instance launched</td><td class="num">3.9 s</td><td class="num">4.5 s</td><td class="num">3.9 s</td></tr>
+<tr><td>Termination of the old instance requested</td><td class="num">about 5 s</td><td class="num">about 5 s</td><td class="num">about 5 s</td></tr>
+<tr><td>Replacement node registered</td><td class="num">28.1 s</td><td class="num">28.8 s</td><td class="num">26.6 s</td></tr>
+<tr><td>Replacement node initialized</td><td class="num">48.0 s</td><td class="num">48.8 s</td><td class="num">46.2 s</td></tr>
+<tr><td>New Pod resumes from the saved step</td><td class="num">55.6 s</td><td class="num">56.2 s</td><td class="num">53.8 s</td></tr>
+<tr><td>Old node and NodeClaim deleted</td><td class="num">311.7 s</td><td class="num">313.4 s</td><td class="num">318.9 s</td></tr>
+<tr><td>Saved step and resumed step</td><td class="num">80, 80</td><td class="num">344, 344</td><td class="num">604, 604</td></tr>
+<tr><td>Availability Zone of the replacement node</td><td>us-west-2b</td><td>us-west-2c</td><td>us-west-2b</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Time from when Karpenter started handling the interruption notice to each event</p>
+<p>This is the Karpenter log of run 1 and the termination reason from EC2. Only some fields of the log are kept.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>{"time":"2026-12-21T00:17:51.739Z","message":"initiating delete from interruption message","messageKind":"spot_interrupted","action":"CordonAndDrain","NodeClaim":"s7-5v5xn"}
+{"time":"2026-12-21T00:17:51.774Z","message":"tainted node","taint.Key":"karpenter.sh/disrupted","taint.Effect":"NoSchedule","NodeClaim":"s7-5v5xn"}
+{"time":"2026-12-21T00:17:53.547Z","message":"created nodeclaim","instance-types":"g5.2xlarge, g5.xlarge, g6.2xlarge, g6.xlarge","NodeClaim":"s7-qkq2q"}
+{"time":"2026-12-21T00:17:55.672Z","message":"launched nodeclaim","instance-type":"g5.xlarge","capacity-type":"spot","zone":"us-west-2b","NodeClaim":"s7-qkq2q"}
+{"time":"2026-12-21T00:18:19.799Z","message":"registered nodeclaim","NodeClaim":"s7-qkq2q"}
+{"time":"2026-12-21T00:18:39.719Z","message":"initialized nodeclaim","NodeClaim":"s7-qkq2q"}
+
+# StateTransitionReason and StateReason.Code of the old instance
+User initiated (2026-12-21 00:17:57 GMT)   Client.UserInitiatedShutdown</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><h2>5. Verdict by cost and time</h2><p class="lede">Fast gp3 with FastImagePull costs about 0.14 USD more per hour for one node and cuts the cold start by more than 5 minutes.</p></header><div class="prose">
+<p>Of the four steps, the combination of fast gp3 and FastImagePull cut the time most, and running a workload that saves checkpoints on Spot nodes cut the price most. Reserved capacity and NodeOverlay do not cut time or price directly; they decide capacity and instance selection. Table 3 puts the measured effects and the calculated costs together.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Setting</th><th>Measured effect</th><th>Change in cost (calculated)</th><th>Assumptions</th></tr>
+</thead>
+<tbody>
+<tr><td>Fast gp3 with FastImagePull</td><td>Cold start 5 min 42 s shorter</td><td>Volume price up by 0.137 USD per hour. Instance price of one cold start down by 0.115 USD</td><td>g5.2xlarge On-Demand, 100 GiB volume, 730 hours a month</td></tr>
+<tr><td>Instance store RAID0</td><td>Cold start 2 min 38 s shorter</td><td>No extra price. Instance price of one cold start down by 0.053 USD</td><td>g5.2xlarge On-Demand</td></tr>
+<tr><td>ODCR with reserved capacity first</td><td>The two reserved instances are used first. No time is cut</td><td>0.805 USD per hour for one unused reserved instance</td><td>g6.xlarge. A reservation is charged at the On-Demand rate whether it is used or not</td></tr>
+<tr><td>NodeOverlay price adjustment</td><td>The selected instance type changes</td><td>Up by 0.48 USD per hour if there is no real discount</td><td>Difference between the two On-Demand prices in Table 2</td></tr>
+<tr><td>Spot with checkpoints</td><td>About 55 s of delay per interruption, no step lost</td><td>Instance price 47 to 51% below On-Demand</td><td>g5.xlarge, Spot price at the time of the test</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> Measured effect and change in cost by setting. Costs are calculated from Oregon Region prices looked up on December 21, 2026</p>
+<p>Fast gp3 is not a setting that lowers the price. By calculation, the volume price overtakes the instance price saved in the cold start after about 50 minutes of node runtime. After that you pay about 11% more than the g5.2xlarge price, and in return every new node responds more than 5 minutes earlier.</p>
+<ul>
+<li>Inference services that create GPU nodes when requests arrive: raise the IOPS and throughput of the root volume and enable FastImagePull.</li>
+<li>GPU instances with an instance store: on g5.2xlarge and g6.2xlarge, which have one NVMe disk, RAID0 alone cut the cold start by more than 2 minutes. Adding FastImagePull cut the total by only 4 seconds or less.</li>
+<li>Workloads that must use a scarce instance type at a set time: reserve it with an ODCR and decide between the requirement and the preference for what happens after the reservation ends.</li>
+<li>Training and batch jobs that continue after an interruption: place them on Spot nodes and save the state on SIGTERM.</li>
+<li>Instance families with a commitment discount: use a NodeOverlay with the same value as the discount rate so that Karpenter's selection matches the real price.</li>
+</ul>
+<p>For fast gp3 I measured only one setting, 16,000 IOPS and 1,000 MiB/s. That is above the maximum EBS throughput of both instances, so I did not confirm whether a lower setting gives the same time. The maximum throughput is not a sustained value, so the effect may be smaller for a workload that keeps using the disk heavily after startup. I also did not measure an instance store with several NVMe disks or Capacity Blocks.</p>
+<p>What I waited for longest during the test was capacity. The g6 family was at times short of capacity in all 4 Availability Zones, and in some cold start runs the wait for NodeClaim creation was longer than the time the settings cut. So I recommend considering a wider set of candidate instance types and Availability Zones, and reservations, before the cold start settings.</p>
+<p>How Karpenter creates nodes for DRA requests and how it behaves when a running GPU node is repaired or replaced continue in <a href="https://whchoi98.github.io/docs/techblog/container/karpenter-gpu-node-dra-node-repair-drift/" target="_blank" rel="noopener">Part 2</a>.</p>
+<details class="more"><summary><span>Basis of the cost calculation</span></summary><div class="more-body prose">
+<p>Prices are the Oregon Region values looked up on December 21, 2026, from the AWS Price List API and the Spot price history. The calculated values are not billed amounts.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Price looked up</th></tr>
+</thead>
+<tbody>
+<tr><td>g5.2xlarge On-Demand</td><td class="num">1.212 USD/h</td></tr>
+<tr><td>g6.2xlarge On-Demand</td><td class="num">0.9776 USD/h</td></tr>
+<tr><td>g6.xlarge On-Demand</td><td class="num">0.8048 USD/h</td></tr>
+<tr><td>gp3 IOPS (above 3,000)</td><td class="num">0.005 USD per IOPS-month</td></tr>
+<tr><td>gp3 throughput (above 125 MiB/s)</td><td class="num">0.04 USD per MiB/s-month</td></tr>
+<tr><td>g5.xlarge Spot (us-west-2b, us-west-2c)</td><td class="num">0.5361, 0.4972 USD/h</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Oregon Region prices used in the calculation (looked up 2026-12-21)</p>
+<ul>
+<li>Extra price of fast gp3: 65 USD for 13,000 IOPS plus 35 USD for 875 MiB/s of throughput, 100 USD a month. Divided by 730 hours a month, that is 0.137 USD per hour.</li>
+<li>Instance price of one cold start: the 342 seconds saved times the per-second price of g5.2xlarge, 0.115 USD. On g6.2xlarge 386.5 seconds are saved, 0.105 USD.</li>
+<li>Point at which the volume price becomes larger: 0.115 USD divided by 0.137 USD per hour, 0.84 hours or about 50 minutes.</li>
+<li>Instance store RAID0: the 158 seconds saved times the same per-second price, 0.053 USD.</li>
+<li>Spot: the Spot prices of the two Availability Zones where the replacement nodes of the interruption test ran, compared with the g5.xlarge On-Demand price in Table 2.</li>
+<li>EBS throughput limit: the maximum EBS-optimized throughput reported by the EC2 API is 437.5 MB/s for g5.2xlarge and 625 MB/s for g6.2xlarge. The baseline throughput is 106.25 MB/s and 250 MB/s respectively. The Amazon EC2 User Guide explains that such instances sustain the maximum performance for 30 minutes at least once every 24 hours and then return to the baseline performance.</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://karpenter.sh/docs/concepts/nodeclasses/" target="_blank" rel="noopener">NodeClasses | Karpenter</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-21</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://karpenter.sh/docs/tasks/odcrs/" target="_blank" rel="noopener">Utilizing On-Demand Capacity Reservations and Capacity Blocks | Karpenter</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-21</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://karpenter.sh/docs/concepts/nodeoverlays/" target="_blank" rel="noopener">NodeOverlays | Karpenter</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-21</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://karpenter.sh/docs/concepts/disruption/" target="_blank" rel="noopener">Disruption | Karpenter</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-21</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://karpenter.sh/docs/reference/settings/" target="_blank" rel="noopener">Settings | Karpenter</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-21</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://awslabs.github.io/amazon-eks-ami/nodeadm/doc/examples/" target="_blank" rel="noopener">Examples - Amazon EKS AMI (nodeadm)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-21</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://awslabs.github.io/amazon-eks-ami/nodeadm/doc/api/" target="_blank" rel="noopener">Reference - Amazon EKS AMI (nodeadm)</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-21</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://github.com/awslabs/amazon-eks-ami/blob/main/nodeadm/internal/containerd/config.go" target="_blank" rel="noopener">awslabs/amazon-eks-ami: nodeadm/internal/containerd/config.go</a></td><td class="nowrap"><span class="l-ko">소스 저장소</span><span class="l-en">Source repository</span></td><td class="nowrap num">2026-12-21</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://github.com/awslabs/soci-snapshotter/blob/main/docs/parallel-mode.md" target="_blank" rel="noopener">awslabs/soci-snapshotter: docs/parallel-mode.md</a></td><td class="nowrap"><span class="l-ko">소스 저장소</span><span class="l-en">Source repository</span></td><td class="nowrap num">2026-12-21</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-reservations.html" target="_blank" rel="noopener">Reserve compute capacity with EC2 On-Demand Capacity Reservations</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-21</td></tr>
+<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-reservations-pricing-billing.html" target="_blank" rel="noopener">Capacity Reservation pricing and billing</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-21</td></tr>
+<tr id="src-12"><td class="num"><b>12</b></td><td class="t"><a href="https://docs.aws.amazon.com/fis/latest/userguide/fis-actions-reference.html" target="_blank" rel="noopener">AWS FIS Actions reference</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-21</td></tr>
+<tr id="src-13"><td class="num"><b>13</b></td><td class="t"><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ebs-optimized.html" target="_blank" rel="noopener">Amazon EBS-optimized instance types</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-22</td></tr>
+<tr id="src-14"><td class="num"><b>14</b></td><td class="t"><a href="https://aws.amazon.com/ebs/pricing/" target="_blank" rel="noopener">EBS Pricing</a></td><td class="nowrap"><span class="l-ko">요금 페이지</span><span class="l-en">Pricing page</span></td><td class="nowrap num">2026-12-21</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">이 글의 수치는 2026년 12월 20일부터 21일까지(UTC) 미국 서부(오레곤) 리전(us-west-2)의 계정 하나에서 직접 테스트한 결과입니다. 클러스터는 Amazon EKS(Kubernetes 1.37)이고 Karpenter는 1.15.5입니다. GPU 노드는 모두 Karpenter가 만든 g5, g6, g4dn 인스턴스입니다.</span><span class="l-en">The numbers in this post come from my own test on December 20 and 21, 2026 (UTC), in one account in the US West (Oregon) Region (us-west-2). The cluster was Amazon EKS (Kubernetes 1.37) with Karpenter 1.15.5. Every GPU node was a g5, g6 or g4dn instance created by Karpenter.</span></p>
+<p><span class="l-ko">콜드 스타트는 g5.2xlarge가 조건당 5회, g6.2xlarge가 3회(한 조건만 4회)이고 값은 중앙값입니다. 합계에는 용량 부족으로 NodeClaim 생성이 늦어진 시간이 들어 있지 않습니다. 쓰기 마무리 단계의 원인은 추정이고 빠른 gp3 볼륨의 디스크 속도는 따로 측정하지 않았습니다.</span><span class="l-en">The cold start was run 5 times per condition on g5.2xlarge and 3 times on g6.2xlarge (4 times for one condition), and the values are medians. The total leaves out the time by which a capacity shortage delayed the creation of a NodeClaim. The cause of the write flush phase is an estimate, and the disk speed of the fast gp3 volume was not measured separately.</span></p>
+<p><span class="l-ko">예약 용량과 NodeOverlay 가격 조정은 1회씩 실행했습니다. Spot 중단은 AWS FIS로 일으킨 3회이고 실제 Spot 회수는 테스트 중에 일어나지 않았습니다. Spot 중단 테스트의 워크로드는 이미지가 작은 컨테이너입니다. Capacity Blocks, NVMe가 여러 개인 인스턴스 스토어, g6f 분할 GPU 노드의 동작은 확인하지 못했습니다.</span><span class="l-en">Reserved capacity and the NodeOverlay price adjustment were each run once. The Spot interruption was triggered 3 times with AWS FIS, and no real Spot reclaim happened during the test. The workload of the Spot interruption test is a container with a small image. Capacity Blocks, an instance store with several NVMe disks, and the behavior of a g6f fractional GPU node were not confirmed.</span></p>
+<p><span class="l-ko">가격은 2026년 12월 21일에 AWS Price List API와 Spot 가격 기록에서 조회한 오레곤 리전의 값입니다. 마지막 챕터의 비용은 이 가격으로 계산한 값이고 실제 청구 금액이 아닙니다. NodeOverlay는 Karpenter 1.15에서 알파 단계이므로 이후 버전에서 동작이 달라질 수 있습니다.</span><span class="l-en">Prices are the Oregon Region values looked up on December 21, 2026, from the AWS Price List API and the Spot price history. The costs in the last chapter are calculated from these prices and are not billed amounts. NodeOverlay is alpha in Karpenter 1.15, so its behavior may change in later versions.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  /* 접는 상자: 인쇄할 때는 모두 펼친다 */
+  window.addEventListener('beforeprint',function(){var ds=document.querySelectorAll('details.more');for(var i=0;i<ds.length;i++){ds[i].setAttribute('open','')}});
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
