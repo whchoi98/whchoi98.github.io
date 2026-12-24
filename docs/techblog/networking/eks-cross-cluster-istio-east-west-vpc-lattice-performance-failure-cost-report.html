@@ -1,0 +1,1028 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EKS 클러스터 간 호출 2부: Istio east-west와 VPC Lattice의 성능, 장애, 비용</title>
+<meta name="description" content="1부에서 만든 두 EKS 클러스터에 같은 부하와 같은 장애를 주고 Istio east-west gateway와 Amazon VPC Lattice를 비교했습니다. 서버가 사라졌을 때 요청을 누가 옮기는지, 재시도와 timeout을 어디에서 처리하는지, 비용이 무엇에 따라 느는지로 상황별 선택 기준을 정리했습니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/networking/eks-cross-cluster-istio-east-west-vpc-lattice-performance-failure-cost/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+/* 고지: 게시일 줄 아래에 한 줄을 통째로 쓴다. 옮겨 싣는 글에는 없다 */
+.meta-top .notice{flex-basis:100%}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:4px 0 0;font-size:17px;line-height:1.6;color:var(--ink)}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 맥 터미널 창 모양의 상자. 제목 줄에 창 버튼 셋, 언어 이름, 복사 버튼이 있고 두 테마에서 같은 어두운 창이다 */
+.snippet{border:1px solid #404754;border-radius:10px;background:#181d25;color:#edf1f7;overflow:hidden;min-width:0;color-scheme:dark}
+.snippet-bar{display:flex;align-items:center;gap:12px;min-height:40px;padding:6px 10px 6px 14px;background:linear-gradient(#343b46,#292f39);border-bottom:1px solid #141922}
+.snippet-bar::before{content:"";flex:0 0 auto;width:11px;height:11px;margin-right:36px;border-radius:50%;background:#ff5f57;box-shadow:18px 0 0 #febc2e,36px 0 0 #28c840}
+.snippet-bar .lang{flex:1 1 auto;min-width:0;font-family:var(--f-mono);font-size:12px;color:#aab7c8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent;color:inherit}
+button.copy{flex:0 0 auto;font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid #8d99a8;border-radius:6px;background:transparent;color:#e5e9ef;cursor:pointer}
+button.copy:hover{background:#414d5c;border-color:#e5e9ef}
+button.copy:focus-visible{outline:2px solid #e5e9ef;outline-offset:2px}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:#7fd6a1;color:#7fd6a1}
+/* 접는 상자: 명령, 로그, 전체 결과처럼 따라 하거나 검증하려는 독자가 펼쳐 보는 내용 */
+details.more{border:1px solid var(--line);border-radius:10px;background:var(--surface);min-width:0}
+details.more>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;font-size:13.5px;font-weight:700;color:var(--ink);cursor:pointer;list-style:none;border-radius:10px}
+details.more>summary::-webkit-details-marker{display:none}
+details.more>summary::before{content:"";flex:none;width:6px;height:6px;margin-left:2px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s}
+details.more[open]>summary::before{transform:rotate(45deg)}
+details.more>summary::after{content:"펼치기";margin-left:auto;font-size:12px;font-weight:400;color:var(--muted);white-space:nowrap}
+details.more[open]>summary::after{content:"접기"}
+html[data-lang="en"] details.more>summary::after{content:"Show"}
+html[data-lang="en"] details.more[open]>summary::after{content:"Hide"}
+details.more>summary:hover{color:var(--accent)}
+details.more[open]>summary{background:var(--soft);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.more-body{padding:16px 16px 18px}
+.more-body>:first-child{margin-top:0}
+.prose>details.more{margin-top:20px}
+.prose>details.more+*{margin-top:20px}
+.prose>details.more+details.more{margin-top:8px}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{font-weight:700;white-space:nowrap}
+.pill.good{color:var(--good)}
+.pill.warn{color:var(--warn)}
+.pill.bad{color:var(--bad)}
+.pill.info{color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy,details.more>summary::after{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  .snippet{background:#ffffff;color:#15202b;border-color:#d9e0e7}
+  .snippet-bar{background:none;border-bottom-color:#d9e0e7}
+  .snippet-bar::before{display:none}
+  .snippet-bar .lang{color:#5a6774}
+  details.more{break-inside:auto}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-24</span><span class="l-en">Published 2026-12-24</span></span><span>Networking</span><span><span class="l-ko">읽는 시간 10분</span><span class="l-en">10 min read</span></span><span class="wide basis" data-storyline="compare"><span class="l-ko">직접 테스트: 서울 리전 Amazon EKS 1.37 클러스터 2개, Istio 1.32.2, AWS Gateway API Controller v2.4.0, 성능은 측정 중(1회차), 장애는 3회 반복, 비용은 추정</span><span class="l-en">Tested first-hand: 2 Amazon EKS 1.37 clusters in the Seoul Region, Istio 1.32.2, AWS Gateway API Controller v2.4.0, performance still being measured (round 1), failures in 3 rounds, cost estimated</span></span><span class="wide notice"><span class="l-ko">이 글은 AWS의 공식 입장과 무관하며 개인이 테스트한 환경과 결과입니다.</span><span class="l-en">This post does not represent the official position of AWS. It reports the environment and the results of the author's own tests.</span></span></div>
+<h1><span class="l-ko">EKS 클러스터 간 호출 2부: Istio east-west와 VPC Lattice의 성능, 장애, 비용</span><span class="l-en">Calls between EKS clusters, Part 2: performance, failures, and cost of Istio east-west and VPC Lattice</span></h1>
+<p class="thesis"><span class="l-ko">두 EKS 클러스터를 연결하는 두 방식이 모두 보안 요건을 만족하면 운영에서 드러나는 차이로 선택해야 합니다. 서비스 메시인 Istio를 두 클러스터로 넓히는 방식과 관리형 서비스인 VPC Lattice를 사이에 두는 방식을 1부와 같은 환경에서 비교했습니다. 두 방식에 같은 부하와 같은 장애를 주고 지연 시간, 오류 수, 비용을 확인했습니다. 성능은 아직 측정 중이라 1회차 결과만 실었습니다.
+<br><br>
+가장 큰 차이는 한 클러스터의 서버가 모두 사라졌을 때 나왔습니다. Istio 방식에서는 호출하는 Pod의 프록시가 남은 클러스터로 요청을 옮겼지만 VPC Lattice 방식에서는 정해진 비율이 유지되어 요청의 절반이 실패했습니다.  하지만 Istio 방식도 6분 동안 요청이 없던 연결을 다시 사용할 때 첫 요청 일부가 실패했고 TCP keepalive를 설정하자 이 오류가 없어졌습니다.
+<br><br>
+클러스터 장애를 앱 변경 없이 넘겨야 하거나 다른 클러스터로 노출하는 서비스가 많으면 Istio 방식이 맞습니다. 클러스터를 서로 다른 팀이 운영하고 노출하는 서비스가 적으면 VPC Lattice 방식이 맞습니다. 이때는 앱의 재시도와 장애 때 요청 비율을 바꾸는 절차를 함께 준비하는 것을 권고합니다.</span><span class="l-en">When two ways to connect EKS clusters both meet the security requirements, the choice comes down to the differences that show up in operation. In the environment of Part 1, I compared extending Istio, a service mesh, over both clusters with putting VPC Lattice, a managed service, between them. Both options got the same load and the same failures, and I looked at latency, errors, and cost. The performance runs are still going, so only round 1 is in this post.
+<br><br>
+The largest difference appeared when all servers of one cluster were gone. With Istio, the proxy of the calling Pod moved the requests to the remaining cluster, while VPC Lattice kept the configured split and half of the requests failed.  But the Istio option had its own failure: some of the first requests on connections that had been idle for 6 minutes failed, until I set a TCP keepalive.
+<br><br>
+If the service must survive the outage of a cluster without app changes, or many services are exposed to the other cluster, the Istio option fits. If different teams run the clusters and few services are exposed, the VPC Lattice option fits. In that case I recommend preparing retries in the app and a procedure to change the split during an outage.</span></p>
+<div class="tags"><span>#Amazon EKS</span><span>#Istio</span><span>#Amazon VPC Lattice</span><span>#Service Mesh</span><span>#NLB</span><span>#Performance</span><span>#Resilience</span><span>#Cost</span><span>#Gateway API</span></div>
+<ul class="facts"><li><span class="l-ko"><b>적용되지 않은 timeout</b>: VPC Lattice 방식의 라우팅 리소스에 지정한 timeout은 정상 상태로 표시됐지만 실제 요청에는 적용되지 않았습니다.</span><span class="l-en"><b>A timeout that did nothing</b>: The timeout in the routing resource of the VPC Lattice option showed a healthy status but had no effect on real requests.</span></li><li><span class="l-ko"><b>배포할 때의 오류</b>: 두 방식 모두 Pod가 종료 전에 20초를 기다리게 하자 Pod를 삭제해도 오류가 없었습니다.</span><span class="l-en"><b>Errors during deployments</b>: In both options, deleting a Pod caused no errors once the Pods waited 20 seconds before they exit.</span></li><li><span class="l-ko"><b>노드 유형에 따라 다른 증상</b>: 유휴 연결을 다시 사용한 요청은 m7g 노드에서 바로 실패했고 c8gn 노드에서는 응답 없이 기다렸습니다.</span><span class="l-en"><b>A symptom that depends on the node type</b>: Requests on idle connections failed at once from m7g nodes and waited with no response from c8gn nodes.</span></li><li><span class="l-ko"><b>호출자 기록의 위치</b>: VPC Lattice 방식에서는 서버의 Istio 로그와 지표에 호출자가 unknown으로 남으므로 VPC Lattice의 접근 로그를 함께 켜야 합니다.</span><span class="l-en"><b>Where the caller is recorded</b>: In the VPC Lattice option the Istio logs and metrics of the server show the caller as unknown, so turn on the access log of VPC Lattice as well.</span></li><li><span class="l-ko"><b>비용이 느는 기준</b>: 추정한 비용은 Istio 방식에서 요청 수에, VPC Lattice 방식에서 서비스 수에 따라 늘었고 인증서를 AWS Private CA로 발급하면 그 비용이 가장 컸습니다.</span><span class="l-en"><b>What makes the cost grow</b>: The estimated cost grew with requests in the Istio option and with services in the VPC Lattice option, and when AWS Private CA issues the certificate, that was the largest item.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">구조로 정해지지 않은 선택을 결정하는 운영 조건</a><a href="#ko-s2">1. 지연 시간과 최대 처리량을 제한하는 구간</a><a href="#ko-s3">2. 가중치 라우팅, 재시도, timeout을 설정하는 위치</a><a href="#ko-s4">3. 서버가 사라질 때와 유휴 연결을 다시 사용할 때의 오류</a><a href="#ko-s5">4. 호출자 기록과 장애 분석에 쓰는 로그의 위치</a><a href="#ko-s6">5. 요청 수와 서비스 수에 따라 달라지는 비용</a><a href="#ko-s7">6. 상황별 선택 기준과 두 글의 총평</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">The operating conditions that decide what the architecture leaves open</a><a href="#en-s2">1. What limits latency and maximum throughput</a><a href="#en-s3">2. Where weighted routing, retries, and timeouts are set</a><a href="#en-s4">3. Errors when servers disappear and when connections sit idle</a><a href="#en-s5">4. Where the caller is recorded and which logs explain a failure</a><a href="#en-s6">5. Cost by number of requests and by number of services</a><a href="#en-s7">6. Which option for which situation, and an overall verdict on both posts</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>구조로 정해지지 않은 선택을 결정하는 운영 조건</h2></header><div class="prose">
+<p>두 EKS 클러스터를 연결하는 방식이 여러 가지이고 모두 보안 요건을 만족하면 운영에서 드러나는 차이로 선택해야 합니다. 응답이 얼마나 늦어지는지, 장애 때 어떤 요청이 실패하는지, 한 달 비용이 무엇에 따라 늘어나는지가 그 차이입니다.</p>
+<p>이 가운데 먼저 확인할 것은 장애 때의 동작입니다. 지연 시간은 요건 안에 들어오는지 확인하면 끝나지만 서버가 사라졌을 때 요청을 누가 다른 클러스터로 보내는지는 앱의 재시도 코드와 운영 절차까지 바꿉니다. 이 역할을 맡는 구성 요소가 두 방식에서 서로 다릅니다.</p>
+<p><a href="https://whchoi98.github.io/docs/techblog/networking/eks-cross-cluster-istio-east-west-vpc-lattice-architecture-security/" target="_blank" rel="noopener">1부</a>에서 같은 두 클러스터에 두 방식을 구성하고 요청 경로와 거부 동작을 비교했습니다. A안은 서비스 메시인 Istio를 두 클러스터로 넓히고 클러스터마다 둔 east-west gateway를 NLB로 연결하는 구성입니다. B안은 두 클러스터 사이에 관리형 서비스인 Amazon VPC Lattice를 두는 구성입니다. 호출하는 쪽 클러스터를 c1, 상대 클러스터를 c2라고 부릅니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="eks-cross-cluster-istio-east-west-vpc-lattice-performance-failure-cost-assets/fig01-test-points.png" alt="두 안의 요청 경로와 테스트 위치. A안은 클러스터 c1의 부하 Pod(fortio와 sidecar)에서 내부 NLB TCP 15443, 클러스터 c2의 gateway Pod 3개, 서버 Pod 3개의 순서로 지난다. B안은 부하 Pod(fortio와 서명 프록시)에서 VPC Lattice를 지나 서버 Pod 3개로 간다. 요청 경로 밖에 A안은 두 클러스터의 istiod, B안은 두 클러스터의 AWS Gateway API Controller가 있다. 아래 표에 네 위치에서 한 테스트가 있다. 1번 부하 Pod에서 동시 연결과 응답 크기를 바꾼 부하, 2번 두 클러스터 사이에서 가중치, 재시도, timeout, 연결 수 제한과 유휴 연결의 재사용, 3번 서버 Pod에서 Pod 1개 삭제와 Pod 0개, 4번 경로와 컨트롤 플레인에서 gateway Pod 삭제, istiod 중지, controller 중지" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> 두 안의 요청 경로와 부하를 보내거나 장애를 만든 위치</figcaption></figure>
+<p>이 글은 같은 부하와 같은 장애에서 두 안이 어떻게 달라지는지를 답합니다. 서버 이미지와 Pod 수, 노드 유형, 가용 영역 배치는 두 안이 같습니다. 직접 테스트하지 않고 문서에서 가져온 내용은 공식 문서, 계산한 값은 추정이라고 적었습니다.</p>
+<details class="more"><summary><span>테스트 환경과 부하 조건</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead><tr><th>항목</th><th>값</th></tr></thead>
+<tbody>
+<tr><td>버전</td><td>Amazon EKS(Kubernetes 1.37), Istio 1.32.2, AWS Gateway API Controller v2.4.0, Karpenter 1.15.5</td></tr>
+<tr><td>서버</td><td>c2에 안마다 fortio 1.77.0 Pod 3개, 가용 영역마다 1개, m7g.xlarge 노드</td></tr>
+<tr><td>호출 Pod</td><td>c1에 안마다 1개, 같은 가용 영역의 c8gn.xlarge 노드</td></tr>
+<tr><td>호출 Pod의 sidecar</td><td>요청 100m, 상한 2 vCPU. B안의 서명 프록시(aws-sigv4-proxy 1.14)는 요청 500m, 상한 2 vCPU</td></tr>
+<tr><td>성능 측정</td><td>5분씩 3회. 측정 중이며 이 글에는 1회차 값</td></tr>
+<tr><td>장애 테스트</td><td>초당 200건, 연결 8개로 75초 동안 요청을 보내며 장애를 만듦. 3회</td></tr>
+</tbody></table></div>
+<p class="cap">테스트 환경과 부하 조건. 2026년 12월 24일 기준</p>
+<p>두 안을 번갈아 측정했고 2회차에는 순서를 바꿉니다. B안의 앱은 서명 프록시로 요청을 보내므로 B안의 지연 시간에는 서명 시간이 들어 있습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><h2>1. 지연 시간과 최대 처리량을 제한하는 구간</h2><p class="lede">성능 측정이 진행 중이며 아래 표는 세 번 가운데 첫 번째 결과입니다.</p></header><div class="prose">
+<p><b>측정 중입니다.</b> 응답 100KB의 결과와 세 번의 중앙값, 이 장의 결론은 측정이 끝나면 이 글에 더합니다. 첫 번째 값만으로는 두 안의 우열을 판단하지 않습니다.</p>
+<p>두 안은 요청이 지나는 구간이 다르므로 지연 시간도 다르게 구성됩니다. A안의 요청은 sidecar 두 개와 NLB, gateway를 지나고 B안의 요청은 서명 프록시와 VPC Lattice, 서버의 sidecar를 지납니다.</p>
+<div class="scroll"><table>
+<thead><tr><th>항목</th><th>A안</th><th>B안</th></tr></thead>
+<tbody>
+<tr><td>p50 / p99, 초당 1,000건, 동시 연결 10개</td><td>3.1 / 3.6ms</td><td>4.6 / 6.0ms</td></tr>
+<tr><td>p50 / p99, 초당 1,000건, 동시 연결 50개</td><td>5.4 / 7.0ms</td><td>5.9 / 7.9ms</td></tr>
+<tr><td>p50 / p99, 초당 1,000건, 동시 연결 100개</td><td>8.9 / 11.9ms</td><td>7.5 / 9.9ms</td></tr>
+<tr><td>최대 초당 요청, 동시 연결 10개</td><td>4,809</td><td>2,594</td></tr>
+<tr><td>최대 초당 요청, 동시 연결 50개</td><td>15,321</td><td>10,639 (429 6.5%)</td></tr>
+<tr><td>최대 초당 요청, 동시 연결 100개</td><td>16,941</td><td>11,502 (429 13.3%)</td></tr>
+</tbody></table></div>
+<p class="cap"><b>표 1.</b> 1회차 결과. 응답 1KB, 5분씩 측정. 확정값이 아니다</p>
+<p>괄호 안의 429는 VPC Lattice가 요청 한도를 넘은 요청을 거절한 응답이고 초당 요청 수에는 거절된 요청도 들어 있습니다. <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/quotas.html" target="_blank" rel="noopener">서비스 하나가 가용 영역마다 받는 요청</a>의 기본값은 초당 10,000건입니다.</p>
+<p>B안의 값은 서명 프록시의 설정을 바꾼 뒤에 측정했습니다. 기본 설정은 모든 요청을 HTTP/2 연결 하나에 모아 초당 약 2,100건에서 멈췄고 HTTP/1.1로 여러 연결을 사용하게 하자 약 10,000건까지 늘었습니다. 서명 프록시를 사용한다면 운영 전에 연결 수를 확인해야 합니다.</p>
+<details class="more"><summary><span>명령과 설정: 부하와 서명 프록시</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 고정 요청률: 초당 1,000건, 5분
+fortio load -c 50 -qps 1000 -t 300s -timeout 15s \
+  "http://fortio-server.test-nlb.svc.cluster.local:8080/echo?size=1024"
+
+# 최대 처리량: 요청률 제한 없음
+fortio load -c 50 -qps 0 -t 300s -timeout 15s \
+  "http://fortio-server.test-nlb.svc.cluster.local:8080/echo?size=1024"
+
+# B안은 같은 Pod의 서명 프록시로 보낸다
+fortio load -c 50 -qps 1000 -t 300s -timeout 15s \
+  "http://127.0.0.1:8090/echo?size=1024"</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># B안의 서명 프록시. HTTP/2를 끄고 재사용할 연결 수를 늘린 설정
+- name: sigv4-proxy
+  image: public.ecr.aws/aws-observability/aws-sigv4-proxy:1.14
+  args:
+    - --name=vpc-lattice-svcs
+    - --region=ap-northeast-2
+    - --host=hello.mesh.anycompany.internal
+    - --upstream-url-scheme=https
+    - --unsigned-payload
+    - --port=127.0.0.1:8090
+    - --transport.max-idle-conns-per-host=200
+  env:
+    - { name: SSL_CERT_FILE, value: /ca/root.pem }
+    - { name: GODEBUG, value: http2client=0 }</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><h2>2. 가중치 라우팅, 재시도, timeout을 설정하는 위치</h2><p class="lede">B안의 라우팅 리소스에서 적용된 설정은 가중치였고 재시도와 timeout은 앱에서 처리해야 했습니다.</p></header><div class="prose">
+<p>상대 클러스터의 응답이 늦거나 일부가 실패할 때 이를 처리할 위치는 앱과 인프라 두 곳입니다. 인프라에서 처리하려면 그 설정을 읽고 실행하는 구성 요소가 있어야 합니다. A안에서는 호출하는 Pod의 sidecar가, B안에서는 VPC Lattice가 그 자리에 있습니다.</p>
+<div class="scroll"><table>
+<thead><tr><th>기능</th><th>A안</th><th>B안</th></tr></thead>
+<tbody>
+<tr><td>가중치 90:10, 요청 200건</td><td>184건과 16건</td><td>171건과 29건</td></tr>
+<tr><td>서버의 절반이 503일 때 재시도 5회</td><td>성공률이 53%에서 98.5%로 상승</td><td>설정할 필드가 없음</td></tr>
+<tr><td>timeout 1초, 서버는 3초 뒤 응답</td><td>1.0초에 504</td><td>설정은 저장되지만 3초 뒤 200</td></tr>
+<tr><td>동시 연결과 대기 요청 제한</td><td>넘은 요청에 바로 503</td><td>설정할 필드가 없음</td></tr>
+<tr><td>응답이 없는 연결의 기본 제한</td><td>없음</td><td>60초에 504</td></tr>
+</tbody></table></div>
+<p class="cap"><b>표 2.</b> 같은 설정을 두 안에 적용한 결과</p>
+<p>B안에서 주의할 결과는 timeout입니다. HTTPRoute에 <code>timeouts</code>를 적용하자 오류가 없었고 상태도 <code>Accepted</code>였지만 요청은 3초를 모두 기다렸습니다. <a href="https://www.gateway-api-controller.eks.aws.dev/latest/api-types/http-route/" target="_blank" rel="noopener">controller의 문서</a>에도 이 필드를 지원하지 않는다고 적혀 있습니다. 상태가 정상이어도 실제 요청으로 확인해야 합니다.</p>
+<p>호출하는 Pod에 sidecar가 있어도 결과는 같았습니다. B안에서는 VPC Lattice로 가는 요청을 sidecar에서 제외하므로 Istio의 연결 제한도 적용되지 않습니다.</p>
+<p>A안의 가중치에도 주의할 점이 있습니다. 버전을 구분하는 DestinationRule을 c1에만 적용하자 c2로 가야 할 요청이 모두 실패했습니다. c2의 gateway가 그 버전의 이름을 모르기 때문이고 두 클러스터에 같은 리소스를 적용한 뒤에 해결됐습니다.</p>
+<p>새 버전에 트래픽을 조금씩 보내는 것이 목적이면 두 안 모두 맞습니다. 여러 언어로 작성한 앱에 같은 재시도와 timeout을 적용해야 하면 A안이 맞습니다. B안을 선택하면 HTTP 클라이언트의 timeout과 재시도를 배포 전 점검 항목에 넣는 것을 권고합니다.</p>
+<details class="more"><summary><span>설정: 두 안의 라우팅 리소스</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># A안: 가중치, 재시도, timeout. subset을 정의하는 DestinationRule은 두 클러스터에 모두 적용한다
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata: { name: helloworld, namespace: test-nlb }
+spec:
+  host: helloworld.test-nlb.svc.cluster.local
+  subsets:
+    - { name: v1, labels: { version: v1 } }
+    - { name: v2, labels: { version: v2 } }
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata: { name: helloworld, namespace: test-nlb }
+spec:
+  hosts: [helloworld.test-nlb.svc.cluster.local]
+  http:
+    - route:
+        - { destination: { host: helloworld.test-nlb.svc.cluster.local, subset: v1 }, weight: 90 }
+        - { destination: { host: helloworld.test-nlb.svc.cluster.local, subset: v2 }, weight: 10 }
+      retries: { attempts: 5, retryOn: "5xx" }
+      timeout: 1s
+---
+# A안: 동시 연결과 대기 요청 제한
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata: { name: fortio-server, namespace: test-nlb }
+spec:
+  host: fortio-server.test-nlb.svc.cluster.local
+  trafficPolicy:
+    connectionPool:
+      tcp: { maxConnections: 2 }
+      http: { http1MaxPendingRequests: 1 }</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># B안: 가중치는 적용되고 timeouts는 오류 없이 무시된다
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: hello, namespace: test-lattice }
+spec:
+  hostnames: [hello.mesh.anycompany.internal]
+  parentRefs: [{ name: mesh-test, sectionName: https }]
+  rules:
+    - matches: [{ path: { type: PathPrefix, value: /hello } }]
+      timeouts: { request: 1s }
+      backendRefs:
+        - { name: helloworld, kind: Service, port: 5000, weight: 90 }
+        - { name: helloworld-c2, group: application-networking.k8s.aws, kind: ServiceImport, port: 5000, weight: 10 }</code></pre></div>
+<p>HTTPRoute의 <code>retry</code> 필드는 Gateway API의 표준 채널 CRD에 없어 적용할 때 알 수 없는 필드라는 경고가 나왔습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><h2>3. 서버가 사라질 때와 유휴 연결을 다시 사용할 때의 오류</h2><p class="lede">한 클러스터의 서버가 모두 사라지자 A안은 남은 클러스터로 요청을 옮겼고 B안은 요청의 절반이 계속 실패했습니다.</p></header><div class="prose">
+<p>두 클러스터에 서버를 나눠 두는 이유 가운데 하나는 한쪽에 장애가 나도 서비스를 유지하는 것입니다. 두 안 모두 c1과 c2의 서버에 요청을 나누어 보내게 하고 c2의 서버를 모두 없앤 뒤 30초쯤 지나 되돌렸습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="eks-cross-cluster-istio-east-west-vpc-lattice-performance-failure-cost-assets/fig03-no-servers.png" alt="c2의 서버를 모두 없앤 동안 초당 실패 비율을 나타낸 막대그래프 두 개. A안은 서버를 없앤 직후 1초에만 작은 막대가 있고 32.7초의 마지막 오류까지 실패가 거의 없으며 전체 오류는 9건이다. B안은 서버가 없는 30.6초 동안 약 절반이 계속 실패하고 응답이 하나도 없는 구간이 여러 번 있으며 43.7초의 마지막 오류까지 이어져 전체 오류가 4,052건이다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> c2의 서버를 모두 없앤 동안의 초당 실패 비율. 3회 중 2회차</figcaption></figure>
+<p>차이는 서버 목록을 가진 곳에서 나옵니다. A안에서는 c1의 istiod가 c2의 API 서버를 읽고 있어 사라진 Pod를 sidecar의 호출 대상에서 바로 뺍니다. 남은 대상은 c1의 서버뿐이므로 요청이 모두 그쪽으로 갑니다.</p>
+<p>B안에서는 클러스터마다 대상 그룹이 따로 있고 HTTPRoute의 가중치가 두 그룹에 요청을 나눕니다. VPC Lattice는 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/target-group-health-checks.html" target="_blank" rel="noopener">대상 그룹 안에서 정상인 대상</a>을 선택하지만 정상인 대상이 없는 그룹의 몫을 다른 그룹으로 옮기지 않았습니다. 대상 그룹 사이의 자동 전환을 설명하는 공식 문서는 찾지 못했으므로 테스트에서 확인한 동작으로 적습니다.</p>
+<p>B안에서 클러스터 장애에 대비하려면 두 가지가 필요합니다. 하나는 실패한 요청을 앱이 다시 보내는 것이고 다른 하나는 장애 때 HTTPRoute의 가중치를 바꾸는 절차입니다.</p>
+<h3>Pod, gateway, controller를 하나씩 멈춘 결과</h3>
+<div class="scroll"><table>
+<thead><tr><th>만든 장애</th><th>A안의 오류</th><th>B안의 오류</th><th>마지막 오류</th></tr></thead>
+<tbody>
+<tr><td>c2의 서버 Pod 1개 삭제</td><td>3건</td><td>14건</td><td>A안 1.3초, B안 6.5초</td></tr>
+<tr><td>같은 삭제, 종료 전 대기 20초 적용</td><td>0건</td><td>0건</td><td>없음</td></tr>
+<tr><td>c2의 서버 0개(30초)</td><td>9건</td><td>4,052건</td><td>A안 33초, B안 44초</td></tr>
+<tr><td>east-west gateway Pod 1개 삭제</td><td>0건</td><td>해당 없음</td><td>1회에서 6건, 16초</td></tr>
+<tr><td>컨트롤 플레인 중지와 Pod 삭제</td><td>3건</td><td>19건</td><td>A안 7.5초, B안 22초</td></tr>
+</tbody></table></div>
+<p class="cap"><b>표 3.</b> 요청 15,000건 가운데 오류 수, 3회의 중앙값. 회차별 값은 접는 상자에 있다</p>
+<p>B안의 오류는 Pod의 종료가 대상 그룹에 반영되는 시간에 생겼습니다. 두 안 모두 Pod가 종료 전에 20초를 기다리게 하자 세 번 모두 오류가 없었습니다. 어느 안을 선택하든 서버의 배포 설정에 이 대기 시간을 두는 것을 권고합니다.</p>
+<p>마지막 줄은 A안의 istiod와 B안의 controller를 각각 멈춘 상태입니다. 두 안 모두 이미 전달된 설정으로 요청을 계속 처리했고 멈춘 동안 바뀐 Pod만 반영하지 못했습니다. B안의 controller가 멈추면 새로 만든 Pod가 대상 그룹에 등록되지 않으므로 복제본을 2개 이상 두고 상태를 감시해야 합니다.</p>
+<h3>유휴 연결을 끊는 NLB의 350초</h3>
+<p>장애가 없어도 오류가 나는 경우를 성능을 측정하다가 발견했습니다. 요청이 5분 넘게 없다가 다시 시작되면 A안의 첫 요청 일부가 실패했습니다. 원인을 확인하려고 유휴 시간(연결이 열린 채 요청이 없는 시간)과 호출하는 노드의 유형을 바꿔 다시 테스트했습니다.</p>
+<div class="scroll"><table>
+<thead><tr><th>호출하는 노드</th><th>유휴 시간</th><th>A안의 결과</th><th>B안의 결과</th></tr></thead>
+<tbody>
+<tr><td>m7g.xlarge</td><td>300초</td><td>오류 없음</td><td>테스트하지 않음</td></tr>
+<tr><td>m7g.xlarge</td><td>360초</td><td>32~41건이 바로 503</td><td>테스트하지 않음</td></tr>
+<tr><td>c8gn.xlarge</td><td>300초</td><td>오류 없음</td><td>오류 없음</td></tr>
+<tr><td>c8gn.xlarge</td><td>360초</td><td>29~31건이 15초 동안 응답 없음</td><td>오류 없음</td></tr>
+<tr><td>두 유형</td><td>360초, TCP keepalive 60초</td><td>오류 없음</td><td>해당 없음</td></tr>
+</tbody></table></div>
+<p class="cap"><b>표 4.</b> 유휴 시간이 지난 뒤에 보낸 첫 요청 1,000건의 결과. A안은 유형마다 Pod 3개, B안은 Pod 1개로 측정했다</p>
+<p>A안의 sidecar는 <a href="https://istio.io/latest/docs/reference/config/networking/destination-rule/" target="_blank" rel="noopener">유휴 연결을 기본 1시간</a> 동안 유지하고 <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/update-idle-timeout.html" target="_blank" rel="noopener">NLB는 기본 350초</a> 뒤에 연결을 끊습니다. 그 사이에 보낸 요청은 이미 끊긴 연결로 나갑니다. Istio의 <a href="https://istio.io/latest/docs/reference/config/networking/virtual-service/" target="_blank" rel="noopener">기본 재시도 조건</a>에는 응답을 받기 전에 끊긴 연결이 들어 있지 않아 앱이 503을 그대로 받았습니다.</p>
+<p>노드 유형에 따라 증상이 달라진 이유는 보안 그룹의 연결 추적 시간으로 추정합니다. <a href="https://aws.amazon.com/blogs/networking-and-content-delivery/best-practices-for-tcp-connection-management-on-ec2/" target="_blank" rel="noopener">Nitro V6 인스턴스는 이 시간의 기본값도 350초</a>이므로 NLB가 보낸 종료 신호가 c8gn 노드에 도착해도 버려지고 앱은 시간 제한까지 기다립니다. 시간 제한이 없는 요청은 16분 뒤에야 503을 받았습니다. 그 이전 세대인 m7g에서는 이 값이 5일이라 종료 신호가 전달되고 바로 실패합니다.</p>
+<p>조치는 유휴 연결에도 주기적으로 신호를 보내는 것입니다. DestinationRule에 <a href="https://repost.aws/knowledge-center/nlb-connectivity-drops" target="_blank" rel="noopener">350초보다 짧은 TCP keepalive</a>를 설정하자 두 노드 유형에서 모두 오류가 없었습니다. A안을 구성할 때 이 설정을 기본값으로 두는 것을 권고합니다.</p>
+<details class="more"><summary><span>회차별 오류 수와 최대 응답 시간</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead><tr><th>장애</th><th>안</th><th>오류 수(1회, 2회, 3회)</th><th>마지막 오류(초)</th><th>최대 응답(초)</th></tr></thead>
+<tbody>
+<tr><td>Pod 1개 삭제</td><td>A안</td><td>1, 3, 6</td><td>1.3, 1.3, 1.3</td><td>0.02, 0.04, 0.02</td></tr>
+<tr><td>Pod 1개 삭제</td><td>B안</td><td>14, 17, 14</td><td>6.5, 6.5, 6.4</td><td>5.0, 5.0, 5.0</td></tr>
+<tr><td>서버 0개</td><td>A안</td><td>13, 9, 4</td><td>33.2, 32.7, 0.7</td><td>0.08, 3.1, 0.07</td></tr>
+<tr><td>서버 0개</td><td>B안</td><td>3,710, 4,052, 4,377</td><td>41.1, 43.7, 47.7</td><td>10, 10, 10</td></tr>
+<tr><td>gateway Pod 삭제</td><td>A안</td><td>6, 0, 0</td><td>16.4, 없음, 없음</td><td>10, 6.4, 10</td></tr>
+<tr><td>컨트롤 플레인 중지</td><td>A안</td><td>1, 5, 3</td><td>7.5, 7.4, 7.5</td><td>0.02, 0.05, 0.06</td></tr>
+<tr><td>controller 중지</td><td>B안</td><td>16, 20, 19</td><td>22, 22, 22.1</td><td>10, 10, 10</td></tr>
+</tbody></table></div>
+<p class="cap">장애별 3회의 결과. 시간은 장애를 만든 시각부터 센 값이다</p>
+<p>오류의 대부분은 503이고 나머지는 fortio의 시간 제한 5초 안에 응답을 받지 못한 요청입니다. 서버가 30초 뒤에 돌아왔으므로 서버가 없던 시간과 새 Pod가 준비되는 시간이 마지막 오류에 함께 들어 있습니다.</p>
+<p>B안에서는 Pod를 삭제한 뒤 약 4초 동안 연결 8개가 모두 응답을 받지 못한 구간이 세 번 모두 있었습니다. 그림 2의 빈 구간도 같은 현상이고 원인은 확인하지 못했습니다.</p>
+<p>B안의 상태 확인 주기는 5초로 줄여 테스트했습니다. <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/target-group-health-checks.html" target="_blank" rel="noopener">기본값</a>은 30초이므로 그대로 두면 비정상 대상을 빼는 데 더 오래 걸릴 수 있습니다.</p>
+</div></details>
+<details class="more"><summary><span>설정: Pod 종료 전 대기와 TCP keepalive</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 두 안 모두: 종료되는 Pod가 20초 동안 요청을 계속 받게 한다
+spec:
+  template:
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: fortio-server
+          lifecycle: { preStop: { sleep: { seconds: 20 } } }</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># A안: 유휴 연결에 60초마다 확인 패킷을 보내 NLB의 유휴 시간 제한(350초)에 걸리지 않게 한다
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata: { name: fortio-server, namespace: test-nlb }
+spec:
+  host: fortio-server.test-nlb.svc.cluster.local
+  trafficPolicy:
+    connectionPool:
+      tcp:
+        tcpKeepalive: { time: 60s, interval: 20s, probes: 3 }</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><h2>4. 호출자 기록과 장애 분석에 쓰는 로그의 위치</h2><p class="lede">A안의 호출자는 서버 sidecar의 로그에, B안의 호출자는 VPC Lattice의 접근 로그에 남습니다.</p></header><div class="prose">
+<p>장애가 나거나 거부된 요청을 조사할 때는 누가 보냈고 어디에서 실패했는지를 먼저 찾습니다. 호출자를 확인하는 위치가 다르므로 그 기록도 다른 곳에 있습니다.</p>
+<div class="scroll"><table>
+<thead><tr><th>알고 싶은 것</th><th>A안</th><th>B안</th></tr></thead>
+<tbody>
+<tr><td>호출자</td><td>서버 sidecar의 로그와 지표에 ServiceAccount</td><td>VPC Lattice 접근 로그에 IAM 역할. 서버 sidecar에는 unknown</td></tr>
+<tr><td>거부한 이유</td><td>로그의 <code>response_code_details</code></td><td>로그의 <code>authDeniedReason</code>과 <code>failureReason</code></td></tr>
+<tr><td>서버 앱이 받는 호출자 정보</td><td><code>X-Forwarded-Client-Cert</code> 헤더</td><td><code>X-Amzn-Lattice-Identity</code> 헤더</td></tr>
+<tr><td>지표</td><td>Prometheus. 호출한 쪽과 받은 쪽의 워크로드별</td><td>CloudWatch. 서비스와 대상 그룹별, 가용 영역별</td></tr>
+<tr><td>추적</td><td>sidecar가 구간(span)을 기록</td><td>VPC Lattice 구간은 없음. <code>traceparent</code> 헤더는 전달</td></tr>
+</tbody></table></div>
+<p class="cap"><b>표 5.</b> 두 안에서 확인한 관측 정보</p>
+<p>B안에서 서버 팀이 Istio 대시보드만 보면 모든 호출자가 unknown으로 나옵니다. 접근 로그는 기본으로 꺼져 있으므로 구축할 때 함께 켜고 서버 팀에 읽기 권한을 주어야 합니다. A안의 로그도 클러스터마다 따로 저장되므로 두 클러스터의 로그와 추적을 한곳에 모으는 작업은 두 안 모두에 필요합니다.</p>
+<h3>업그레이드 대상과 클러스터를 늘릴 때의 작업량</h3>
+<div class="scroll"><table>
+<thead><tr><th>작업</th><th>A안</th><th>B안</th><th>근거</th></tr></thead>
+<tbody>
+<tr><td>직접 업그레이드할 것</td><td>Istio, east-west gateway</td><td>Istio, AWS Gateway API Controller와 CRD</td><td>구성</td></tr>
+<tr><td>클러스터 2개의 연결</td><td>VPC Peering 1개, API 서버 자격 증명 2개, NLB 2개</td><td>서비스 네트워크의 VPC 연결 2개</td><td>테스트</td></tr>
+<tr><td>클러스터 10개의 연결</td><td>VPC Peering 45개(또는 Transit Gateway), API 서버 자격 증명 90개, NLB 10개</td><td>서비스 네트워크의 VPC 연결 10개</td><td>추정</td></tr>
+<tr><td>10개일 때 확인할 한도</td><td>istiod가 읽는 API 서버 10개의 부하</td><td>서비스당 대상 그룹 10개(조정 가능)</td><td>추정, 공식 문서</td></tr>
+</tbody></table></div>
+<p class="cap"><b>표 6.</b> 업그레이드 대상과 클러스터 수에 따른 작업량. 10개의 값은 모든 클러스터가 서로 호출할 때의 계산이다</p>
+<p>A안의 연결은 클러스터의 쌍마다 필요하므로 클러스터 수보다 빠르게 늘어납니다. B안은 클러스터마다 한 번 연결하지만 한 서비스를 클러스터 10개에 배포하면 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/quotas.html" target="_blank" rel="noopener">서비스당 대상 그룹의 기본 할당량</a>에 도달합니다. Istio는 <a href="https://istio.io/latest/docs/releases/supported-releases/" target="_blank" rel="noopener">마이너 버전의 지원 기간</a>이 정해져 있어 두 안 모두 정기 업그레이드가 필요합니다. 업그레이드 자체는 테스트하지 않았습니다.</p>
+<details class="more"><summary><span>명령과 출력: 거부된 요청의 로그와 서버가 받은 헤더</span></summary><div class="more-body prose">
+<p>A안에서 거부된 요청의 서버 sidecar 로그입니다. 호출자의 ServiceAccount와 거부 이유가 한 줄에 있습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>{
+  "caller": "spiffe://cluster.local/ns/test-nlb/sa/caller-denied",
+  "method": "GET",
+  "path": "/echo?size=10",
+  "response_code": 403,
+  "response_code_details": "rbac_access_denied_matched_policy[none]",
+  "tls": "TLSv1.3",
+  "start_time": "2026-12-24T06:03:28.812Z"
+}</code></pre></div>
+<p>B안에서 거부된 요청의 VPC Lattice 접근 로그입니다. 일부 필드만 옮겼고 식별자는 가렸습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>{
+  "resolvedUser": "&lt;DENIED_ROLE_ARN&gt;",
+  "authDeniedReason": "Service",
+  "failureReason": "ClientAccessDenied",
+  "sourceVpcId": "&lt;VPC_ID&gt;",
+  "sourceIpPort": "10.102.52.19:25751",
+  "targetIpPort": "-",
+  "requestMethod": "GET",
+  "requestPath": "/echo?size=10",
+  "responseCode": 403,
+  "duration": 2,
+  "tlsVersion": "TLSv1.3",
+  "startTime": "2026-12-24T06:03:27Z"
+}</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># A안의 서버 앱이 받은 헤더
+X-Forwarded-Client-Cert: By=spiffe://cluster.local/ns/test-nlb/sa/server;...;URI=spiffe://cluster.local/ns/test-nlb/sa/caller
+Traceparent: 00-93074a8fe2b512ec9bacbb3aecf09357-ca11eae576684df2-01
+
+# B안의 서버 앱이 받은 헤더
+X-Amzn-Lattice-Identity: Principal=&lt;CALLER_ROLE_ARN&gt;; ...; Type=AWS_IAM
+X-Amzn-Lattice-Network: SourceVpcArn=&lt;VPC_ARN&gt;
+X-Forwarded-For: 10.102.58.179
+Traceparent: 00-93074a8fe2b512ec9bacbb3aecf09357-f4bc419575330e3f-01</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><h2>5. 요청 수와 서비스 수에 따라 달라지는 비용</h2><p class="lede">추정한 비용은 A안에서 요청 수에 따라, B안에서 서비스 수에 따라 크게 늘었습니다.</p></header><div class="prose">
+<p>두 안의 비용은 요금을 매기는 단위가 다릅니다. A안의 NLB와 gateway는 여러 서비스가 함께 쓰므로 서비스가 늘어도 고정비가 그대로입니다. B안은 서비스마다 시간 요금이 있고 요청이 적으면 추가 비용이 거의 없습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="eks-cross-cluster-istio-east-west-vpc-lattice-performance-failure-cost-assets/fig04-monthly-cost.png" alt="월 비용 추정을 나타낸 선 그래프 두 개. 왼쪽은 월 요청 수에 따른 비용으로 A안은 55달러에서 148달러로, B안의 서비스 1개는 31달러에서 206달러로, B안의 서비스 10개는 245달러에서 318달러로 늘고 A안과 B안의 서비스 1개는 약 4.7억 건에서 같아진다. 오른쪽은 월 1억 건일 때 서비스 수에 따른 비용으로 A안은 64달러로 일정하고 B안은 서비스 1개의 38달러에서 10개의 252달러로 늘어 3개부터 A안보다 비싸다. 아래에는 각 안에만 드는 비용 항목이 있고 사설 도메인을 쓰면 B안에 AWS Private CA 월 400달러가 더해진다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 3.</b> 월 요청 수와 서비스 수에 따른 비용 추정. AWS Private CA의 비용은 제외</figcaption></figure>
+<div class="scroll"><table>
+<thead><tr><th>월 요청 수</th><th>서비스 수</th><th>A안</th><th>B안</th><th>B안, Private CA 포함</th></tr></thead>
+<tbody>
+<tr><td>100만</td><td>1개</td><td>55 USD</td><td>31 USD</td><td>432 USD</td></tr>
+<tr><td>1억</td><td>1개</td><td>64 USD</td><td>38 USD</td><td>439 USD</td></tr>
+<tr><td>10억</td><td>1개</td><td>148 USD</td><td>206 USD</td><td>607 USD</td></tr>
+<tr><td>1억</td><td>10개</td><td>64 USD</td><td>252 USD</td><td>652 USD</td></tr>
+<tr><td>10억</td><td>10개</td><td>148 USD</td><td>318 USD</td><td>719 USD</td></tr>
+</tbody></table></div>
+<p class="cap"><b>표 7.</b> 한쪽 안에만 드는 월 비용의 추정값. 응답 1KB, 2026년 12월 24일 요금</p>
+<p>B안에서 가장 큰 항목은 VPC Lattice가 아닌 인증서였습니다. 사설 도메인의 인증서를 발급하는 <a href="https://aws.amazon.com/private-ca/pricing/" target="_blank" rel="noopener">AWS Private CA</a>가 서비스 수와 관계없이 월 400 USD입니다. 회사에 이미 Private CA가 있으면 이 비용은 늘지 않습니다. VPC Lattice가 만든 도메인이나 <a href="https://aws.amazon.com/certificate-manager/pricing/" target="_blank" rel="noopener">ACM의 퍼블릭 인증서</a>를 사용하는 도메인으로 바꾸면 필요 없습니다.</p>
+<p>이 비용은 어느 안을 선택하는지보다 인증서를 관리하는 방식에 따라 달라집니다. A안의 root CA는 직접 만든 파일로 관리해 비용이 없었고 Private CA로 운영하면 A안에도 같은 비용이 듭니다. 반대로 B안도 직접 만든 CA로 발급한 인증서를 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/service-byoc.html" target="_blank" rel="noopener">ACM으로 가져와 사용</a>하면 Private CA가 필요 없습니다. 공식 문서에서 확인한 방법이고 테스트하지는 않았으며 가져온 인증서는 직접 갱신해야 합니다.</p>
+<p>응답이 클수록 전송량 요금의 비중이 커지고 그때는 두 안의 차이가 거의 없습니다. 1GB마다 드는 비용은 A안의 가용 영역 사이 전송과 NLB가 0.0327 USD, B안의 처리량이 0.0325 USD로 계산됐습니다.</p>
+<details class="more"><summary><span>계산식과 가정, 요금표</span></summary><div class="more-body prose">
+<ul>
+<li>한 달은 730시간이고 요청이 시간마다 고르게 온다고 가정</li>
+<li>A안: NLB 2개의 시간 요금, 처리량(NLCU), 가용 영역 사이 전송, gateway Pod 6개의 CPU 요청(chart 기본값 100m)</li>
+<li>B안: 서비스마다 시간 요금, 처리량, 시간당 30만 건을 넘는 요청, controller Pod 4개의 CPU 요청(50m)</li>
+<li>가용 영역 사이 전송은 호출 sidecar에서 NLB, gateway에서 서버의 두 구간이 각각 2/3의 확률로 다른 가용 영역이라고 계산</li>
+<li>요청당 바이트는 테스트에서 측정한 값으로 A안의 NLB는 3,061바이트, B안의 VPC Lattice는 2,439바이트</li>
+<li>EKS, 노드, sidecar, istiod처럼 두 안에 모두 있는 비용과 로그 수집 비용은 제외</li>
+</ul>
+<div class="scroll"><table>
+<thead><tr><th>항목</th><th>서울 리전 요금(USD)</th></tr></thead>
+<tbody>
+<tr><td>NLB</td><td>시간당 0.0225, NLCU 시간당 0.006</td></tr>
+<tr><td>가용 영역 사이 전송</td><td>GB당 0.01(방향마다)</td></tr>
+<tr><td>VPC Lattice</td><td>서비스 시간당 0.0325, GB당 0.0325, 시간당 30만 건을 넘는 요청 100만 건당 0.13</td></tr>
+<tr><td>AWS Private CA</td><td>월 400(일반 모드), 월 50(짧은 수명 인증서 모드), 월 20(서비스 연계 모드)</td></tr>
+<tr><td>프라이빗 호스팅 영역</td><td>월 0.5</td></tr>
+<tr><td>m7g.xlarge</td><td>시간당 0.2006</td></tr>
+<tr><td>VPC Lattice 접근 로그</td><td>CloudWatch Logs로 보내면 GB당 0.76</td></tr>
+</tbody></table></div>
+<p class="cap">계산에 쓴 요금. 2026년 12월 24일에 AWS Price List에서 조회</p>
+<p>요청이 특정 시간에 몰리면 B안의 무료 요청 구간을 더 빨리 넘어 비용이 커집니다.</p>
+<p>VPC Lattice의 리스너에는 ACM 인증서가 필요한데 <a href="https://docs.aws.amazon.com/privateca/latest/userguide/ca-usage-mode.html" target="_blank" rel="noopener">공식 문서</a>에 따르면 ACM은 월 50 USD인 짧은 수명 인증서 모드의 CA로 인증서를 발급하지 못합니다. 월 20 USD인 <a href="https://docs.aws.amazon.com/privateca/latest/userguide/service-affiliated-cas.html" target="_blank" rel="noopener">서비스 연계 모드</a>도 마찬가지이므로 월 400 USD인 일반 모드로 계산했습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s7"><header class="sec-head"><h2>6. 상황별 선택 기준과 두 글의 총평</h2><p class="lede">먼저 볼 조건은 한 클러스터가 멈췄을 때 요청을 옮길 주체이고 그다음이 노출할 서비스의 수입니다.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead><tr><th>상황</th><th>선택</th><th>이유</th></tr></thead>
+<tbody>
+<tr><td>한 클러스터가 멈춰도 앱 변경 없이 서비스를 유지해야 함</td><td>A안</td><td>sidecar가 남은 클러스터로 요청을 옮김</td></tr>
+<tr><td>여러 언어로 작성한 앱에 같은 재시도와 timeout을 적용</td><td>A안</td><td>설정을 sidecar가 실행</td></tr>
+<tr><td>상대 클러스터로 노출하는 서비스가 많음</td><td>A안</td><td>NLB와 gateway를 함께 써 고정비가 그대로</td></tr>
+<tr><td>클러스터를 서로 다른 팀이나 계정이 운영</td><td>B안</td><td>API 서버 자격 증명과 CA를 교환하지 않음</td></tr>
+<tr><td>노출하는 서비스가 적고 요청이 많지 않음</td><td>B안</td><td>운영할 gateway가 없고 추정 비용도 낮음</td></tr>
+<tr><td>메시에 속하지 않은 클라이언트도 호출</td><td>B안</td><td>IAM 서명만으로 호출자를 확인</td></tr>
+</tbody></table></div>
+<p class="cap"><b>표 8.</b> 상황별 선택. 성능 조건은 지연 시간과 처리량 결과로 따로 확인한다</p>
+<h3>두 안의 장점과 단점</h3>
+<div class="scroll"><table>
+<thead><tr><th></th><th>A안: Istio east-west</th><th>B안: VPC Lattice</th></tr></thead>
+<tbody>
+<tr><td>장점</td><td>앱과 호출 주소를 바꾸지 않음. 클러스터 장애 때 자동 전환. 재시도, timeout, 연결 제한을 모두 지원</td><td>VPC와 클러스터를 서로 연결하지 않음. IAM으로 인가하고 거부 이유가 접근 로그에 남음. gateway를 운영하지 않음</td></tr>
+<tr><td>단점</td><td>VPC 연결, 공통 root CA, API 서버 자격 증명이 필요. NLB의 유휴 시간 제한을 별도로 처리</td><td>앱이 서명과 재시도를 처리. 평문 포트를 막는 정책이 필요. 한 클러스터의 장애 때 가중치를 직접 변경</td></tr>
+<tr><td>맞지 않는 환경</td><td>클러스터의 운영 조직이 달라 root CA를 공유할 수 없음</td><td>앱을 바꿀 수 없거나 서버 Pod까지 mTLS가 필요함</td></tr>
+</tbody></table></div>
+<p class="cap"><b>표 9.</b> 1부와 2부의 결과로 정리한 장점과 단점</p>
+<h3>시험 결과에서 얻은 인사이트</h3>
+<p><b>호출자를 확인하는 위치가 나머지를 정합니다.</b> 1부에서 본 암호화의 종료 지점과 앱의 변경, 이번에 본 로그의 위치와 재시도의 책임이 모두 이 위치에서 나왔습니다. 방식을 선택할 때 기능표보다 이 위치를 먼저 정하면 나머지 항목은 대부분 따라옵니다.</p>
+<p><b>클러스터 장애를 넘길 수 있는지는 누가 서버 목록을 갖고 있는지로 정해졌습니다.</b> A안의 sidecar는 두 클러스터의 Pod를 모두 알아서 요청을 옮겼습니다. 그 대신 서로의 API 서버를 읽는 권한이 필요하고 1부에서 이 권한은 A안의 부담이었습니다. B안은 이 권한이 필요 없는 만큼 전환을 앱과 운영자가 맡습니다.</p>
+<p><b>적용됐다는 상태와 실제 동작은 별개였습니다.</b> 무시된 timeout, 한쪽에만 적용한 버전 정의, 오류 없이 만들어지지 않은 대상 그룹이 모두 정상 상태로 보였습니다. 두 안 모두 배포 뒤에 실제 요청으로 확인하는 테스트를 파이프라인에 두는 것을 권고합니다.</p>
+<p><b>유휴 연결은 호출하는 노드의 유형에 따라 다르게 실패했습니다.</b> 노드 유형만 바꿔도 같은 앱이 다른 증상을 보이므로 인스턴스 세대를 올릴 때 유휴 연결을 테스트 항목에 넣어야 합니다.</p>
+<h3>총평</h3>
+<p>이미 Istio를 운영하고 두 클러스터를 같은 조직이 관리한다면 A안을 먼저 검토할 만합니다. 앱을 바꾸지 않고 클러스터 장애를 넘기며 서비스를 늘려도 고정비가 그대로입니다. 그 대신 NLB의 유휴 시간, 공통 CA, 상대 API 서버의 자격 증명을 운영 팀이 관리해야 합니다.</p>
+<p>클러스터마다 운영 조직이 다르거나 메시를 쓰지 않는 호출자가 있다면 B안이 시작하기 쉽습니다. VPC와 클러스터를 서로 연결하지 않고 IAM으로 접근을 관리합니다. 그 대신 재시도, timeout, 클러스터 장애 때의 전환을 앱과 운영 절차로 준비해야 합니다.</p>
+<p>두 안은 함께 사용할 수 있으므로 전체를 한 번에 정할 필요는 없습니다. 같은 조직의 내부 호출은 A안으로, 조직 경계를 넘는 서비스 몇 개는 B안으로 시작하고 서비스 수와 장애 훈련의 결과를 보며 범위를 넓히는 것을 권고합니다.</p>
+<details class="more"><summary><span>테스트하지 못한 항목</span></summary><div class="more-body prose">
+<ul>
+<li>Istio와 AWS Gateway API Controller의 버전 업그레이드</li>
+<li>클러스터 10개의 구성. 표 6의 값은 계산한 것</li>
+<li>가용 영역 하나 전체의 장애와 VPC Peering의 장애</li>
+<li>서비스 하나가 가용 영역마다 받는 요청 한도를 올린 VPC Lattice</li>
+<li>gateway와 sidecar의 CPU를 늘린 A안의 최대 처리량</li>
+<li>gRPC와 WebSocket, 10분보다 오래 유지하는 연결</li>
+<li>Istio의 ambient 모드</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>The operating conditions that decide what the architecture leaves open</h2></header><div class="prose">
+<p>When there are several ways to connect two EKS clusters and all of them meet the security requirements, the choice comes down to differences that show up in operation: how much later a response arrives, which requests fail during an outage, and what makes the monthly cost grow.</p>
+<p>The first of these to look at is the behavior during an outage. For latency it is enough to check that it stays within the requirement. But who sends a request to the other cluster when servers disappear changes the retry code of the app and the operating procedures as well. The component with this role is a different one in each option.</p>
+<p>In <a href="https://whchoi98.github.io/docs/techblog/networking/eks-cross-cluster-istio-east-west-vpc-lattice-architecture-security/" target="_blank" rel="noopener">Part 1</a> I set up both options on the same two clusters and compared the request path and what gets denied. Option A extends Istio, a service mesh, over both clusters and connects the east-west gateway of each cluster with an NLB. Option B puts Amazon VPC Lattice, a managed service, between the two clusters. The calling cluster is c1 and the other cluster is c2.</p>
+<figure class="fig"><div class="canvas wide"><img src="eks-cross-cluster-istio-east-west-vpc-lattice-performance-failure-cost-assets/fig01-test-points-en.png" alt="Request paths of both options and the places of the tests. Option A goes from the load Pod in cluster c1 (fortio and sidecar) through an internal NLB on TCP 15443 to 3 gateway Pods and 3 server Pods in cluster c2. Option B goes from the load Pod (fortio and signing proxy) through VPC Lattice to 3 server Pods. Outside the request path, option A has istiod in both clusters and option B has the AWS Gateway API Controller in both clusters. The table below lists the tests at four places: 1, the load Pod with different numbers of connections and response sizes; 2, between the clusters with weights, retries, timeouts, connection limits and reuse of idle connections; 3, the server Pods with one Pod deleted and with no Pods; 4, the path and the control plane with a gateway Pod deleted, istiod stopped and the controller stopped" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> Request paths of both options and the places where load was sent or a failure was made</figcaption></figure>
+<p>This post answers how the two options differ under the same load and the same failures. The server image, the number of Pods, the node types and the placement over Availability Zones are the same in both. What comes from documentation without my own test is marked as official documentation, and calculated values are marked as estimates.</p>
+<details class="more"><summary><span>Test environment and load conditions</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead><tr><th>Item</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td>Versions</td><td>Amazon EKS (Kubernetes 1.37), Istio 1.32.2, AWS Gateway API Controller v2.4.0, Karpenter 1.15.5</td></tr>
+<tr><td>Servers</td><td>3 fortio 1.77.0 Pods in c2 per option, 1 per Availability Zone, on m7g.xlarge nodes</td></tr>
+<tr><td>Calling Pod</td><td>1 in c1 per option, on c8gn.xlarge nodes in the same Availability Zone</td></tr>
+<tr><td>Sidecar of the calling Pod</td><td>Request 100m, limit 2 vCPUs. The signing proxy of option B (aws-sigv4-proxy 1.14) has a request of 500m and a limit of 2 vCPUs</td></tr>
+<tr><td>Performance runs</td><td>3 runs of 5 minutes each. Still running; this post shows round 1</td></tr>
+<tr><td>Failure tests</td><td>200 requests per second over 8 connections for 75 seconds, with a failure made in between. 3 rounds</td></tr>
+</tbody></table></div>
+<p class="cap">Test environment and load conditions, as of December 24, 2026</p>
+<p>I measure the two options in turn and swap the order in the second round. The app of option B sends its requests to the signing proxy, so the latency of option B includes the time to sign.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><h2>1. What limits latency and maximum throughput</h2><p class="lede">The performance runs are still going, and the table below shows the first of three rounds.</p></header><div class="prose">
+<p><b>The measurement is still running.</b> I will add the results with 100 KB responses, the medians of three rounds, and the conclusion of this chapter to this post when it is done. One round is not enough to say which option is faster.</p>
+<p>Requests pass different parts in the two options, so their latency is made up differently. A request of option A passes two sidecars, the NLB and the gateway, and a request of option B passes the signing proxy, VPC Lattice and the sidecar of the server.</p>
+<div class="scroll"><table>
+<thead><tr><th>Item</th><th>Option A</th><th>Option B</th></tr></thead>
+<tbody>
+<tr><td>p50 / p99 at 1,000/s, 10 connections</td><td>3.1 / 3.6ms</td><td>4.6 / 6.0ms</td></tr>
+<tr><td>p50 / p99 at 1,000/s, 50 connections</td><td>5.4 / 7.0ms</td><td>5.9 / 7.9ms</td></tr>
+<tr><td>p50 / p99 at 1,000/s, 100 connections</td><td>8.9 / 11.9ms</td><td>7.5 / 9.9ms</td></tr>
+<tr><td>Maximum requests/s, 10 connections</td><td>4,809</td><td>2,594</td></tr>
+<tr><td>Maximum requests/s, 50 connections</td><td>15,321</td><td>10,639 (429 6.5%)</td></tr>
+<tr><td>Maximum requests/s, 100 connections</td><td>16,941</td><td>11,502 (429 13.3%)</td></tr>
+</tbody></table></div>
+<p class="cap"><b>Table 1.</b> Results of round 1 with 1 KB responses, 5 minutes each. Not final</p>
+<p>The 429 in parentheses is the response with which VPC Lattice rejects requests beyond its limit, and the requests per second include the rejected ones. The default <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/quotas.html" target="_blank" rel="noopener">number of requests a service takes per Availability Zone</a> is 10,000 per second.</p>
+<p>I measured option B after changing the settings of the signing proxy. With its default settings the proxy put every request on a single HTTP/2 connection and stopped at about 2,100 requests per second, and with several HTTP/1.1 connections it reached about 10,000. If you use a signing proxy, check the number of connections before you go to production.</p>
+<details class="more"><summary><span>Commands and settings: the load and the signing proxy</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Fixed rate: 1,000 requests per second for 5 minutes
+fortio load -c 50 -qps 1000 -t 300s -timeout 15s \
+  "http://fortio-server.test-nlb.svc.cluster.local:8080/echo?size=1024"
+
+# Maximum throughput: no rate limit
+fortio load -c 50 -qps 0 -t 300s -timeout 15s \
+  "http://fortio-server.test-nlb.svc.cluster.local:8080/echo?size=1024"
+
+# Option B sends to the signing proxy in the same Pod
+fortio load -c 50 -qps 1000 -t 300s -timeout 15s \
+  "http://127.0.0.1:8090/echo?size=1024"</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># The signing proxy of option B, with HTTP/2 off and more reusable connections
+- name: sigv4-proxy
+  image: public.ecr.aws/aws-observability/aws-sigv4-proxy:1.14
+  args:
+    - --name=vpc-lattice-svcs
+    - --region=ap-northeast-2
+    - --host=hello.mesh.anycompany.internal
+    - --upstream-url-scheme=https
+    - --unsigned-payload
+    - --port=127.0.0.1:8090
+    - --transport.max-idle-conns-per-host=200
+  env:
+    - { name: SSL_CERT_FILE, value: /ca/root.pem }
+    - { name: GODEBUG, value: http2client=0 }</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><h2>2. Where weighted routing, retries, and timeouts are set</h2><p class="lede">Of the settings in the routing resource of option B, the weights took effect, while retries and timeouts were left to the app.</p></header><div class="prose">
+<p>When the other cluster answers late or fails for some requests, either the app or the infrastructure can deal with it. For the infrastructure to do it, a component must read the setting and carry it out. In option A that is the sidecar of the calling Pod, and in option B it is VPC Lattice.</p>
+<div class="scroll"><table>
+<thead><tr><th>Feature</th><th>Option A</th><th>Option B</th></tr></thead>
+<tbody>
+<tr><td>Weights 90:10, 200 requests</td><td>184 and 16</td><td>171 and 29</td></tr>
+<tr><td>5 retries while half of the responses are 503</td><td>Success rate up from 53% to 98.5%</td><td>No field to set</td></tr>
+<tr><td>Timeout of 1 second, server answers after 3</td><td>504 after 1.0 second</td><td>The setting is stored, but 200 after 3 seconds</td></tr>
+<tr><td>Limit on connections and pending requests</td><td>Immediate 503 for the excess</td><td>No field to set</td></tr>
+<tr><td>Default limit for a connection with no response</td><td>None</td><td>504 after 60 seconds</td></tr>
+</tbody></table></div>
+<p class="cap"><b>Table 2.</b> Results of applying the same settings to both options</p>
+<p>The result to watch in option B is the timeout. When I applied <code>timeouts</code> to the HTTPRoute there was no error and the status was <code>Accepted</code>, but the request waited the full 3 seconds. The <a href="https://www.gateway-api-controller.eks.aws.dev/latest/api-types/http-route/" target="_blank" rel="noopener">documentation of the controller</a> also says that this field is not supported. Even when the status looks fine, check with a real request.</p>
+<p>A sidecar in the calling Pod did not change this. In option B the requests to VPC Lattice bypass the sidecar, so the connection limits of Istio do not apply either.</p>
+<p>The weights of option A also need some care. When I applied the DestinationRule that tells the versions apart only to c1, every request meant for c2 failed. The gateway of c2 did not know the name of that version, and the problem went away once the same resource was applied to both clusters.</p>
+<p>If the goal is to send a little traffic to a new version, both options fit. If apps written in several languages need the same retries and timeouts, option A fits. If you choose option B, I recommend adding the timeout and the retries of the HTTP client to the checklist before each deployment.</p>
+<details class="more"><summary><span>Settings: routing resources of both options</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Option A: weights, retries and timeout. Apply the DestinationRule that defines the subsets to both clusters
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata: { name: helloworld, namespace: test-nlb }
+spec:
+  host: helloworld.test-nlb.svc.cluster.local
+  subsets:
+    - { name: v1, labels: { version: v1 } }
+    - { name: v2, labels: { version: v2 } }
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata: { name: helloworld, namespace: test-nlb }
+spec:
+  hosts: [helloworld.test-nlb.svc.cluster.local]
+  http:
+    - route:
+        - { destination: { host: helloworld.test-nlb.svc.cluster.local, subset: v1 }, weight: 90 }
+        - { destination: { host: helloworld.test-nlb.svc.cluster.local, subset: v2 }, weight: 10 }
+      retries: { attempts: 5, retryOn: "5xx" }
+      timeout: 1s
+---
+# Option A: limit connections and pending requests
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata: { name: fortio-server, namespace: test-nlb }
+spec:
+  host: fortio-server.test-nlb.svc.cluster.local
+  trafficPolicy:
+    connectionPool:
+      tcp: { maxConnections: 2 }
+      http: { http1MaxPendingRequests: 1 }</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Option B: the weights apply, and timeouts is ignored without an error
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: hello, namespace: test-lattice }
+spec:
+  hostnames: [hello.mesh.anycompany.internal]
+  parentRefs: [{ name: mesh-test, sectionName: https }]
+  rules:
+    - matches: [{ path: { type: PathPrefix, value: /hello } }]
+      timeouts: { request: 1s }
+      backendRefs:
+        - { name: helloworld, kind: Service, port: 5000, weight: 90 }
+        - { name: helloworld-c2, group: application-networking.k8s.aws, kind: ServiceImport, port: 5000, weight: 10 }</code></pre></div>
+<p>The <code>retry</code> field of HTTPRoute is not in the standard channel CRDs of the Gateway API, and applying it gave a warning about an unknown field.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><h2>3. Errors when servers disappear and when connections sit idle</h2><p class="lede">When all servers of one cluster disappeared, option A moved the requests to the other cluster, while half of the requests kept failing in option B.</p></header><div class="prose">
+<p>One reason to spread servers over two clusters is to keep the service running when one side fails. I had both options split requests between the servers of c1 and c2, removed all servers of c2, and brought them back about 30 seconds later.</p>
+<figure class="fig"><div class="canvas wide"><img src="eks-cross-cluster-istio-east-west-vpc-lattice-performance-failure-cost-assets/fig03-no-servers-en.png" alt="Two bar charts of the failed share per second while all servers of c2 are gone. In option A there is only a small bar in the first second and almost no failure until the last error at 32.7 seconds, 9 errors in total. In option B about half of the requests keep failing during the 30.6 seconds without servers, several stretches have no response at all, and failures last until 43.7 seconds, 4,052 errors in total" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 2.</b> Share of failures per second while all servers of c2 are gone. Round 2 of 3</figcaption></figure>
+<p>The difference comes from where the list of servers is kept. In option A, istiod in c1 reads the API server of c2 and takes the missing Pods out of the targets of the sidecar right away. Only the servers of c1 are left, so all requests go there.</p>
+<p>In option B each cluster has its own target group, and the weights of the HTTPRoute divide the requests between the two groups. VPC Lattice selects <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/target-group-health-checks.html" target="_blank" rel="noopener">healthy targets within a target group</a>, but it did not move the share of a group with no healthy target to the other group. I found no official documentation that describes automatic failover between target groups, so I report this as behavior seen in the test.</p>
+<p>To prepare option B for the outage of a cluster you need two things. The app has to send failed requests again, and there has to be a procedure to change the weights of the HTTPRoute during an outage.</p>
+<h3>Results of stopping one Pod, gateway, or controller at a time</h3>
+<div class="scroll"><table>
+<thead><tr><th>Failure</th><th>Errors in option A</th><th>Errors in option B</th><th>Last error</th></tr></thead>
+<tbody>
+<tr><td>1 server Pod of c2 deleted</td><td>3</td><td>14</td><td>A 1.3 s, B 6.5 s</td></tr>
+<tr><td>Same deletion with a 20-second wait before exit</td><td>0</td><td>0</td><td>None</td></tr>
+<tr><td>No servers in c2 (30 s)</td><td>9</td><td>4,052</td><td>A 33 s, B 44 s</td></tr>
+<tr><td>1 east-west gateway Pod deleted</td><td>0</td><td>Not applicable</td><td>6 errors in one round, 16 s</td></tr>
+<tr><td>Control plane stopped, then a Pod deleted</td><td>3</td><td>19</td><td>A 7.5 s, B 22 s</td></tr>
+</tbody></table></div>
+<p class="cap"><b>Table 3.</b> Number of errors in 15,000 requests, median of 3 rounds. The values of each round are in the collapsible box</p>
+<p>The errors of option B came in the time it takes for the end of a Pod to reach the target group. When I made the Pods of both options wait 20 seconds before they exit, there were no errors in any of the three rounds. Whichever option you choose, I recommend this wait in the deployment settings of the servers.</p>
+<p>The last row is with istiod of option A and the controller of option B stopped. Both options kept serving requests with the settings they already had and only missed the Pods that changed in the meantime. While the controller of option B is stopped, new Pods are not registered in the target group, so run at least 2 replicas and monitor them.</p>
+<h3>The 350 seconds after which the NLB closes an idle connection</h3>
+<p>I found a case where errors occur without any failure while I was measuring performance. When no request was sent for more than 5 minutes and then traffic started again, some of the first requests of option A failed. To find the cause, I tested again with different idle times and different types of the calling node.</p>
+<div class="scroll"><table>
+<thead><tr><th>Calling node</th><th>Idle time</th><th>Option A</th><th>Option B</th></tr></thead>
+<tbody>
+<tr><td>m7g.xlarge</td><td>300 s</td><td>No errors</td><td>Not tested</td></tr>
+<tr><td>m7g.xlarge</td><td>360 s</td><td>32 to 41 immediate 503</td><td>Not tested</td></tr>
+<tr><td>c8gn.xlarge</td><td>300 s</td><td>No errors</td><td>No errors</td></tr>
+<tr><td>c8gn.xlarge</td><td>360 s</td><td>29 to 31 with no response for 15 s</td><td>No errors</td></tr>
+<tr><td>Both types</td><td>360 s, TCP keepalive of 60 s</td><td>No errors</td><td>Not applicable</td></tr>
+</tbody></table></div>
+<p class="cap"><b>Table 4.</b> Results of the first 1,000 requests after the idle time. Option A with 3 Pods per type, option B with 1 Pod</p>
+<p>The sidecar of option A reuses <a href="https://istio.io/latest/docs/reference/config/networking/destination-rule/" target="_blank" rel="noopener">an idle connection for 1 hour by default</a>, while <a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/update-idle-timeout.html" target="_blank" rel="noopener">the NLB closes it after 350 seconds by default</a>. A request sent in between goes out on a connection that is already closed. The <a href="https://istio.io/latest/docs/reference/config/networking/virtual-service/" target="_blank" rel="noopener">default retry conditions</a> of Istio do not include a connection that is cut before the response, so the app received the 503 as it was.</p>
+<p>The different symptom by node type I attribute to the connection tracking time of security groups, which is my inference. <a href="https://aws.amazon.com/blogs/networking-and-content-delivery/best-practices-for-tcp-connection-management-on-ec2/" target="_blank" rel="noopener">Nitro V6 instances also have a default of 350 seconds</a> for it, so the reset sent by the NLB is dropped when it reaches the c8gn node, and the app waits until its own time limit. A request with no time limit got its 503 only after 16 minutes. On m7g, from an earlier generation, the value is 5 days, so the reset gets through and the request fails at once.</p>
+<p>The remedy is to send a signal on idle connections at regular intervals. When I set <a href="https://repost.aws/knowledge-center/nlb-connectivity-drops" target="_blank" rel="noopener">a TCP keepalive shorter than 350 seconds</a> in the DestinationRule, there were no errors on either node type. When you build option A, I recommend making this setting part of your defaults.</p>
+<details class="more"><summary><span>Errors and longest response of each round</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead><tr><th>Failure</th><th>Option</th><th>Errors (rounds 1, 2, 3)</th><th>Last error (s)</th><th>Longest response (s)</th></tr></thead>
+<tbody>
+<tr><td>1 Pod deleted</td><td>A</td><td>1, 3, 6</td><td>1.3, 1.3, 1.3</td><td>0.02, 0.04, 0.02</td></tr>
+<tr><td>1 Pod deleted</td><td>B</td><td>14, 17, 14</td><td>6.5, 6.5, 6.4</td><td>5.0, 5.0, 5.0</td></tr>
+<tr><td>No servers</td><td>A</td><td>13, 9, 4</td><td>33.2, 32.7, 0.7</td><td>0.08, 3.1, 0.07</td></tr>
+<tr><td>No servers</td><td>B</td><td>3,710, 4,052, 4,377</td><td>41.1, 43.7, 47.7</td><td>10, 10, 10</td></tr>
+<tr><td>Gateway Pod deleted</td><td>A</td><td>6, 0, 0</td><td>16.4, none, none</td><td>10, 6.4, 10</td></tr>
+<tr><td>Control plane stopped</td><td>A</td><td>1, 5, 3</td><td>7.5, 7.4, 7.5</td><td>0.02, 0.05, 0.06</td></tr>
+<tr><td>Controller stopped</td><td>B</td><td>16, 20, 19</td><td>22, 22, 22.1</td><td>10, 10, 10</td></tr>
+</tbody></table></div>
+<p class="cap">Results of the 3 rounds per failure. Times are counted from the moment the failure was made</p>
+<p>Most errors are 503, and the rest are requests that got no response within the 5-second limit of fortio. The servers came back after 30 seconds, so the last error includes both the time without servers and the time until the new Pods were ready.</p>
+<p>In option B, all 8 connections got no response for about 4 seconds after a Pod was deleted, in all three rounds. The empty stretches in Figure 2 are the same effect, and I did not find the cause.</p>
+<p>I tested option B with the health check interval shortened to 5 seconds. The <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/target-group-health-checks.html" target="_blank" rel="noopener">default</a> is 30 seconds, so leaving it as it is may take longer to remove an unhealthy target.</p>
+</div></details>
+<details class="more"><summary><span>Settings: wait before a Pod exits, and TCP keepalive</span></summary><div class="more-body prose">
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Both options: keep a terminating Pod serving for 20 seconds
+spec:
+  template:
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: fortio-server
+          lifecycle: { preStop: { sleep: { seconds: 20 } } }</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Option A: probe idle connections every 60 seconds so that they stay under the NLB idle timeout (350 seconds)
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata: { name: fortio-server, namespace: test-nlb }
+spec:
+  host: fortio-server.test-nlb.svc.cluster.local
+  trafficPolicy:
+    connectionPool:
+      tcp:
+        tcpKeepalive: { time: 60s, interval: 20s, probes: 3 }</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><h2>4. Where the caller is recorded and which logs explain a failure</h2><p class="lede">The caller is in the log of the server sidecar in option A and in the access log of VPC Lattice in option B.</p></header><div class="prose">
+<p>When you look into an outage or a denied request, the first things to find are who sent it and where it failed. The two options verify the caller in different places, so the record is in different places too.</p>
+<div class="scroll"><table>
+<thead><tr><th>What you want to know</th><th>Option A</th><th>Option B</th></tr></thead>
+<tbody>
+<tr><td>Caller</td><td>ServiceAccount in the log and metrics of the server sidecar</td><td>IAM role in the access log of VPC Lattice. Unknown in the server sidecar</td></tr>
+<tr><td>Reason for a denial</td><td><code>response_code_details</code> in the log</td><td><code>authDeniedReason</code> and <code>failureReason</code> in the log</td></tr>
+<tr><td>Caller information the server app receives</td><td><code>X-Forwarded-Client-Cert</code> header</td><td><code>X-Amzn-Lattice-Identity</code> header</td></tr>
+<tr><td>Metrics</td><td>Prometheus, by calling and receiving workload</td><td>CloudWatch, by service, target group and Availability Zone</td></tr>
+<tr><td>Traces</td><td>The sidecars record spans</td><td>No span of VPC Lattice. The <code>traceparent</code> header is passed on</td></tr>
+</tbody></table></div>
+<p class="cap"><b>Table 5.</b> Observability data checked in both options</p>
+<p>If the server team of option B looks only at the Istio dashboards, every caller shows up as unknown. The access log is off by default, so turn it on during the build and give the server team read access. The logs of option A are also stored per cluster, so both options need work to bring the logs and traces of the two clusters into one place.</p>
+<h3>What to upgrade, and the work when clusters are added</h3>
+<div class="scroll"><table>
+<thead><tr><th>Task</th><th>Option A</th><th>Option B</th><th>Basis</th></tr></thead>
+<tbody>
+<tr><td>What you upgrade yourself</td><td>Istio, the east-west gateway</td><td>Istio, the AWS Gateway API Controller and its CRDs</td><td>Setup</td></tr>
+<tr><td>Connecting 2 clusters</td><td>1 VPC peering connection, 2 API server credentials, 2 NLBs</td><td>2 VPC associations with the service network</td><td>Test</td></tr>
+<tr><td>Connecting 10 clusters</td><td>45 VPC peering connections (or a transit gateway), 90 API server credentials, 10 NLBs</td><td>10 VPC associations with the service network</td><td>Estimate</td></tr>
+<tr><td>Limit to check with 10 clusters</td><td>Load of the 10 API servers that istiod reads</td><td>10 target groups per service (adjustable)</td><td>Estimate, official documentation</td></tr>
+</tbody></table></div>
+<p class="cap"><b>Table 6.</b> What to upgrade and the work by number of clusters. The values for 10 are calculated for the case where every cluster calls every other</p>
+<p>Option A needs a connection for each pair of clusters, so the number grows faster than the number of clusters. Option B needs one connection per cluster, but a service deployed to 10 clusters reaches the <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/quotas.html" target="_blank" rel="noopener">default quota of target groups per service</a>. Istio has a fixed <a href="https://istio.io/latest/docs/releases/supported-releases/" target="_blank" rel="noopener">support period for each minor version</a>, so both options need regular upgrades. I did not test the upgrades themselves.</p>
+<details class="more"><summary><span>Commands and output: logs of denied requests and headers received by the server</span></summary><div class="more-body prose">
+<p>Log of the server sidecar for a denied request in option A. The ServiceAccount of the caller and the reason are in one line.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>{
+  "caller": "spiffe://cluster.local/ns/test-nlb/sa/caller-denied",
+  "method": "GET",
+  "path": "/echo?size=10",
+  "response_code": 403,
+  "response_code_details": "rbac_access_denied_matched_policy[none]",
+  "tls": "TLSv1.3",
+  "start_time": "2026-12-24T06:03:28.812Z"
+}</code></pre></div>
+<p>Access log of VPC Lattice for a denied request in option B. Only some fields are shown, with the identifiers masked.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">json</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>{
+  "resolvedUser": "&lt;DENIED_ROLE_ARN&gt;",
+  "authDeniedReason": "Service",
+  "failureReason": "ClientAccessDenied",
+  "sourceVpcId": "&lt;VPC_ID&gt;",
+  "sourceIpPort": "10.102.52.19:25751",
+  "targetIpPort": "-",
+  "requestMethod": "GET",
+  "requestPath": "/echo?size=10",
+  "responseCode": 403,
+  "duration": 2,
+  "tlsVersion": "TLSv1.3",
+  "startTime": "2026-12-24T06:03:27Z"
+}</code></pre></div>
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Headers received by the server app in option A
+X-Forwarded-Client-Cert: By=spiffe://cluster.local/ns/test-nlb/sa/server;...;URI=spiffe://cluster.local/ns/test-nlb/sa/caller
+Traceparent: 00-93074a8fe2b512ec9bacbb3aecf09357-ca11eae576684df2-01
+
+# Headers received by the server app in option B
+X-Amzn-Lattice-Identity: Principal=&lt;CALLER_ROLE_ARN&gt;; ...; Type=AWS_IAM
+X-Amzn-Lattice-Network: SourceVpcArn=&lt;VPC_ARN&gt;
+X-Forwarded-For: 10.102.58.179
+Traceparent: 00-93074a8fe2b512ec9bacbb3aecf09357-f4bc419575330e3f-01</code></pre></div>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><h2>5. Cost by number of requests and by number of services</h2><p class="lede">In the estimate, the cost grew mostly with the number of requests in option A and with the number of services in option B.</p></header><div class="prose">
+<p>The two options are charged by different units. Several services share the NLB and the gateway of option A, so the fixed cost stays the same as services are added. Option B has an hourly charge per service, and with few requests almost nothing is added to it.</p>
+<figure class="fig"><div class="canvas wide"><img src="eks-cross-cluster-istio-east-west-vpc-lattice-performance-failure-cost-assets/fig04-monthly-cost-en.png" alt="Two line charts of the estimated monthly cost. Left, by requests per month: option A grows from 55 to 148 dollars, option B with 1 service from 31 to 206 dollars, and option B with 10 services from 245 to 318 dollars; option A and option B with 1 service are equal at about 470 million requests. Right, by number of services at 100 million requests a month: option A stays at 64 dollars and option B grows from 38 dollars with 1 service to 252 dollars with 10, more than option A from 3 services. Below are the cost items that only one option has; a private domain adds 400 dollars a month for AWS Private CA to option B" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 3.</b> Estimated monthly cost by number of requests and by number of services, without AWS Private CA</figcaption></figure>
+<div class="scroll"><table>
+<thead><tr><th>Requests per month</th><th>Services</th><th>Option A</th><th>Option B</th><th>Option B with Private CA</th></tr></thead>
+<tbody>
+<tr><td>1 million</td><td>1</td><td>55 USD</td><td>31 USD</td><td>432 USD</td></tr>
+<tr><td>100 million</td><td>1</td><td>64 USD</td><td>38 USD</td><td>439 USD</td></tr>
+<tr><td>1 billion</td><td>1</td><td>148 USD</td><td>206 USD</td><td>607 USD</td></tr>
+<tr><td>100 million</td><td>10</td><td>64 USD</td><td>252 USD</td><td>652 USD</td></tr>
+<tr><td>1 billion</td><td>10</td><td>148 USD</td><td>318 USD</td><td>719 USD</td></tr>
+</tbody></table></div>
+<p class="cap"><b>Table 7.</b> Estimated monthly cost that only one option has. 1 KB responses, prices of December 24, 2026</p>
+<p>The largest item in option B was the certificate, not VPC Lattice. <a href="https://aws.amazon.com/private-ca/pricing/" target="_blank" rel="noopener">AWS Private CA</a>, which issues the certificate of the private domain, costs 400 USD a month whatever the number of services. If your company already has a Private CA, this cost does not grow. It is not needed at all if you move to the domain name made by VPC Lattice or to a domain that uses a <a href="https://aws.amazon.com/certificate-manager/pricing/" target="_blank" rel="noopener">public certificate from ACM</a>.</p>
+<p>This cost depends on how you manage certificates more than on which option you choose. The root CA of option A was a file I made and kept myself, so it cost nothing, and on Private CA option A would cost the same. In the other direction, option B needs no Private CA if you <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/service-byoc.html" target="_blank" rel="noopener">import a certificate into ACM</a> that you issued from your own CA. I found this in the official documentation and did not test it, and you have to renew an imported certificate yourself.</p>
+<p>The larger the responses, the more the price is made up of transfer, and there the two options are almost the same. Each GB came to 0.0327 USD for the transfer between Availability Zones and the NLB in option A, and 0.0325 USD for the throughput of option B.</p>
+<details class="more"><summary><span>Formula, assumptions, and prices</span></summary><div class="more-body prose">
+<ul>
+<li>A month is 730 hours, and requests are assumed to arrive evenly over the hours</li>
+<li>Option A: hours of 2 NLBs, throughput (NLCU), transfer between Availability Zones, CPU requests of 6 gateway Pods (chart default of 100m)</li>
+<li>Option B: hours per service, throughput, requests beyond 300,000 per hour, CPU requests of 4 controller Pods (50m)</li>
+<li>Transfer between Availability Zones is counted on two legs, from the calling sidecar to the NLB and from the gateway to the server, each with a 2/3 chance of crossing zones</li>
+<li>Bytes per request are measured values: 3,061 bytes at the NLB of option A and 2,439 bytes at VPC Lattice in option B</li>
+<li>Costs found in both options (EKS, nodes, sidecars, istiod) and the cost of collecting logs are left out</li>
+</ul>
+<div class="scroll"><table>
+<thead><tr><th>Item</th><th>Price in the Seoul Region (USD)</th></tr></thead>
+<tbody>
+<tr><td>NLB</td><td>0.0225 per hour, 0.006 per NLCU-hour</td></tr>
+<tr><td>Transfer between Availability Zones</td><td>0.01 per GB in each direction</td></tr>
+<tr><td>VPC Lattice</td><td>0.0325 per service-hour, 0.0325 per GB, 0.13 per million requests beyond 300,000 per hour</td></tr>
+<tr><td>AWS Private CA</td><td>Per month: 400 (general-purpose mode), 50 (short-lived certificate mode), 20 (service-affiliated mode)</td></tr>
+<tr><td>Private hosted zone</td><td>0.5 per month</td></tr>
+<tr><td>m7g.xlarge</td><td>0.2006 per hour</td></tr>
+<tr><td>VPC Lattice access log</td><td>0.76 per GB when sent to CloudWatch Logs</td></tr>
+</tbody></table></div>
+<p class="cap">Prices used in the calculation, from the AWS Price List on December 24, 2026</p>
+<p>If requests bunch up in certain hours, option B passes its free request tier sooner and costs more.</p>
+<p>The listener of VPC Lattice needs an ACM certificate, and according to the <a href="https://docs.aws.amazon.com/privateca/latest/userguide/ca-usage-mode.html" target="_blank" rel="noopener">official documentation</a> ACM cannot issue certificates from a CA in short-lived certificate mode, which costs 50 USD a month. The same goes for the <a href="https://docs.aws.amazon.com/privateca/latest/userguide/service-affiliated-cas.html" target="_blank" rel="noopener">service-affiliated mode</a> at 20 USD a month, so I calculated with the general-purpose mode at 400 USD a month.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s7"><header class="sec-head"><h2>6. Which option for which situation, and an overall verdict on both posts</h2><p class="lede">First look at who should move the requests when a cluster stops, and then at the number of services to expose.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead><tr><th>Situation</th><th>Choice</th><th>Reason</th></tr></thead>
+<tbody>
+<tr><td>The service must survive the outage of a cluster without app changes</td><td>Option A</td><td>The sidecar moves requests to the remaining cluster</td></tr>
+<tr><td>Same retries and timeouts for apps written in several languages</td><td>Option A</td><td>The sidecar carries out the settings</td></tr>
+<tr><td>Many services exposed to the other cluster</td><td>Option A</td><td>They share the NLB and the gateway, so the fixed cost stays the same</td></tr>
+<tr><td>Clusters run by different teams or accounts</td><td>Option B</td><td>No API server credentials or CA to exchange</td></tr>
+<tr><td>Few exposed services and moderate traffic</td><td>Option B</td><td>No gateway to run and a lower estimated cost</td></tr>
+<tr><td>Clients outside the mesh also call the service</td><td>Option B</td><td>An IAM signature is enough to verify the caller</td></tr>
+</tbody></table></div>
+<p class="cap"><b>Table 8.</b> Choice by situation. Check your performance requirement separately against the latency and throughput results</p>
+<h3>Strengths and weaknesses of both options</h3>
+<div class="scroll"><table>
+<thead><tr><th></th><th>Option A: Istio east-west</th><th>Option B: VPC Lattice</th></tr></thead>
+<tbody>
+<tr><td>Strengths</td><td>No change to the app or its call address. Automatic failover when a cluster fails. Retries, timeouts and connection limits all supported</td><td>No connection between the VPCs or the clusters. Authorization with IAM and the reason for a denial in the access log. No gateway to run</td></tr>
+<tr><td>Weaknesses</td><td>Needs a VPC connection, a shared root CA and API server credentials. The idle timeout of the NLB needs its own setting</td><td>The app handles signing and retries. A policy has to close the plain port. Weights are changed by hand when a cluster fails</td></tr>
+<tr><td>Does not fit</td><td>Clusters run by separate organizations that cannot share a root CA</td><td>Apps that cannot be changed, or mTLS required up to the server Pod</td></tr>
+</tbody></table></div>
+<p class="cap"><b>Table 9.</b> Strengths and weaknesses from the results of Part 1 and Part 2</p>
+<h3>Insights from the test results</h3>
+<p><b>Where the caller is verified decides the rest.</b> The point where encryption ends and the changes to the app in Part 1, and the place of the logs and the responsibility for retries in this post, all follow from it. If you settle this place before you compare feature lists, most of the other items follow.</p>
+<p><b>Whether a cluster outage is survived depended on who holds the list of servers.</b> The sidecar of option A knew the Pods of both clusters and moved the requests. In return it needs permission to read the API server of the other cluster, which was a burden of option A in Part 1. Option B does not need that permission, and the failover is left to the app and the operator.</p>
+<p><b>A status of applied and the real behavior were two different things.</b> The ignored timeout, the version definition applied on one side only, and the target group that was never created without any error all looked healthy. For both options I recommend a test in the pipeline that checks with real requests after each deployment.</p>
+<p><b>Idle connections failed differently depending on the type of the calling node.</b> The same app shows a different symptom after a change of node type alone, so add idle connections to the tests when you move to a newer instance generation.</p>
+<h3>Overall verdict</h3>
+<p>If you already run Istio and one organization manages both clusters, option A deserves the first look. It survives the outage of a cluster without app changes, and its fixed cost stays the same as services are added. In return, the operations team has to manage the idle timeout of the NLB, the shared CA, and the credentials for the API server of the other cluster.</p>
+<p>If each cluster is run by a different organization, or some callers are not in the mesh, option B is easier to start with. The VPCs and clusters stay unconnected, and access is managed with IAM. In return, you prepare retries, timeouts, and the switch during a cluster outage in the app and in your operating procedures.</p>
+<p>The two options work side by side, so you do not have to decide everything at once. I recommend starting with option A for calls inside one organization and option B for the few services that cross an organizational boundary, and widening the scope as you see the number of services and the results of failure drills.</p>
+<details class="more"><summary><span>What I did not test</span></summary><div class="more-body prose">
+<ul>
+<li>Version upgrades of Istio and of the AWS Gateway API Controller</li>
+<li>A setup with 10 clusters. The values in Table 6 are calculated</li>
+<li>The outage of a whole Availability Zone and of the VPC peering connection</li>
+<li>VPC Lattice with a raised request limit per service and Availability Zone</li>
+<li>The maximum throughput of option A with more CPU for the gateway and the sidecars</li>
+<li>gRPC, WebSocket, and connections kept open for more than 10 minutes</li>
+<li>The ambient mode of Istio</li>
+</ul>
+</div></details>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://whchoi98.github.io/docs/techblog/networking/eks-cross-cluster-istio-east-west-vpc-lattice-architecture-security/" target="_blank" rel="noopener">EKS 클러스터 간 호출 1부: Istio east-west와 VPC Lattice의 구조와 보안</a></td><td class="nowrap"><span class="l-ko">이 블로그의 1부</span><span class="l-en">Part 1 on this blog</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/quotas.html" target="_blank" rel="noopener">Quotas for Amazon VPC Lattice</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/target-group-health-checks.html" target="_blank" rel="noopener">Health checks for your VPC Lattice target groups</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/network/update-idle-timeout.html" target="_blank" rel="noopener">Update the TCP idle timeout for your Network Load Balancer listener</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://repost.aws/knowledge-center/nlb-connectivity-drops" target="_blank" rel="noopener">How do I troubleshoot connectivity drops with my Network Load Balancer?</a></td><td class="nowrap"><span class="l-ko">AWS re:Post</span><span class="l-en">AWS re:Post</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://aws.amazon.com/blogs/networking-and-content-delivery/best-practices-for-tcp-connection-management-on-ec2/" target="_blank" rel="noopener">Best Practices for TCP Connection Management on EC2</a></td><td class="nowrap"><span class="l-ko">AWS 블로그</span><span class="l-en">AWS blog</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://istio.io/latest/docs/reference/config/networking/destination-rule/" target="_blank" rel="noopener">Destination Rule | Istio</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://istio.io/latest/docs/reference/config/networking/virtual-service/" target="_blank" rel="noopener">Virtual Service | Istio</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://istio.io/latest/docs/releases/supported-releases/" target="_blank" rel="noopener">Supported Releases | Istio</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://www.gateway-api-controller.eks.aws.dev/latest/api-types/http-route/" target="_blank" rel="noopener">HTTPRoute | Amazon VPC Lattice Gateway API Controller</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/service-byoc.html" target="_blank" rel="noopener">Bring Your Own Certificate (BYOC) for VPC Lattice</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-12"><td class="num"><b>12</b></td><td class="t"><a href="https://docs.aws.amazon.com/privateca/latest/userguide/ca-usage-mode.html" target="_blank" rel="noopener">Understand AWS Private CA CA modes</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-13"><td class="num"><b>13</b></td><td class="t"><a href="https://docs.aws.amazon.com/privateca/latest/userguide/service-affiliated-cas.html" target="_blank" rel="noopener">Service-affiliated certificate authorities in AWS Private Certificate Authority</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-14"><td class="num"><b>14</b></td><td class="t"><a href="https://aws.amazon.com/vpc/lattice/pricing/" target="_blank" rel="noopener">Amazon VPC Lattice pricing</a></td><td class="nowrap"><span class="l-ko">요금표</span><span class="l-en">Pricing</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-15"><td class="num"><b>15</b></td><td class="t"><a href="https://aws.amazon.com/elasticloadbalancing/pricing/" target="_blank" rel="noopener">Elastic Load Balancing pricing</a></td><td class="nowrap"><span class="l-ko">요금표</span><span class="l-en">Pricing</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-16"><td class="num"><b>16</b></td><td class="t"><a href="https://aws.amazon.com/private-ca/pricing/" target="_blank" rel="noopener">AWS Private Certificate Authority pricing</a></td><td class="nowrap"><span class="l-ko">요금표</span><span class="l-en">Pricing</span></td><td class="nowrap num">2026-12-24</td></tr>
+<tr id="src-17"><td class="num"><b>17</b></td><td class="t"><a href="https://aws.amazon.com/certificate-manager/pricing/" target="_blank" rel="noopener">AWS Certificate Manager pricing</a></td><td class="nowrap"><span class="l-ko">요금표</span><span class="l-en">Pricing</span></td><td class="nowrap num">2026-12-24</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">이 글의 결과는 2026년 12월 24일(UTC) 서울 리전(ap-northeast-2)의 계정 하나에서 직접 테스트한 것입니다. VPC 두 개와 Amazon EKS(Kubernetes 1.37) 클러스터 두 개를 새로 만들었고 노드와 로드 밸런서는 모두 프라이빗 서브넷에 있습니다. mesh.anycompany.internal은 가상의 회사 이름으로 만든 도메인입니다.</span><span class="l-en">The results in this post come from my own test on December 24, 2026 (UTC), in one account in the Seoul Region (ap-northeast-2). I created two new VPCs and two new Amazon EKS (Kubernetes 1.37) clusters, and all nodes and load balancers are in private subnets. mesh.anycompany.internal is a domain made up with a fictional company name.</span></p>
+<p><span class="l-ko">성능은 호출 Pod 1개와 서버 Pod 3개의 결과이므로 Pod 수와 노드 유형이 다르면 달라집니다. B안의 서명 프록시와 A안의 sidecar에는 같은 CPU 상한을 두었습니다. 장애 테스트의 오류 수는 초당 200건의 부하에서 센 값입니다.</span><span class="l-en">The performance results are those of 1 calling Pod and 3 server Pods and change with the number of Pods and the node type. The signing proxy of option B and the sidecar of option A had the same CPU limit. The error counts of the failure tests were taken at 200 requests per second.</span></p>
+<p><span class="l-ko">비용은 요금표와 테스트에서 측정한 요청당 바이트로 계산한 추정값입니다. 실제 청구 금액과 비교하지 않았습니다. 이후 버전의 Istio와 AWS Gateway API Controller에서는 동작이 달라질 수 있습니다.</span><span class="l-en">The costs are estimates from the price lists and the bytes per request measured in the test. I did not compare them with an actual bill. Later versions of Istio and of the AWS Gateway API Controller may behave differently.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  /* 접는 상자: 인쇄할 때는 모두 펼친다 */
+  window.addEventListener('beforeprint',function(){var ds=document.querySelectorAll('details.more');for(var i=0;i<ds.length;i++){ds[i].setAttribute('open','')}});
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
