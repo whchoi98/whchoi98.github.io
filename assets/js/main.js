@@ -1097,6 +1097,7 @@
   fab.addEventListener("click", function () { if (panel && !panel.hidden) closePanel(); else openPanel(); });
   fab.addEventListener("keydown", function (event) { if (event.key === "Escape") closePanel(); });
   document.body.appendChild(fab);
+  document.body.classList.add("chat-ready");   // 푸터가 버튼 자리를 비운다 (main.css)
 
   document.addEventListener("langchange", function () {
     relabel();

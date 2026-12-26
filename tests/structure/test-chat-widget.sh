@@ -96,3 +96,8 @@ assert_contains "code blocks in an answer have a copy button" "$CHAT_BLOCK" 'ter
 grep -qF '.article pre, .chat-text pre {' assets/css/main.css \
     && pass "an answer's code block shares the post's code style" \
     || fail "an answer's code block shares the post's code style" ".chat-text pre is not on the .article pre rule"
+# At the end of a page the button must not lie over a link of the footer: the page says the button is there
+# and the footer leaves room for it, to the right on wide screens and below on narrow ones.
+assert_contains "the page says the chat button is there" "$CHAT_BLOCK" 'classList.add("chat-ready")'
+assert_contains "the footer leaves room for the chat button" "$CHAT_CSS" 'body.chat-ready .footer-row { padding-right: 84px; }'
+assert_contains "on a narrow screen the footer leaves room below" "$CHAT_CSS" 'body.chat-ready .footer-row { padding-right: 18px; padding-bottom: 76px; }'
