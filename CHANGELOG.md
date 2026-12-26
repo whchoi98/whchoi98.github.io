@@ -72,6 +72,7 @@ No version tags exist yet; all changes accumulate under Unreleased.
 - Add a "Popular posts" section to the home page, between the newest posts and the full list: the five posts with the most views, each with its rank, date and view count, in one card. `scripts/fetch_popular.py` reads the GoatCounter public counter for every post before the Jekyll build and writes `_data/popular.json` (generated, not committed), and the deploy workflow also runs once a day (03:20 KST) so the ranking follows the counts. When a count cannot be read the file is not written and the home page hides the section
 - Add the chat index: `scripts/build_chat_index.py` cuts every report post into chapter-sized passages (the summary, the main text of each chapter and each folded box, in Korean and in English) and writes `assets/chat/index.json` before the Jekyll build (generated, not committed). The workflow step never stops a deployment, and `tests/structure/test-chat-index.sh` checks that every post parses, that its two languages have the same chapters and folded boxes, and that every passage has text in both languages
 - Add chapter links: a post address that ends in `#sN` opens at chapter N (`_layouts/report.html` scrolls to the chapter in the language on screen, also on `hashchange`; `#s0` is the top of the report)
+- Add the chat window "Ask this blog", turned off (`chat.enabled: false` in `_config.yml`; the button appears only with `?chat=preview`): one block at the end of `assets/js/main.js` and one section at the end of `assets/css/main.css` draw a button and a window that send a question to the chat server (`chat.endpoint`) and show the answer as it arrives with numbered links to the chapters it came from. Nothing is sent before the button is pressed, the answer's text never becomes a link, and the conversation stays in the tab (`tests/structure/test-chat-widget.sh`)
 
 ### Changed
 - Post "Stateful pods on Amazon EKS with EBS Multi-AZ Volumes": the Korean text says "AZ 페어" for "AZ 쌍", "계획한 마이그레이션" for "계획한 이동" and "이동하다" for "옮겨 가다" in the body, the summary and the Korean figures 1 and 2. The timeline of the node that does not respond is a numbered list in both languages; seven other paragraphs were numbered lists for a few hours on 2026-12-08 and are sentences again. Facts and numbers are unchanged
@@ -133,6 +134,7 @@ No version tags exist yet; all changes accumulate under Unreleased.
 - Remove three posts (security-hub, otel-eks, bedrock-rag)
 
 ### Fixed
+- Fix the assert helpers of `tests/run-all.sh`: the text was piped into `grep -q` under `pipefail`, so a check could fail although the text was there and a must-not-match check could pass although the pattern matched (the writer ended with SIGPIPE when grep left at the first match); the text is now passed as a here-string (`tests/structure/test-runner-helpers.sh`)
 - Fix the language switch in the top bar under the dark theme: the unselected language was dark text on the dark bar (contrast 1.27) and the selected one had no highlight, because the switch borrowed the theme switch's colors, which swap in the dark theme; it now has its own colors that do not change with the theme
 - Point the "All posts" link at the top right of the home page to the "All posts" list lower on the same page instead of the tags page
 - Unify tags that differed only in case or spelling (Prompt Caching, Cost Optimization, MCP)
@@ -214,6 +216,7 @@ No version tags exist yet; all changes accumulate under Unreleased.
 - 홈 화면의 최신 글 묶음과 "모든 글" 사이에 "인기 글" 영역 추가: 조회수 상위 5편을 순위, 게시일, 조회수와 함께 카드 한 장에 표시. `scripts/fetch_popular.py`가 Jekyll 빌드 전에 글마다 GoatCounter 공개 카운터를 읽어 `_data/popular.json`을 만듦 (생성 파일, 커밋하지 않음). 배포 워크플로는 순위 갱신을 위해 매일 03:20(KST)에도 실행. 조회수를 읽지 못하면 파일을 만들지 않고 홈 화면은 이 영역을 숨김
 - 블로그 챗의 색인 추가: `scripts/build_chat_index.py`가 Jekyll 빌드 전에 리포트 게시물을 챕터 단위 조각(요약, 챕터의 본문 층, 접는 상자. 한국어와 영어 함께)으로 나눠 `assets/chat/index.json`을 만듦 (생성 파일, 커밋하지 않음). 워크플로 단계는 실패해도 배포를 멈추지 않고, `tests/structure/test-chat-index.sh`가 모든 게시물이 파싱되는지, 두 언어의 챕터와 접는 상자가 같은지, 모든 조각에 두 언어의 글이 있는지 검사
 - 게시물 주소 끝의 `#sN`으로 N번 챕터에서 열리는 챕터 링크 추가 (`_layouts/report.html`): 화면 언어의 챕터로 스크롤하고 `hashchange`에도 동작, `#s0`은 리포트의 맨 위
+- 챗 창 "블로그에 질문하기" 추가, 비활성화 상태 (`_config.yml`의 `chat.enabled: false`. 주소에 `?chat=preview`가 있을 때만 버튼 표시): `assets/js/main.js` 끝의 블록과 `assets/css/main.css` 끝의 섹션이 버튼과 창을 만들어 질문을 챗 서버(`chat.endpoint`)로 보내고, 도착하는 답을 출처 챕터로 가는 번호 링크와 함께 표시. 버튼을 누르기 전에는 아무것도 보내지 않고 답의 글로 링크를 만들지 않으며 대화는 탭에만 남음 (`tests/structure/test-chat-widget.sh`)
 
 ### Changed
 - 게시물 "Amazon EKS의 Stateful 파드와 EBS Multi-AZ Volumes": 한국어 본문과 요약, 그림 1과 2(한국어판)에서 "AZ 쌍"을 "AZ 페어"로, "계획한 이동"을 "계획한 마이그레이션"으로, "옮겨 가다"를 "이동하다"로 수정. 노드 무응답의 경과를 번호 목록으로 수정(영어 본문에도 같은 자리에 목록). 2026-12-08에 몇 시간 동안 번호 목록이었던 다른 문단 7개는 다시 문장으로 되돌림. 사실과 수치는 그대로임
@@ -275,6 +278,7 @@ No version tags exist yet; all changes accumulate under Unreleased.
 - 게시물 3편 제거 (security-hub, otel-eks, bedrock-rag)
 
 ### Fixed
+- `tests/run-all.sh`의 검사 도우미 수정: 글을 `pipefail` 아래에서 `grep -q`로 파이프해, 글이 있는데도 검사가 실패하거나 패턴이 일치했는데도 불일치 검사가 통과할 수 있었음 (grep이 첫 일치에서 끝나면 글을 보내던 쪽이 SIGPIPE로 종료). 글을 here-string으로 전달하도록 변경 (`tests/structure/test-runner-helpers.sh`)
 - 다크 테마에서 상단 언어 전환 버튼이 보이지 않던 문제 수정: 선택되지 않은 언어가 어두운 막대 위에 검은 글씨(대비 1.27)로 나오고 선택된 언어에는 강조 표시가 없었음. 언어 전환이 테마 전환용 색을 빌려 썼고 그 색이 다크 테마에서 서로 바뀌는 것이 원인이며, 테마에 따라 바뀌지 않는 전용 색으로 분리
 - 홈 오른쪽 위의 "모든 글" 링크가 태그 페이지가 아니라 같은 화면 아래의 "모든 글" 목록으로 가도록 수정
 - 대소문자와 표기만 다르던 태그 통일 (Prompt Caching, Cost Optimization, MCP)
