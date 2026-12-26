@@ -48,6 +48,7 @@ const KEYS = [
   "title", "intro", "newChat", "close", "placeholder", "send", "stop", "sources",
   "statusSearch", "statusRead", "statusList", "noticeAi", "noticeRecord", "unverified", "uncited",
   "errRate", "errBudget", "errDisabled", "errInvalid", "errRefusal", "errServer",
+  "copy", "copied",   // the copy button of a code block (not in the plan's table)
 ];
 
 const item = (n) => ({ n, id: `post-a#s${n}-0`, post: "글 제목", chapter: `챕터 ${n}`, date: "2026-12-01", url: `https://whchoi98.github.io/docs/techblog/aiml/post-a/#s${n}` });

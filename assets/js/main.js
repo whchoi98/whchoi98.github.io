@@ -306,7 +306,9 @@
     errInvalid: ["질문을 처리하지 못했습니다. 1,000자 이내로 줄여 다시 보내 주세요.",
       "The question could not be processed. Please shorten it to 1,000 characters and send it again."],
     errRefusal: ["이 질문에는 답할 수 없습니다.", "I can't answer this question."],
-    errServer: ["답을 가져오지 못했습니다. 잠시 뒤에 다시 시도해 주세요.", "The answer could not be loaded. Please try again shortly."]
+    errServer: ["답을 가져오지 못했습니다. 잠시 뒤에 다시 시도해 주세요.", "The answer could not be loaded. Please try again shortly."],
+    copy: ["복사", "Copy"],
+    copied: ["복사됨", "Copied"]
   };
 
   function label(key, lang) {
@@ -640,10 +642,36 @@
     return node;
   }
 
+  /* 답의 코드 블록을 글의 코드와 같은 터미널 창(.term-box)으로 감싸고 복사 버튼을 붙인다 */
+  function frameCode(pre) {
+    var box = make("div", "term-box");
+    var head = make("div", "term-head");
+    var dots = make("span", "mac-dots");
+    dots.setAttribute("aria-hidden", "true");
+    for (var i = 0; i < 3; i += 1) dots.appendChild(make("i"));
+    var copy = make("button", "term-copy", t("copy"));
+    copy.type = "button";
+    copy.addEventListener("click", function () {
+      if (!navigator.clipboard || !navigator.clipboard.writeText) return;
+      navigator.clipboard.writeText(pre.textContent).then(function () {
+        copy.textContent = t("copied");
+        copy.classList.add("copied");
+        setTimeout(function () { copy.textContent = t("copy"); copy.classList.remove("copied"); }, 1600);
+      }).catch(function () { /* 복사 권한이 없으면 아무 일도 하지 않는다 */ });
+    });
+    head.appendChild(dots);
+    head.appendChild(make("span", "term-spacer"));
+    head.appendChild(copy);
+    pre.parentNode.insertBefore(box, pre);
+    box.appendChild(head);
+    box.appendChild(pre);
+  }
+
   /* 답 하나를 그린다. 답의 글만 HTML로 두고(renderAnswer가 먼저 이스케이프한다) 나머지는 글자로 둔다 */
   function paint(node, m) {
     var numbers = m.sources.map(function (s) { return s.n; });
     node.text.innerHTML = BlogChat.renderAnswer(m.content, numbers, "chat-src-" + node.index);
+    Array.prototype.forEach.call(node.text.querySelectorAll("pre"), frameCode);
     node.text.hidden = m.content === "";
 
     var waiting = m.pending === true && (m.status || m.content === "");

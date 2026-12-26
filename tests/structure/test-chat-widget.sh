@@ -68,3 +68,31 @@ fi
 # Nothing is sent before the reader presses the button: every fetch sits inside a function that the panel calls.
 FETCH_TOP=$(printf '%s' "$CHAT_BLOCK" | grep -nE '^  (var [a-zA-Z]+ = )?fetch\(' || true)
 [ -z "$FETCH_TOP" ] && pass "no request at the top level of the chat block" || fail "no request at the top level of the chat block" "$FETCH_TOP"
+
+# --- Styles ---
+CHAT_CSS=$(sed -n '/블로그에 질문하기/,$p' assets/css/main.css)
+assert_contains "main.css styles the chat button" "$CHAT_CSS" ".chat-fab"
+assert_contains "main.css styles the chat panel" "$CHAT_CSS" ".chat-panel"
+assert_contains "the chat follows reduced motion" "$CHAT_CSS" "prefers-reduced-motion"
+assert_contains "the chat is hidden in print" "$CHAT_CSS" "@media print"
+if printf '%s' "$CHAT_CSS" | grep -qE '#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\('; then
+    fail "chat colors come from CSS variables" "a literal color was found in the chat section"
+else
+    pass "chat colors come from CSS variables"
+fi
+if printf '%s' "$CHAT_CSS" | grep -qE 'border-(left|right)(-width)?:\s*[2-9]px|border-radius:\s*(999|9999)px'; then
+    fail "no side accent bar or pill badge in the chat" "a thick side border or a pill radius was found"
+else
+    pass "no side accent bar or pill badge in the chat"
+fi
+# A panel that sets its own display would stay on screen when it is hidden.
+assert_contains "a hidden panel is not displayed" "$CHAT_CSS" '.chat-panel\[hidden\]'
+# The log never scrolls sideways; a long line of code scrolls inside its own block.
+assert_contains "the log does not scroll sideways" "$CHAT_CSS" "overflow-x: hidden"
+assert_contains "long words wrap in the log" "$CHAT_CSS" "overflow-wrap: anywhere"
+# Code in an answer looks like the code of a post: a terminal window with a copy button (the site's .term-box).
+assert_contains "code blocks in an answer are terminal windows" "$CHAT_BLOCK" 'term-box'
+assert_contains "code blocks in an answer have a copy button" "$CHAT_BLOCK" 'term-copy'
+grep -qF '.article pre, .chat-text pre {' assets/css/main.css \
+    && pass "an answer's code block shares the post's code style" \
+    || fail "an answer's code block shares the post's code style" ".chat-text pre is not on the .article pre rule"
