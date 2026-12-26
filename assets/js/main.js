@@ -560,5 +560,519 @@
   (typeof window !== "undefined" ? window : globalThis).BlogChat = BlogChat;
 
   if (typeof document === "undefined") return;
+
+  /* ---------- 버튼과 창 ---------- */
+  var configNode = document.getElementById("chat-config");
+  if (!configNode) return;
+  var config = null;
+  try { config = JSON.parse(configNode.textContent); } catch (e) { return; }
+  if (!config || typeof config.endpoint !== "string" || config.endpoint === "") return;
+  /* 요청 본문의 해시와 스트림 읽기에 필요한 기능이 없는 브라우저에서는 버튼을 추가하지 않는다 */
+  if (!window.crypto || !window.crypto.subtle || !window.fetch || !window.TextDecoder || !window.AbortController) return;
+  /* 공개 전(enabled: false)에는 주소에 ?chat=preview가 있을 때만 버튼이 보인다 */
+  var preview = /[?&]chat=preview(&|$)/.test(location.search);
+  if (config.enabled !== true && !preview) return;
+
+  var endpoint = config.endpoint.replace(/\/+$/, "");
+  var slug = pageSlug(location.pathname);
+  var NARROW = "(max-width: 640px)";
+
+  var messages = [];       // 화면의 대화. 받고 있는 답도 pending: true로 여기에 있다
+  var nodes = [];          // messages와 같은 순서의 답 요소 (질문 자리는 null)
+  var panel = null;        // 창. 버튼을 처음 누를 때 만든다
+  var ui = {};
+  var busy = false;        // 답이 오는 중
+  var controller = null;   // 진행 중인 요청. null로 바꾸면 그 요청에서 늦게 온 조각은 버려진다
+  var pending = null;      // 받고 있는 답의 메시지
+  var frame = 0;
+  var serverOff = false;   // 서버가 질문을 받지 않는 상태
+
+  function lang() { return document.documentElement.classList.contains("lang-en") ? "en" : "ko"; }
+  function t(key) { return label(key, lang()); }
+  function storage() { try { return window.sessionStorage; } catch (e) { return null; } }
+  function narrow() { return !!(window.matchMedia && window.matchMedia(NARROW).matches); }
+
+  function make(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function errorKey(code) {
+    if (code === "rate") return "errRate";
+    if (code === "budget") return "errBudget";
+    if (code === "disabled") return "errDisabled";
+    if (code === "invalid") return "errInvalid";
+    if (code === "refusal") return "errRefusal";
+    return "errServer";
+  }
+
+  function statusText(status) {
+    var key = status.tool === "read_chapter" ? "statusRead" : status.tool === "list_posts" ? "statusList" : "statusSearch";
+    return t(key) + (status.query ? ": " + status.query : "");
+  }
+
+  /* 미리 보기 중에는 다른 글로 가는 출처 링크에도 ?chat=preview를 붙여 버튼이 계속 보이게 한다 */
+  function carry(href) {
+    if (!preview) return href;
+    var at = href.indexOf("#");
+    return at === -1 ? href + "?chat=preview" : href.slice(0, at) + "?chat=preview" + href.slice(at);
+  }
+
+  function samples() {
+    var l = lang();
+    var out = [];
+    if (slug && config.sample_page && typeof config.sample_page[l] === "string" && config.sample_page[l]) out.push(config.sample_page[l]);
+    (Array.isArray(config.samples) ? config.samples : []).forEach(function (s) {
+      if (s && typeof s[l] === "string" && s[l]) out.push(s[l]);
+    });
+    return out;
+  }
+
+  function botNode(index) {
+    var node = {
+      index: index, root: make("div", "chat-msg chat-bot"),
+      status: make("p", "chat-status"), text: make("div", "chat-text"), notes: make("div", "chat-notes"),
+      label: make("p", "chat-sources-label"), sources: make("ol", "chat-sources")
+    };
+    [node.status, node.text, node.notes, node.label, node.sources].forEach(function (part) { node.root.appendChild(part); });
+    return node;
+  }
+
+  /* 답 하나를 그린다. 답의 글만 HTML로 두고(renderAnswer가 먼저 이스케이프한다) 나머지는 글자로 둔다 */
+  function paint(node, m) {
+    var numbers = m.sources.map(function (s) { return s.n; });
+    node.text.innerHTML = BlogChat.renderAnswer(m.content, numbers, "chat-src-" + node.index);
+    node.text.hidden = m.content === "";
+
+    var waiting = m.pending === true && (m.status || m.content === "");
+    node.status.hidden = !waiting;
+    node.status.textContent = m.status ? statusText(m.status) : "…";
+
+    var notes = [];
+    if (m.error) {
+      notes.push(t(errorKey(m.error)));
+    } else if (!m.pending && !m.stopped) {
+      if (m.unverified.length) notes.push(t("unverified"));
+      if (!m.cited) notes.push(t("uncited"));
+    }
+    node.notes.textContent = "";
+    notes.forEach(function (text) { node.notes.appendChild(make("p", "chat-note", text)); });
+    node.notes.hidden = notes.length === 0;
+
+    node.sources.textContent = "";
+    m.sources.forEach(function (s) {
+      var item = make("li");
+      item.id = "chat-src-" + node.index + "-" + s.n;
+      item.value = s.n;
+      var text = s.post + (s.chapter ? ", " + s.chapter : "") + (s.date ? " (" + s.date + ")" : "");
+      var href = sourceHref(s.url);
+      if (href) {
+        var link = make("a", "", text);
+        link.setAttribute("href", carry(href));
+        item.appendChild(link);
+      } else {
+        item.textContent = text;
+      }
+      node.sources.appendChild(item);
+    });
+    node.label.textContent = t("sources");
+    node.label.hidden = node.sources.hidden = m.sources.length === 0;
+  }
+
+  function atEnd() { return ui.log.scrollHeight - ui.log.scrollTop - ui.log.clientHeight < 48; }
+  function toEnd() { ui.log.scrollTop = ui.log.scrollHeight; }
+
+  /* 대화 전체를 messages에서 다시 그린다. 독자가 위로 올려 읽고 있었으면 그 위치를 유지한다 */
+  function redraw() {
+    var stick = atEnd();
+    var top = ui.log.scrollTop;
+    ui.log.textContent = "";
+    nodes = [];
+    if (messages.length === 0) {
+      ui.log.appendChild(make("p", "chat-intro", t("intro")));
+      var box = make("div", "chat-samples");
+      samples().forEach(function (text) {
+        var sample = make("button", "chat-sample", text);
+        sample.type = "button";
+        sample.disabled = serverOff;
+        sample.addEventListener("click", function () { ask(text); });
+        box.appendChild(sample);
+      });
+      if (box.firstChild) ui.log.appendChild(box);
+      return;
+    }
+    messages.forEach(function (m, i) {
+      if (m.role === "user") {
+        nodes.push(null);
+        ui.log.appendChild(make("div", "chat-msg chat-user", m.content));
+      } else {
+        var node = botNode(i);
+        nodes.push(node);
+        paint(node, m);
+        ui.log.appendChild(node.root);
+      }
+    });
+    if (stick) toEnd(); else ui.log.scrollTop = top;
+  }
+
+  /* 스트림의 조각이 잦아도 한 프레임에 한 번만, 받고 있는 답만 다시 그린다 */
+  function schedule() {
+    if (frame) return;
+    frame = requestAnimationFrame(function () {
+      frame = 0;
+      var at = messages.indexOf(pending);
+      if (at === -1 || !nodes[at]) return;
+      var stick = atEnd();
+      paint(nodes[at], pending);
+      if (stick) toEnd();
+    });
+  }
+
+  function setBusy(on) {
+    busy = on;
+    ui.send.textContent = t(on ? "stop" : "send");
+    ui.log.setAttribute("aria-busy", on ? "true" : "false");
+  }
+
+  /* 답 하나가 끝났다 (끝 이벤트, 오류, 독자의 중지). 글이 오기 전에 중지한 답은 남기지 않는다 */
+  function settle(mine, stopped) {
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    controller = null;
+    pending = null;
+    mine.pending = false;
+    mine.status = null;
+    if (stopped) mine.stopped = true;
+    if (mine.content === "" && !mine.error) {
+      var at = messages.indexOf(mine);
+      if (at !== -1) messages.splice(at, 1);
+    }
+    setBusy(false);
+    saveState(storage(), messages);
+    redraw();
+  }
+
+  function ask(raw) {
+    var question = clip(String(raw).trim(), MAX_CHARS);
+    if (question === "" || busy || serverOff) return;
+    messages.push({ role: "user", content: question });
+    var body = JSON.stringify(toRequest(messages, lang(), slug));
+    var mine = { role: "assistant", content: "", sources: [], cited: false, unverified: [], error: null, stopped: false, pending: true, status: null };
+    messages.push(mine);
+    pending = mine;
+    var ctrl = new AbortController();
+    controller = ctrl;
+    setBusy(true);
+    redraw();
+    toEnd();
+
+    var answer = emptyAnswer();
+    function live() { return controller === ctrl; }
+    function show() {
+      mine.content = answer.text; mine.status = answer.status; mine.sources = answer.sources;
+      mine.cited = answer.cited; mine.unverified = answer.unverified; mine.error = answer.error;
+      schedule();
+    }
+    function take(events) {
+      if (!live() || events.length === 0) return;
+      events.forEach(function (event) { answer = applyEvent(answer, event); });
+      show();
+    }
+    function fail(code) { take([{ type: "error", code: code }]); }
+
+    sha256Hex(body).then(function (hash) {
+      return fetch(endpoint + "/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-amz-content-sha256": hash },
+        body: body, signal: ctrl.signal, credentials: "omit"
+      });
+    }).then(function (response) {
+      if (response.status !== 200) {
+        return response.text().then(function (raw) {
+          var code = "server";
+          try {
+            var refused = JSON.parse(raw);
+            if (refused && typeof refused.code === "string") code = refused.code;
+          } catch (e) { /* JSON이 아닌 오류 응답 */ }
+          fail(code);
+        });
+      }
+      if (!response.body || !response.body.getReader) {
+        return response.text().then(function (all) { take(parseSse(all + "\n\n").events); });
+      }
+      var reader = response.body.getReader();
+      var decoder = new TextDecoder("utf-8");
+      var buffer = "";
+      function pump() {
+        return reader.read().then(function (chunk) {
+          /* 한글 한 글자나 이벤트 한 줄이 두 조각에 걸쳐 와도 디코더와 buffer가 이어 붙인다 */
+          buffer += chunk.done ? decoder.decode() : decoder.decode(chunk.value, { stream: true });
+          var parsed = parseSse(buffer);
+          buffer = parsed.rest;
+          take(parsed.events);
+          if (chunk.done) return undefined;
+          if (answer.done || !live()) { reader.cancel().catch(function () {}); return undefined; }
+          return pump();
+        });
+      }
+      return pump();
+    }).catch(function () {
+      /* 네트워크 오류, 읽을 수 없는 응답, 독자의 중지. 아래에서 한 번에 처리한다 */
+    }).then(function () {
+      if (!live()) return;
+      if (!answer.done) fail("server");   // 끝 이벤트 없이 끝난 스트림도 오류다
+      settle(mine, false);
+    });
+  }
+
+  /* 진행 중인 요청을 중단하고 그때까지의 글을 남긴다 */
+  function stop() {
+    if (!controller) return;
+    var ctrl = controller;
+    var mine = pending;
+    controller = null;
+    ctrl.abort();
+    if (mine) settle(mine, true);
+  }
+
+  function newChat() {
+    if (controller) {
+      var ctrl = controller;
+      controller = null;
+      pending = null;
+      ctrl.abort();
+    }
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    messages = [];
+    setBusy(false);
+    saveState(storage(), messages);
+    redraw();
+    focusInput();
+  }
+
+  function submit() {
+    var text = ui.input.value;
+    if (busy || serverOff || text.trim() === "") return;
+    ui.input.value = "";
+    ask(text);
+  }
+
+  function focusInput() { (ui.input.disabled ? ui.close : ui.input).focus(); }
+
+  function applyOff() {
+    ui.off.hidden = !serverOff;
+    ui.input.disabled = serverOff;
+    ui.send.disabled = serverOff;
+    Array.prototype.forEach.call(panel.querySelectorAll(".chat-sample"), function (sample) { sample.disabled = serverOff; });
+    if (serverOff && !panel.hidden && !panel.contains(document.activeElement)) ui.close.focus();
+  }
+
+  /* 창을 처음 열 때 한 번, 서버가 질문을 받는지 확인한다 */
+  function checkHealth() {
+    fetch(endpoint + "/health", { credentials: "omit" }).then(function (response) {
+      return response.ok ? response.json() : null;
+    }).then(function (state) {
+      if (!state || state.enabled !== false) return;
+      serverOff = true;
+      applyOff();
+    }).catch(function () { /* 상태를 알 수 없으면 그대로 둔다. 질문을 보낼 때의 오류 처리가 알린다 */ });
+  }
+
+  function relabel() {
+    fab.setAttribute("aria-label", t("title"));
+    fab.title = t("title");
+    if (!panel) return;
+    panel.setAttribute("aria-label", t("title"));
+    ui.title.textContent = t("title");
+    ui.fresh.textContent = t("newChat");
+    ui.close.textContent = t("close");
+    ui.input.placeholder = t("placeholder");
+    ui.input.setAttribute("aria-label", t("placeholder"));
+    ui.send.textContent = t(busy ? "stop" : "send");
+    ui.off.textContent = t("errDisabled");
+    ui.noticeAi.textContent = t("noticeAi");
+    ui.noticeRecord.textContent = t("noticeRecord");
+  }
+
+  /* 화면 키보드가 창의 아래쪽을 가리는 브라우저에서 창을 키보드 위로 올린다 */
+  function fitKeyboard() {
+    if (!panel || panel.hidden || !window.visualViewport) return;
+    var view = window.visualViewport;
+    var covered = Math.max(0, window.innerHeight - view.height - view.offsetTop);
+    if (narrow() && covered > 0) {
+      panel.style.bottom = covered + "px";
+      panel.style.maxHeight = Math.max(160, view.height - 8) + "px";
+    } else {
+      panel.style.bottom = "";
+      panel.style.maxHeight = "";
+    }
+  }
+
+  function focusable() {
+    return Array.prototype.filter.call(panel.querySelectorAll("button, textarea, a[href]"), function (node) {
+      return !node.disabled && node.getClientRects().length > 0;
+    });
+  }
+
+  function onPanelKey(event) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closePanel();
+    } else if (event.key === "Tab") {
+      /* 창이 열려 있는 동안 Tab은 창 안의 요소를 돈다 */
+      var items = focusable();
+      if (items.length === 0) return;
+      var first = items[0];
+      var last = items[items.length - 1];
+      if (event.shiftKey && (document.activeElement === first || !panel.contains(document.activeElement))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+  }
+
+  function onLogClick(event) {
+    var link = event.target && event.target.closest ? event.target.closest("a") : null;
+    if (!link || !ui.log.contains(link)) return;
+    var href = link.getAttribute("href") || "";
+    if (href.indexOf("#chat-src-") === 0) {
+      /* 답의 출처 번호: 페이지의 주소를 바꾸지 않고 그 답의 출처 항목으로 간다 */
+      event.preventDefault();
+      var item = document.getElementById(href.slice(1));
+      if (!item) return;
+      item.scrollIntoView({ block: "nearest" });
+      var target = item.querySelector("a");
+      if (target) target.focus();
+      return;
+    }
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    var at = href.indexOf("#");
+    var path = (at === -1 ? href : href.slice(0, at)).replace(/\?.*$/, "");
+    if (at === -1 || path !== location.pathname) return;
+    /* 지금 보고 있는 글의 챕터: 페이지를 다시 읽지 않고 해시만 바꾼다 (리포트 레이아웃의 스크립트가 스크롤한다) */
+    event.preventDefault();
+    var hash = href.slice(at);
+    if (location.hash === hash) window.dispatchEvent(new HashChangeEvent("hashchange"));
+    else location.hash = hash;
+    if (narrow()) closePanel();
+  }
+
+  function build() {
+    panel = make("section", "chat-panel");
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "false");
+    panel.hidden = true;
+
+    var head = make("div", "chat-head");
+    ui.title = make("h2", "chat-title");
+    ui.fresh = make("button", "chat-new");
+    ui.fresh.type = "button";
+    ui.close = make("button", "chat-close");
+    ui.close.type = "button";
+    [ui.title, ui.fresh, ui.close].forEach(function (part) { head.appendChild(part); });
+
+    ui.log = make("div", "chat-log");
+    ui.log.setAttribute("aria-live", "polite");
+    ui.log.setAttribute("aria-busy", "false");
+
+    ui.off = make("p", "chat-note chat-off");
+    ui.off.hidden = true;
+
+    ui.form = make("form", "chat-form");
+    ui.input = make("textarea", "chat-input");
+    ui.input.rows = 2;
+    ui.input.setAttribute("maxlength", String(MAX_CHARS));
+    ui.send = make("button", "chat-send");
+    ui.send.type = "button";
+    ui.form.appendChild(ui.input);
+    ui.form.appendChild(ui.send);
+
+    var foot = make("div", "chat-foot");
+    ui.noticeAi = make("p");
+    ui.noticeRecord = make("p");
+    foot.appendChild(ui.noticeAi);
+    foot.appendChild(ui.noticeRecord);
+
+    [head, ui.log, ui.off, ui.form, foot].forEach(function (part) { panel.appendChild(part); });
+    document.body.appendChild(panel);
+    relabel();
+
+    ui.close.addEventListener("click", closePanel);
+    ui.fresh.addEventListener("click", newChat);
+    ui.form.addEventListener("submit", function (event) { event.preventDefault(); });
+    ui.send.addEventListener("click", function () { if (busy) stop(); else submit(); });
+    ui.input.addEventListener("keydown", function (event) {
+      /* Enter는 보내기, Shift+Enter는 줄바꿈. 한글을 조합하는 중의 Enter는 글자를 확정할 뿐이다 */
+      if (event.key !== "Enter" || event.shiftKey) return;
+      if (event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      submit();
+    });
+    panel.addEventListener("keydown", onPanelKey);
+    ui.log.addEventListener("click", onLogClick);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", fitKeyboard);
+      window.visualViewport.addEventListener("scroll", fitKeyboard);
+    }
+  }
+
+  function openPanel() {
+    var first = !panel;
+    if (first) {
+      build();
+      messages = loadState(storage());
+    }
+    panel.hidden = false;
+    fab.setAttribute("aria-expanded", "true");
+    document.body.classList.add("chat-open");
+    if (first) {
+      redraw();
+      checkHealth();
+    }
+    toEnd();
+    fitKeyboard();
+    focusInput();
+  }
+
+  function closePanel() {
+    if (!panel || panel.hidden) return;
+    stop();
+    panel.hidden = true;
+    fab.setAttribute("aria-expanded", "false");
+    document.body.classList.remove("chat-open");
+    fab.focus();
+  }
+
+  /* 버튼의 그림: 말풍선 선 그림 하나 */
+  function bubble() {
+    var NS = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(NS, "svg");
+    [["viewBox", "0 0 24 24"], ["width", "22"], ["height", "22"], ["fill", "none"], ["stroke", "currentColor"],
+      ["stroke-width", "1.8"], ["stroke-linecap", "round"], ["stroke-linejoin", "round"], ["aria-hidden", "true"]]
+      .forEach(function (pair) { svg.setAttribute(pair[0], pair[1]); });
+    var path = document.createElementNS(NS, "path");
+    path.setAttribute("d", "M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-8l-5 4v-4H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z");
+    svg.appendChild(path);
+    return svg;
+  }
+
+  var fab = make("button", "chat-fab");
+  fab.type = "button";
+  fab.setAttribute("aria-haspopup", "dialog");
+  fab.setAttribute("aria-expanded", "false");
+  fab.appendChild(bubble());
+  relabel();
+  fab.addEventListener("click", function () { if (panel && !panel.hidden) closePanel(); else openPanel(); });
+  fab.addEventListener("keydown", function (event) { if (event.key === "Escape") closePanel(); });
+  document.body.appendChild(fab);
+
+  document.addEventListener("langchange", function () {
+    relabel();
+    if (panel) redraw();
+  });
 })();
 /* chat:end */

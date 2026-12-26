@@ -44,3 +44,27 @@ if command -v node >/dev/null 2>&1; then
 else
     skip "chat window checks" "node is not installed"
 fi
+
+# --- Window behaviour ---
+MAIN_JS=$(cat assets/js/main.js)
+assert_contains "chat block markers" "$MAIN_JS" "/\* chat:begin \*/"
+assert_contains "chat block end marker" "$MAIN_JS" "/\* chat:end \*/"
+assert_contains "the preview switch" "$MAIN_JS" "chat=preview"
+assert_contains "the body hash header" "$MAIN_JS" "x-amz-content-sha256"
+assert_contains "requests carry no cookie" "$MAIN_JS" 'credentials: "omit"'
+assert_contains "the stream is decoded across chunks" "$MAIN_JS" "stream: true"
+assert_contains "composition input does not send" "$MAIN_JS" "isComposing"
+CHAT_BLOCK=$(sed -n '/\/\* chat:begin \*\//,/\/\* chat:end \*\//p' assets/js/main.js)
+# The answer text is the only thing written as HTML, and only through renderAnswer, which escapes it first.
+INNER_COUNT=$(printf '%s' "$CHAT_BLOCK" | grep -c 'innerHTML\|outerHTML\|insertAdjacentHTML\|document\.write' || true)
+RENDER_COUNT=$(printf '%s' "$CHAT_BLOCK" | grep -c 'innerHTML = BlogChat.renderAnswer\|innerHTML = ""' || true)
+assert_eq "innerHTML is used only for rendered answers" "$INNER_COUNT" "$RENDER_COUNT"
+[ "$RENDER_COUNT" -ge 1 ] && pass "the answer is drawn through renderAnswer" || fail "the answer is drawn through renderAnswer" "no innerHTML = BlogChat.renderAnswer line"
+if printf '%s' "$CHAT_BLOCK" | grep -qE 'localStorage|document\.cookie|eval\(|new Function'; then
+    fail "the chat block keeps nothing beyond the tab" "localStorage, a cookie or eval was found"
+else
+    pass "the chat block keeps nothing beyond the tab"
+fi
+# Nothing is sent before the reader presses the button: every fetch sits inside a function that the panel calls.
+FETCH_TOP=$(printf '%s' "$CHAT_BLOCK" | grep -nE '^  (var [a-zA-Z]+ = )?fetch\(' || true)
+[ -z "$FETCH_TOP" ] && pass "no request at the top level of the chat block" || fail "no request at the top level of the chat block" "$FETCH_TOP"
