@@ -369,11 +369,16 @@
     return out;
   }
 
-  /* 서버에 보낼 요청. 오류로 끝난 답과 빈 답은 빼고, 최근 8개에서 본문이 14,000바이트 이하가 될 때까지 앞에서부터 뺀다 */
+  /* 서버에 보낼 요청. 오류로 끝난 답과 빈 답은 빼고, 최근 8개에서 본문이 14,000바이트 이하가 될 때까지 앞에서부터 뺀다.
+     모델이 거절한 답은 그 질문도 함께 뺀다. 거절된 질문이 대화에 남으면 뒤의 질문도 거절될 수 있다 */
   function toRequest(messages, lang, page) {
     var kept = [];
     (Array.isArray(messages) ? messages : []).forEach(function (m) {
       if (!m || typeof m.content !== "string") return;
+      if (m.role === "assistant" && m.error === "refusal") {
+        if (kept.length && kept[kept.length - 1].role === "user") kept.pop();
+        return;
+      }
       var content = clip(m.content.trim(), MAX_CHARS);
       if (content === "") return;
       if (m.role === "user") {
@@ -577,7 +582,8 @@
 
   var endpoint = config.endpoint.replace(/\/+$/, "");
   var slug = pageSlug(location.pathname);
-  var NARROW = "(max-width: 640px)";
+  /* 창이 화면 아래에 붙는 조건: 좁은 화면과 낮은 화면(가로로 돌린 전화기). main.css의 조건과 같다 */
+  var NARROW = "(max-width: 640px), (max-height: 480px)";
 
   var messages = [];       // 화면의 대화. 받고 있는 답도 pending: true로 여기에 있다
   var nodes = [];          // messages와 같은 순서의 답 요소 (질문 자리는 null)
@@ -712,8 +718,17 @@
   function atEnd() { return ui.log.scrollHeight - ui.log.scrollTop - ui.log.clientHeight < 48; }
   function toEnd() { ui.log.scrollTop = ui.log.scrollHeight; }
 
+  /* 다시 그리면 대화 영역 안의 요소가 사라진다. 그 안에 있던 포커스를 창 안에 유지한다.
+     포커스가 창 밖으로 나가면 Escape와 Tab이 창에 오지 않는다 */
+  function keepFocus() {
+    if (!panel || panel.hidden || panel.contains(document.activeElement)) return;
+    /* 좁은 화면에서 입력란에 포커스를 두면 화면 키보드가 답을 가린다 */
+    if (narrow() && !ui.send.disabled) ui.send.focus(); else focusInput();
+  }
+
   /* 대화 전체를 messages에서 다시 그린다. 독자가 위로 올려 읽고 있었으면 그 위치를 유지한다 */
   function redraw() {
+    var held = ui.log.contains(document.activeElement);
     var stick = atEnd();
     var top = ui.log.scrollTop;
     ui.log.textContent = "";
@@ -729,6 +744,7 @@
         box.appendChild(sample);
       });
       if (box.firstChild) ui.log.appendChild(box);
+      if (held) keepFocus();
       return;
     }
     messages.forEach(function (m, i) {
@@ -743,6 +759,7 @@
       }
     });
     if (stick) toEnd(); else ui.log.scrollTop = top;
+    if (held) keepFocus();
   }
 
   /* 스트림의 조각이 잦아도 한 프레임에 한 번만, 받고 있는 답만 다시 그린다 */
@@ -889,11 +906,14 @@
   function focusInput() { (ui.input.disabled ? ui.close : ui.input).focus(); }
 
   function applyOff() {
+    /* 비활성으로 바뀌는 요소에 포커스가 있으면 브라우저가 포커스를 페이지로 돌려보낸다. 닫기 버튼으로 옮긴다 */
+    var active = document.activeElement;
+    var losing = serverOff && !!active && (active === ui.input || active === ui.send || (!!active.classList && active.classList.contains("chat-sample")));
     ui.off.hidden = !serverOff;
     ui.input.disabled = serverOff;
     ui.send.disabled = serverOff;
     Array.prototype.forEach.call(panel.querySelectorAll(".chat-sample"), function (sample) { sample.disabled = serverOff; });
-    if (serverOff && !panel.hidden && !panel.contains(document.activeElement)) ui.close.focus();
+    if (serverOff && !panel.hidden && (losing || !panel.contains(document.activeElement))) ui.close.focus();
   }
 
   /* 창을 처음 열 때 한 번, 서버가 질문을 받는지 확인한다 */

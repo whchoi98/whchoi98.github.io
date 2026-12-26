@@ -114,6 +114,30 @@ await check("toRequest drops failed answers and omits a null page", (expect) => 
   expect(!JSON.stringify(request).includes("error"), "the error field was sent");
 });
 
+await check("toRequest does not send a refused question again", (expect) => {
+  const refusedEmpty = [
+    { role: "user", content: "q1" }, { role: "assistant", content: "a1", sources: [], error: null },
+    { role: "user", content: "거절된 질문" }, { role: "assistant", content: "", sources: [], error: "refusal" },
+    { role: "user", content: "q3" },
+  ];
+  const sent = chat.toRequest(refusedEmpty, "ko", null).messages;
+  expect(same(sent.map((m) => m.content), ["q1", "a1", "q3"]), `after a refusal without text: ${JSON.stringify(sent.map((m) => m.content))}`);
+  const refusedWithText = [
+    { role: "user", content: "거절된 질문" }, { role: "assistant", content: "오다가 끊긴 글", sources: [], error: "refusal" },
+    { role: "user", content: "q2" },
+  ];
+  expect(same(chat.toRequest(refusedWithText, "ko", null).messages, [{ role: "user", content: "q2" }]), "a refusal that came after some text keeps its question");
+  // A question whose answer failed on the server side or was stopped stays: it is context for the next one.
+  const failed = [{ role: "user", content: "q1" }, { role: "assistant", content: "", sources: [], error: "server" }, { role: "user", content: "q2" }];
+  expect(same(chat.toRequest(failed, "ko", null).messages.map((m) => m.content), ["q1", "q2"]), "the question of a server error was dropped");
+  // Two questions in a row (the answer to the first was stopped before any text): only the refused one goes.
+  const twoQuestions = [
+    { role: "user", content: "qA" }, { role: "user", content: "거절된 질문" },
+    { role: "assistant", content: "", sources: [], error: "refusal" }, { role: "user", content: "qC" },
+  ];
+  expect(same(chat.toRequest(twoQuestions, "ko", null).messages.map((m) => m.content), ["qA", "qC"]), "more than the refused question was dropped");
+});
+
 await check("parseSse returns complete events and the rest", (expect) => {
   const out = chat.parseSse('data: {"type":"text","text":"a"}\n\ndata: {"type":"te');
   expect(out.events.length === 1 && out.events[0].type === "text" && out.events[0].text === "a", `events are ${JSON.stringify(out.events)}`);
@@ -310,6 +334,46 @@ await check("saveState keeps the newest forty", (expect) => {
   expect(loaded[0].sources.length === 1 && loaded[0].sources[0].url === item(1).url, "the sources of an answer are not kept");
   chat.saveState(storage, []);
   expect(same(chat.loadState(storage), []), "an empty conversation is not stored as empty");
+});
+
+// ---------- a style that can be checked without a page ----------
+
+/** WCAG contrast ratio of two #rrggbb colors. */
+function contrast(a, b) {
+  const luminance = (hex) => {
+    const [r, g, bl] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+await check("the notices under the input are readable in both themes", (expect) => {
+  // The two notices (an AI wrote the answer; questions are recorded) are the smallest text of the window.
+  const css = readFileSync(new URL("../../assets/css/main.css", import.meta.url), "utf8");
+  /** The declarations of the first rule that starts a line with `selector {`. */
+  const rule = (selector) => {
+    const at = css.indexOf(`\n${selector} {`);
+    return at === -1 ? "" : css.slice(at, css.indexOf("}", at));
+  };
+  const variableOf = (declarations, property) => {
+    const m = new RegExp(`[{;\\s]${property}:\\s*var\\((--t-[a-z0-9-]+)\\)`).exec(declarations);
+    return m ? m[1] : null;
+  };
+  const text = variableOf(rule(".chat-foot"), "color");
+  const surface = variableOf(rule(".chat-panel"), "background");
+  expect(text !== null && surface !== null, `.chat-foot color: ${text}, .chat-panel background: ${surface}`);
+  if (text === null || surface === null) return;
+  for (const [theme, selector] of [["light", ":root"], ["dark", "html.dark"]]) {
+    const colors = rule(selector);
+    const value = (name) => { const m = new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6})\\b`).exec(colors); return m ? m[1] : null; };
+    const fg = value(text);
+    const bg = value(surface);
+    expect(fg !== null && bg !== null, `${theme}: ${text} or ${surface} is not a #rrggbb value`);
+    if (fg === null || bg === null) continue;
+    const ratio = contrast(fg, bg);
+    expect(ratio >= 4.5, `${theme}: ${text} on ${surface} is ${ratio.toFixed(2)}:1, under 4.5:1`);
+  }
 });
 
 process.stdout.write(lines.join("\n") + "\n");

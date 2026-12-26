@@ -45,6 +45,27 @@ else
     skip "chat window checks" "node is not installed"
 fi
 
+# --- Button, window, focus and requests ---
+# The second half of the chat block runs against a stand-in for the page that records every way of sending
+# a request: nothing is added while the chat is off, nothing is sent before the button is pressed, only a
+# source of this blog becomes a link, closing stops the answer, and focus stays in the window.
+if command -v node >/dev/null 2>&1; then
+    CHAT_DOM_STATUS=0
+    CHAT_DOM_CHECKS=$(node tests/structure/chat_widget_dom_checks.mjs 2>&1) || CHAT_DOM_STATUS=$?
+    assert_eq "chat_widget_dom_checks.mjs ran to the end" "0" "$CHAT_DOM_STATUS"
+    [ -n "$CHAT_DOM_CHECKS" ] || fail "chat_widget_dom_checks.mjs produced results" "no output"
+    while IFS='|' read -r status desc reason; do
+        case "$status" in
+            PASS) pass "chat window page: $desc" ;;
+            FAIL) fail "chat window page: $desc" "$reason" ;;
+            "") ;;
+            *) fail "chat window page: unexpected output" "$status $desc $reason" ;;
+        esac
+    done <<< "$CHAT_DOM_CHECKS"
+else
+    skip "chat window page checks" "node is not installed"
+fi
+
 # --- Window behaviour ---
 MAIN_JS=$(cat assets/js/main.js)
 assert_contains "chat block markers" "$MAIN_JS" "/\* chat:begin \*/"
@@ -101,3 +122,8 @@ grep -qF '.article pre, .chat-text pre {' assets/css/main.css \
 assert_contains "the page says the chat button is there" "$CHAT_BLOCK" 'classList.add("chat-ready")'
 assert_contains "the footer leaves room for the chat button" "$CHAT_CSS" 'body.chat-ready .footer-row { padding-right: 84px; }'
 assert_contains "on a narrow screen the footer leaves room below" "$CHAT_CSS" 'body.chat-ready .footer-row { padding-right: 18px; padding-bottom: 76px; }'
+# A phone held sideways is wide but low. It gets the same sheet as a narrow screen and the sheet takes the
+# whole height; the script uses the same condition (the screen keyboard, where focus goes).
+assert_contains "a low screen gets the sheet layout" "$CHAT_CSS" '@media (max-width: 640px), (max-height: 480px) {'
+assert_contains "on a low screen the sheet takes the whole height" "$CHAT_CSS" '@media (max-height: 480px) {'
+assert_contains "the script knows a low screen" "$CHAT_BLOCK" 'var NARROW = "(max-width: 640px), (max-height: 480px)";'
