@@ -97,6 +97,40 @@ layout: default
     frame.style.height = (Math.ceil(d.body.getBoundingClientRect().height) + 6) + "px";
   }
 
+  /* 글 주소의 #sN은 N번 챕터를 가리킨다 (블로그 챗의 출처 링크가 쓴다). 화면 언어의 챕터를 찾고
+     그 언어에 없으면 다른 언어의 챕터를 찾는다. #s0은 리포트의 맨 위다. 다른 형식의 해시는 건드리지 않는다. */
+  function chapterTarget(hash) {
+    var m = /^#s(\d+)$/.exec(hash || "");
+    if (!m) return null;
+    if (Number(m[1]) === 0) return frame;
+    var d = inner();
+    if (!d) return null;
+    var en = document.documentElement.classList.contains("lang-en");
+    return d.getElementById((en ? "en" : "ko") + "-s" + m[1]) ||
+           d.getElementById((en ? "ko" : "en") + "-s" + m[1]);
+  }
+
+  function scrollToChapter(smooth) {
+    var el = chapterTarget(location.hash);
+    if (!el) return;
+    /* 문서 내 앵커와 같은 계산식. 숨겨진 언어의 챕터는 위치가 0이라 리포트의 맨 위로 간다. */
+    var inside = el === frame ? 0 : el.getBoundingClientRect().top;
+    var top = inside + frame.getBoundingClientRect().top + window.scrollY - 16;
+    window.scrollTo({ top: Math.max(0, top), behavior: smooth ? "smooth" : "auto" });
+  }
+
+  /* 처음 열 때는 글꼴과 그림이 늦게 로드되면서 챕터의 위치가 달라진다. 3초 동안은 높이가 바뀔 때마다
+     다시 맞추고, 독자가 그 사이에 직접 스크롤하면 그만둔다. */
+  var settleUntil = 0;
+  var readerMoved = false;
+  function noteReaderMove() { readerMoved = true; }
+  function watchReaderMove(target) {
+    ["wheel", "touchstart", "keydown"].forEach(function (type) {
+      target.addEventListener(type, noteReaderMove, { passive: true });
+    });
+  }
+  watchReaderMove(window);
+
   var lastDoc = null;
   function ready() {
     var d = inner();
@@ -133,7 +167,14 @@ layout: default
     syncTheme();
     syncLang();
     resize();
-    if (window.ResizeObserver) new ResizeObserver(resize).observe(d.body);
+    /* 리포트 위에서의 휠과 터치는 iframe 문서로 전달되므로 안쪽 문서에서도 확인한다. */
+    watchReaderMove(d);
+    settleUntil = Date.now() + 3000;
+    scrollToChapter(false);
+    if (window.ResizeObserver) new ResizeObserver(function () {
+      resize();
+      if (!readerMoved && Date.now() < settleUntil) scrollToChapter(false);
+    }).observe(d.body);
     else setInterval(resize, 1200);
   }
 
@@ -144,6 +185,12 @@ layout: default
 
   new MutationObserver(function () { syncTheme(); syncLang(); resize(); })
     .observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+
+  /* 열려 있는 글에서 주소의 #sN만 바뀐 경우 (같은 글의 출처를 누른 경우). */
+  window.addEventListener("hashchange", function () {
+    var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    scrollToChapter(!reduce);
+  });
 
   var printBtn = document.getElementById("report-print");
   if (printBtn) printBtn.addEventListener("click", function () {
