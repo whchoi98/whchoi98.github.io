@@ -1,0 +1,1064 @@
+<!doctype html>
+<html lang="ko" data-lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spot GPU에서 실행한 Chronos-3 Base의 EC2 가격 예측 정확도와 비용</title>
+<meta name="description" content="오픈웨이트(OpenWeight) 시계열 모델 Chronos-3 Base를 추가 학습 없이 EC2 Spot 가격에 적용하고 실제 가격과 비교했습니다. 가격이 그대로라고 본 예측보다는 크게, 단순한 추세식보다는 조금 정확했으므로 추세식부터 비교하는 것을 권고합니다. 매시간 Spot GPU 노드를 만들고 지우는 구조와 실행 기록으로 확인한 비용, 활용하기 좋은 산업도 정리했습니다.">
+<link rel="canonical" href="https://whchoi98.github.io/docs/techblog/aiml/amazon-chronos-3-base-ec2-spot-price-forecast/">
+<script>
+/* 첫 화면을 그리기 전에 언어와 테마를 정한다. 블로그의 report 레이아웃이 같은 키를 미리 써 둔다. */
+(function(){
+  var r=document.documentElement, q=null, l=null, t=null;
+  try{q=new URLSearchParams(location.search).get('lang')}catch(e){}
+  try{l=localStorage.getItem('techblogs-lang');t=localStorage.getItem('techblogs-theme')}catch(e){}
+  var lang=(q==='en'||q==='ko')?q:(l==='en'?'en':'ko');
+  r.setAttribute('data-lang',lang); r.setAttribute('lang',lang);
+  if(t==='dark'||t==='light')r.setAttribute('data-theme',t);
+})();
+</script>
+<style>
+/* 글꼴: 설치된 나눔스퀘어와 D2Coding을 먼저 쓰고, 없으면 블로그의 /assets/fonts/ 파일을 받는다. */
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acR"),local("NanumSquareOTF_ac Regular"),local("NanumSquare_acR"),url("/assets/fonts/NanumSquare_acR.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"NanumSquareOTF_ac";src:local("NanumSquareOTF_acB"),local("NanumSquareOTF_ac Bold"),local("NanumSquare_acB"),url("/assets/fonts/NanumSquare_acB.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"D2Coding";src:local("D2Coding"),url("/assets/fonts/D2Coding.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 디자인: 한 컬럼. .wrap은 좌우 여백을 포함해 최대 1440px이고 가운데에 놓인다. 본문, 그림, 표가 모두 같은 폭을 쓴다. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#5a6774; --line:#d9e0e7; --soft:#eaf0f7; --code:#eef2f6;
+  --accent:#1d5bb8;
+  --good:#1b7a4a; --warn:#946000; --bad:#bf3a30;
+  --f-display:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-body:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-data:"NanumSquareOTF_ac","NanumSquare_ac","NanumSquare","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --f-mono:"D2Coding","SFMono-Regular",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+    --accent:#86abff;
+    --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1319; --surface:#151c24; --ink:#e4e9ef; --muted:#98a4b0; --line:#2a3541; --soft:#1b2631; --code:#1d2732;
+  --accent:#86abff;
+  --good:#5cc790; --warn:#e2aa48; --bad:#f17d73;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;word-break:keep-all;overflow-wrap:break-word}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+.num,.mono{font-family:var(--f-data);font-variant-numeric:tabular-nums}
+
+.wrap{width:100%;max-width:1440px;margin:0 auto;padding-left:max(clamp(16px,4vw,64px),env(safe-area-inset-left,0px));padding-right:max(clamp(16px,4vw,64px),env(safe-area-inset-right,0px));padding-block:24px 72px;display:grid;grid-template-columns:minmax(0,1fr);gap:56px}
+.wrap>*{min-width:0}
+
+/* 상단 막대: 목록 링크와 언어, 테마 전환. 블로그에 임베드되면 레이아웃이 .theme-bar를 숨긴다. */
+nav.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav.top .home{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.tog{display:flex;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--surface)}
+.seg button{font:inherit;font-size:12.5px;padding:3px 10px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+
+/* 머리 */
+.masthead{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.meta-top{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:var(--muted);letter-spacing:.04em}
+.meta-top span{white-space:nowrap}
+.meta-top .wide,.meta-top .wide span{white-space:normal}
+/* 고지: 게시일 줄 아래에 한 줄을 통째로 쓴다. 옮겨 싣는 글에는 없다 */
+.meta-top .notice{flex-basis:100%}
+h1{font-family:var(--f-display);font-weight:700;font-size:clamp(30px,5vw,44px);line-height:1.2;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1.one{white-space:nowrap}
+.thesis{font-size:17px;line-height:1.75;margin:0}
+.tags{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted)}
+
+/* 핵심 요점: 상자 없이 목록으로 */
+.facts{margin:0;padding-left:20px;display:grid;gap:4px;font-size:14.5px;line-height:1.6;color:var(--ink)}
+.facts li::marker{color:var(--muted)}
+.facts b{font-weight:700;color:var(--ink)}
+
+/* 절 */
+.col{display:grid;gap:56px;min-width:0}
+.sec{display:grid;gap:20px;min-width:0}
+.sec-head{display:grid;gap:6px;padding-top:20px;border-top:2px solid var(--ink)}
+h2{font-family:var(--f-display);font-weight:700;font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+.lede{margin:4px 0 0;font-size:17px;line-height:1.6;color:var(--ink)}
+
+/* 본문: 그림과 표도 같은 폭 */
+.prose{min-width:0}
+.prose>*{margin:0}
+.prose>*+*{margin-top:14px}
+.prose h3{font-size:17px;font-weight:700;margin-top:30px;letter-spacing:-.005em}
+.prose h3+*{margin-top:10px}
+.prose ul,.prose ol{padding-left:22px}
+.prose li+li{margin-top:6px}
+.prose blockquote{background:var(--soft);border-radius:10px;padding:14px 18px}
+.prose blockquote p{margin:0}
+.prose blockquote p+p{margin-top:6px}
+.prose>figure.fig,.prose>.scroll,.prose>pre,.prose>.snippet{margin-top:20px}
+.prose>figure.fig+*,.prose>.scroll+*,.prose>pre+*,.prose>.snippet+*{margin-top:20px}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:13px;overflow-wrap:normal}
+/* 코드 스니펫: 맥 터미널 창 모양의 상자. 제목 줄에 창 버튼 셋, 언어 이름, 복사 버튼이 있고 두 테마에서 같은 어두운 창이다 */
+.snippet{border:1px solid #404754;border-radius:10px;background:#181d25;color:#edf1f7;overflow:hidden;min-width:0;color-scheme:dark}
+.snippet-bar{display:flex;align-items:center;gap:12px;min-height:40px;padding:6px 10px 6px 14px;background:linear-gradient(#343b46,#292f39);border-bottom:1px solid #141922}
+.snippet-bar::before{content:"";flex:0 0 auto;width:11px;height:11px;margin-right:36px;border-radius:50%;background:#ff5f57;box-shadow:18px 0 0 #febc2e,36px 0 0 #28c840}
+.snippet-bar .lang{flex:1 1 auto;min-width:0;font-family:var(--f-mono);font-size:12px;color:#aab7c8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.snippet pre{margin:0;border:0;border-radius:0;background:transparent;color:inherit}
+button.copy{flex:0 0 auto;font:inherit;font-size:12px;line-height:1.4;padding:3px 10px;border:1px solid #8d99a8;border-radius:6px;background:transparent;color:#e5e9ef;cursor:pointer}
+button.copy:hover{background:#414d5c;border-color:#e5e9ef}
+button.copy:focus-visible{outline:2px solid #e5e9ef;outline-offset:2px}
+button.copy .ok{display:none}
+button.copy.done .ok{display:inline}
+button.copy.done .i{display:none}
+button.copy.done{border-color:#7fd6a1;color:#7fd6a1}
+/* 접는 상자: 명령, 로그, 전체 결과처럼 따라 하거나 검증하려는 독자가 펼쳐 보는 내용 */
+details.more{border:1px solid var(--line);border-radius:10px;background:var(--surface);min-width:0}
+details.more>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;font-size:13.5px;font-weight:700;color:var(--ink);cursor:pointer;list-style:none;border-radius:10px}
+details.more>summary::-webkit-details-marker{display:none}
+details.more>summary::before{content:"";flex:none;width:6px;height:6px;margin-left:2px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s}
+details.more[open]>summary::before{transform:rotate(45deg)}
+details.more>summary::after{content:"펼치기";margin-left:auto;font-size:12px;font-weight:400;color:var(--muted);white-space:nowrap}
+details.more[open]>summary::after{content:"접기"}
+html[data-lang="en"] details.more>summary::after{content:"Show"}
+html[data-lang="en"] details.more[open]>summary::after{content:"Hide"}
+details.more>summary:hover{color:var(--accent)}
+details.more[open]>summary{background:var(--soft);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.more-body{padding:16px 16px 18px}
+.more-body>:first-child{margin-top:0}
+.prose>details.more{margin-top:20px}
+.prose>details.more+*{margin-top:20px}
+.prose>details.more+details.more{margin-top:8px}
+sup.cite{font-size:.68em;line-height:0;margin-left:1px}
+sup.cite a{font-weight:700}
+
+/* 표 */
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.55}
+th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{font-size:12px;font-weight:600;color:var(--muted);background:var(--soft);white-space:nowrap}
+td.nowrap,.nowrap{white-space:nowrap}
+.cap{margin:0;font-size:13px;color:var(--muted)}
+.cap b{color:var(--ink);font-weight:700}
+.prose>.scroll+.cap{margin-top:10px}
+
+/* 그림: 본문과 같은 폭의 패널 안에 둔다. 다이어그램은 흰 바탕으로 그리므로 다크 테마에서도 캔버스는 흰색이다. */
+figure.fig{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 20px 14px;min-width:0}
+figure.fig .canvas{background:#ffffff;border-radius:6px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+figure.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
+figure.fig .canvas.wide img{width:100%;max-width:1280px}
+figure.fig figcaption{font-size:13px;color:var(--muted);margin-top:10px}
+figure.fig figcaption b{color:var(--ink);font-weight:700}
+
+/* 참고 자료 표 */
+.src-t td.t{min-width:240px}
+.src-t .meta{font-size:12.5px;color:var(--muted)}
+.pill{font-weight:700;white-space:nowrap}
+.pill.good{color:var(--good)}
+.pill.warn{color:var(--warn)}
+.pill.bad{color:var(--bad)}
+.pill.info{color:var(--muted)}
+
+/* 끝: 글쓴이와 고지 */
+.foot{font-size:13px;color:var(--muted);display:grid;gap:10px;border-top:1px solid var(--line);padding-top:20px}
+.foot h2{font-size:18px;color:var(--ink)}
+.foot p{margin:0;line-height:1.75}
+.foot ul{margin:0;padding-left:20px;line-height:1.75}
+.foot b{color:var(--ink);font-weight:600}
+.colophon{margin:-32px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* 이동 메뉴: 머리 아래에 두고, 문서만 열었을 때는 스크롤해도 화면 위쪽에 붙어 있다 */
+nav.toc{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:6px;margin:-28px 0 -28px;padding:10px 0;overflow-x:auto;white-space:nowrap;background:var(--bg);border-bottom:1px solid var(--line);scrollbar-width:thin}
+nav.toc .toc-label{flex:none;margin-right:4px;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+nav.toc a{flex:none;font-size:12.5px;line-height:1.4;color:var(--ink);text-decoration:none;padding:4px 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+nav.toc a:hover{border-color:var(--accent);color:var(--accent)}
+nav.toc a.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.sec{scroll-margin-top:68px}
+
+html[data-lang="ko"] .l-en{display:none!important}
+html[data-lang="en"] .l-ko{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding-block:20px 56px;gap:44px}
+  h2{font-size:22px}
+  .thesis{font-size:16px}
+  figure.fig{padding:12px 12px 10px}
+  figure.fig .canvas.wide img{width:760px;max-width:none}
+  figure.fig .canvas.wide+figcaption::after{content:" (가로로 밀어서 보기)"}
+  html[data-lang="en"] figure.fig .canvas.wide+figcaption::after{content:" (scroll sideways)"}
+}
+@media print{
+  nav.top,nav.toc,button.copy,details.more>summary::after{display:none}
+  .wrap{max-width:none;padding:0;gap:36px}
+  .sec,figure.fig,.scroll,.snippet{break-inside:avoid-page}
+  .snippet{background:#ffffff;color:#15202b;border-color:#d9e0e7}
+  .snippet-bar{background:none;border-bottom-color:#d9e0e7}
+  .snippet-bar::before{display:none}
+  .snippet-bar .lang{color:#5a6774}
+  details.more{break-inside:auto}
+  .sec{break-inside:auto}
+}
+</style>
+</head>
+<body>
+<div class="wrap page">
+<nav class="top theme-bar">
+  <a class="home" href="/"><span class="l-ko">기술 블로그 홈</span><span class="l-en">Tech blog home</span></a>
+  <div class="tog">
+    <div class="seg" id="langSeg"><button type="button" data-v="ko">한국어</button><button type="button" data-v="en">English</button></div>
+    <div class="seg" id="themeSeg"><button type="button" data-v="light">Light</button><button type="button" data-v="dark">Dark</button></div>
+  </div>
+</nav>
+<header class="masthead">
+<div class="meta-top"><span class="mono"><span class="l-ko">게시 2026-12-26</span><span class="l-en">Published 2026-12-26</span></span><span>AIML</span><span><span class="l-ko">읽는 시간 10분</span><span class="l-en">10 min read</span></span><span class="wide basis" data-storyline="measure"><span class="l-ko">직접 테스트: 4개 리전의 EC2 Spot 가격 시리즈 17,642개, 운영 예측 5회와 과거 시점 검증 1회, Amazon EKS의 Spot GPU(g6, g5) 실행 44번</span><span class="l-en">Tested first-hand: 17,642 EC2 Spot price series in 4 Regions, 5 production forecasts and 1 backtest, 44 runs on Spot GPUs (g6, g5) in Amazon EKS</span></span><span class="wide notice"><span class="l-ko">이 글은 AWS의 공식 입장과 무관하며 개인이 테스트한 환경과 결과입니다.</span><span class="l-en">This post does not represent the official position of AWS. It reports the environment and the results of the author's own tests.</span></span></div>
+<h1><span class="l-ko">Spot GPU에서 실행한 Chronos-3 Base의 EC2 가격 예측 정확도와 비용</span><span class="l-en">Accuracy and cost of EC2 price forecasts from Chronos-3 Base on Spot GPUs</span></h1>
+<p class="thesis"><span class="l-ko">사전 학습 시계열 모델의 장점은 무엇과 비교하는지에 따라 크게 차이가 생기기 때문에 GPU를 준비하기 전에 단순한 추세식부터 만들어 비교하는 것을 권고합니다. 오픈웨이트(OpenWeight) 모델 amazon/chronos-3-base를 추가 학습 없이 EC2 Spot 가격 시리즈 17,642개에 적용하고 예측한 시각의 실제 가격과 비교했습니다. 하루 뒤 예측의 오차는 가격이 그대로라고 본 예측보다 31% 낮았지만 계수 하나로 만든 추세식과의 차이는 4%였습니다.<br><br>
+모델에 남는 이점은 시리즈마다 따로 학습하지 않고도 가장 낮은 오차와 더 좁은 가격 범위를 함께 얻는다는 점입니다. GPU 서버는 예측할 때만 Spot 노드에 만들고 지우는 구조로 비용을 낮췄고 노드가 회수된 시간에도 예측은 빠지지 않았습니다. 운영 예측은 다섯 번, 일주일 뒤 예측은 과거 시점 한 번으로만 확인했습니다.</span><span class="l-en">The advantage of a pretrained time series model differs greatly depending on what you compare it with, so I recommend building a simple trend formula and comparing against it before you prepare a GPU. I applied the open-weight model amazon/chronos-3-base, without further training, to 17,642 EC2 Spot price series and compared the forecasts with the actual prices at the forecast hours. The error one day ahead was 31% lower than assuming no change, but only 4% lower than a trend formula with one coefficient.<br><br>
+What remains as the model's advantage is that it gives the lowest error and a narrower price range together, without training anything per series. Creating the GPU server on a Spot node only while forecasting and then removing it lowered the cost, and no forecast was missed in the hour when the node was reclaimed. I checked the production forecasts five times and the forecast one week ahead at only one past point in time.</span></p>
+<div class="tags"><span>#Chronos-3</span><span>#Time series forecasting</span><span>#Amazon EC2 Spot</span><span>#GPU</span><span>#Amazon EKS</span><span>#Karpenter</span></div>
+<ul class="facts"><li><span class="l-ko"><b>비교 대상</b>: 값이 그대로라고 보는 예측만 비교 대상으로 두면 모델의 장점이 실제보다 커 보입니다.</span><span class="l-en"><b>What to compare with</b>: If the only comparison is a forecast that assumes no change, the model's advantage looks larger than it is.</span></li><li><span class="l-ko"><b>모델에 남는 장점</b>: 추세식보다 조금 낮은 오차와 더 좁은 가격 범위를 추가 학습 없이 얻습니다.</span><span class="l-en"><b>What the model adds</b>: You get a slightly lower error than the trend formula and a narrower price range, without further training.</span></li><li><span class="l-ko"><b>Spot GPU의 비용</b>: 예측할 때만 실행하는 구조가 비용을 가장 많이 줄였고 Spot은 남은 비용을 다시 절반으로 줄였습니다.</span><span class="l-en"><b>Cost of Spot GPUs</b>: Running only while forecasting saved the most, and Spot halved what was left.</span></li><li><span class="l-ko"><b>Spot 회수</b>: 작업을 다시 시작할 수 있게 나누고 여러 유형을 허용해 두면 회수된 시간에도 결과가 조금 늦어질 뿐입니다.</span><span class="l-en"><b>Spot interruptions</b>: When the work can restart and several instance types are allowed, a reclaimed node only makes the result a little later.</span></li><li><span class="l-ko"><b>맞지 않는 데이터</b>: 이력이 며칠뿐인 배치 점수에서는 단순 예측보다 낫다고 볼 근거가 부족했습니다.</span><span class="l-en"><b>Data that did not fit</b>: On placement scores with a history of only a few days, there was not enough evidence that the model beats a simple forecast.</span></li></ul>
+</header>
+<nav class="toc l-ko" aria-label="목차"><span class="toc-label">목차</span><a href="#ko-s1">학습 없이 시작하는 예측과 먼저 정할 비교 대상</a><a href="#ko-s2">1. 매시간 모든 가격 시리즈를 예측하는 측정 구성</a><a href="#ko-s3">2. 변화 없음보다 크게, 추세식보다 조금 낮은 오차</a><a href="#ko-s4">3. 비슷한 적중률에서 더 좁은 가격 범위</a><a href="#ko-s5">4. 매시간 만들고 지우는 Spot GPU 서버의 구조</a><a href="#ko-s6">5. 실행 기록으로 확인한 Spot GPU의 효용</a><a href="#ko-s7">6. 추세식과 비교하는 도입 순서, Chronos-3 Base의 장점과 활용 산업</a><a href="#sources">참고 자료</a></nav>
+<nav class="toc l-en" aria-label="Contents"><span class="toc-label">Contents</span><a href="#en-s1">Forecasts without training, and the comparison to settle first</a><a href="#en-s2">1. A test setup that forecasts every price series each hour</a><a href="#en-s3">2. Errors far below no change and slightly below the trend formula</a><a href="#en-s4">3. Narrower price ranges at a similar hit rate</a><a href="#en-s5">4. The structure of a Spot GPU server created and removed every hour</a><a href="#en-s6">5. The usefulness of Spot GPUs in the run records</a><a href="#en-s7">6. An adoption order based on a trend formula, and the strengths and industries of Chronos-3 Base</a><a href="#sources">References</a></nav>
+<div class="col l-ko" lang="ko">
+<section class="sec" id="ko-s1"><header class="sec-head"><h2>학습 없이 시작하는 예측과 먼저 정할 비교 대상</h2></header><div class="prose">
+<p>가격, 재고, 트래픽처럼 앞으로의 값을 알고 싶은 시계열은 많지만 시계열마다 모델을 학습하고 관리할 인력은 많지 않습니다. 사전 학습 시계열 모델은 과거 값만 입력하면 학습 없이 예측을 돌려주기 때문에 이 부담을 줄여 줍니다.</p>
+<p>다만 이런 모델의 장점은 비교 대상에 따라 크게 달라 보입니다. 같은 예측이라도 값이 그대로라고 보는 예측과 비교하면 장점이 크고 최근의 변화가 조금 더 이어진다고 보는 추세식과 비교하면 장점이 작습니다. 비교 대상을 먼저 정해 두어야 GPU를 사용할 만한 장점인지 판단할 수 있습니다.</p>
+<p>필자가 만든 Spot Monitor는 4개 리전의 EC2 Spot 가격을 모으고 앞으로 일주일의 가격을 예측해 보여 주는 웹 앱입니다. 화면은 <a href="https://spot-monitor.whchoi.net/" target="_blank" rel="noopener">spot-monitor.whchoi.net</a>에서, 소스 코드는 <a href="https://github.com/whchoi98/spot-monitor" target="_blank" rel="noopener">GitHub 저장소</a>에서 볼 수 있습니다.</p>
+<p>처음에는 LLM이 가격 범위까지 직접 쓰도록 설계했다가 바꿨습니다. 같은 입력에 같은 숫자가 나와야 오차를 계산할 수 있고 관심 있는 유형 몇 개를 넘어 모든 유형을 예측해야 했기 때문입니다. 지금은 시계열 모델이 숫자를 만들고 LLM은 그 숫자를 설명하는 글만 만듭니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-chronos-3-base-ec2-spot-price-forecast-assets/fig01-spot-monitor-structure.png" alt="브라우저의 요청이 CloudFront와 로드 밸런서를 지나 EKS의 API Pod로 가고, 수집 작업이 EC2 API와 Spot Advisor, Hugging Face의 값을 S3와 DynamoDB에 저장하며, 예측 작업이 DynamoDB의 90일 이력을 읽어 예측할 때만 켜는 GPU의 Chronos-3로 계산하고 결과를 S3에 저장한 뒤 Bedrock으로 설명을 만드는 구성도" width="1160" height="522" loading="lazy"></div><figcaption><b>그림 1.</b> Spot Monitor의 전체 구조. <a href="https://spot-monitor.whchoi.net/architecture" target="_blank" rel="noopener">웹사이트의 구조 화면</a>에서 시계열 예측을 선택한 모습이며 색을 채운 부분이 예측에 사용하는 구성 요소입니다</figcaption></figure>
+<p>모델을 실행하려면 GPU가 필요하고 GPU 서버를 하루 종일 켜 두는 비용은 개인 프로젝트에 부담이 됩니다. 그래서 Spot 가격을 예측하는 모델을 Spot GPU에서 실행하기로 했습니다. 남은 과제는 추가 학습을 하지 않은 모델의 장점이 이렇게 낮춘 GPU 비용을 낼 만큼인지 확인하는 것이었습니다.</p>
+</div></section>
+
+<section class="sec" id="ko-s2"><header class="sec-head"><h2>1. 매시간 모든 가격 시리즈를 예측하는 측정 구성</h2><p class="lede">운영 중인 서비스가 만든 예측을 보관해 두고 그 시각의 실제 가격이 나온 뒤에 오차를 계산했습니다.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="amazon-chronos-3-base-ec2-spot-price-forecast-assets/fig02-hourly-forecast-setup.png" alt="EC2 Spot 가격을 10분마다 DynamoDB에 모으고, EKS의 예측 작업이 90일 이력을 한 시간 간격 값으로 바꿔 GPU 서버의 chronos-3-base에 요청한 뒤 결과를 S3에 저장하고, 24시간과 7일이 지난 사본을 실제 가격과 비교하는 구성도" width="1280" height="540" loading="lazy"></div><figcaption><b>그림 2.</b> 예측을 만들고 오차를 계산하는 흐름</figcaption></figure>
+<p><a href="https://huggingface.co/amazon/chronos-3-base" target="_blank" rel="noopener"><code>amazon/chronos-3-base</code></a>는 파라미터가 4억 7,300만 개인 오픈웨이트(OpenWeight) 모델이고 라이선스는 Apache-2.0입니다. 모델 카드에 따르면 과거 값을 최대 32,768개까지 읽고 한 번에 103개 분위수를 예측합니다. 카드에 적힌 학습 데이터의 마감일이 2025년 1월 15일이므로 이번에 비교한 가격은 모델이 학습하지 않은 값입니다.</p>
+<p>시리즈 하나는 인스턴스 유형과 가용 영역의 조합입니다. 90일 이력을 한 시간 간격의 값 2,160개로 바꿔 입력하고 앞으로 168시간의 P10, P50, P90을 받았습니다. 추가 학습은 하지 않았습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>조건</th></tr>
+</thead>
+<tbody>
+<tr><td>대상</td><td>4개 리전의 Linux Spot 가격, 시리즈 17,642개(2026-12-26 기준)</td></tr>
+<tr><td>운영 예측의 비교</td><td>2026-12-21부터 12-25까지 하루 한 번 보관한 예측 5회. 24, 48, 72, 96시간 뒤의 실제 가격과 비교</td></tr>
+<tr><td>과거 시점의 검증</td><td>2026-12-14 07:00 UTC까지의 이력만 입력한 예측 1회. 24시간과 7일 뒤의 실제 가격과 비교</td></tr>
+<tr><td>Spot GPU의 실행</td><td>2026-12-24 05시부터 12-26 00시(UTC)까지 매시간 한 번씩 예약된 44번</td></tr>
+<tr><td>비교 대상</td><td>변화 없음(현재 가격 그대로), 추세식(직전 24시간의 변화에 계수를 곱해 더한 값)</td></tr>
+<tr><td>지표</td><td>P50의 평균 절대 백분율 오차(MAPE), 실제 가격이 P10과 P90 사이에 든 비율(적중률, 기대값 80%)</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 1.</b> 측정 조건. 모델은 <code>chronos-forecasting</code> 3.0.0으로 실행했습니다</p>
+<p>추세식의 계수는 평가 기간의 가격을 보지 않고 정했습니다. 10월 하순부터 12월 14일까지의 가격에서 오차가 가장 작은 값을 예측 기간마다 하나씩 구해 두고 그 뒤의 가격에 적용했습니다.</p>
+<details class="more"><summary><span>모델 호출 코드와 입력 형식</span></summary><div class="more-body prose">
+<p>서버가 모델을 호출하는 부분을 줄여 옮겼습니다. 시리즈마다 이력의 길이가 달라도 한 표에 이어 붙여 보낼 수 있습니다. 이 서버는 모든 시리즈가 같은 시각에 끝나도록 날짜를 새로 붙입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">python</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code>from chronos import Chronos3Pipeline
+
+pipeline = Chronos3Pipeline.from_pretrained("amazon/chronos-3-base", device_map="cuda")
+
+# frame: item_id, timestamp, target 열이 있는 pandas DataFrame
+# 시리즈마다 한 시간 간격의 값이 최대 2,160줄
+forecast = pipeline.predict_df(
+    frame,
+    prediction_length=168,
+    quantile_levels=[0.1, 0.5, 0.9],
+    id_column="item_id",
+    timestamp_column="timestamp",
+    target="target",
+    batch_size=256,
+    freq="h",
+)</code></pre></div>
+<p>Spot 가격 이력에는 가격이 바뀐 시각만 들어 있습니다. 시각마다 그때 유효한 가격을 채워 간격을 일정하게 맞춘 뒤 입력했습니다.</p>
+</div></details>
+<details class="more"><summary><span>결과를 바꾸는 라이브러리 기본값</span></summary><div class="more-body prose">
+<p><code>chronos-forecasting</code> 3.0.0의 소스에서 확인한 기본값입니다. 이번 측정은 모두 기본값으로 했고 값을 바꿔 비교하지는 않았습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>옵션</th><th>기본값</th><th>영향</th></tr>
+</thead>
+<tbody>
+<tr><td><code>cross_learning</code></td><td>True</td><td>한 배치의 시리즈를 함께 예측합니다. 예측값이 같은 배치에 든 다른 시리즈와 <code>batch_size</code>에 따라 달라집니다</td></tr>
+<tr><td><code>symmetric_averaging</code></td><td>True</td><td>부호를 뒤집은 시리즈의 예측과 평균을 냅니다. 계산량이 최대 두 배가 됩니다</td></tr>
+<tr><td><code>context_upsampling</code></td><td>True</td><td>이력이 1,024개 이하인 시리즈를 네 배로 늘려 예측합니다. 그 시리즈의 계산량이 최대 네 배가 됩니다</td></tr>
+<tr><td><code>snap_integers</code></td><td>True</td><td>이력이 모두 정수이면 예측도 정수로 반올림합니다</td></tr>
+<tr><td><code>clip_nonnegative</code></td><td>True</td><td>이력에 음수가 없으면 예측을 0 이상으로 제한합니다</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><code>predict</code>의 기본값과 문서 문자열에서 옮긴 설명</p>
+</div></details>
+<details class="more"><summary><span>추세식의 계수와 구한 방법</span></summary><div class="more-body prose">
+<p>식은 "현재 가격 + 계수 × (현재 가격 - 24시간 전 가격)"입니다. 되돌아보는 시간은 24, 48, 72, 168시간을, 계수는 0부터 1.5까지 0.05 간격을 비교했고 모든 예측 기간에서 24시간이 가장 정확했습니다. 72시간과 96시간의 계수는 비교한 범위의 끝값입니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>예측 기간</th><th>계수</th><th>계수를 구한 기간의 오차(변화 없음)</th><th>계수를 구한 기간의 오차(추세식)</th></tr>
+</thead>
+<tbody>
+<tr><td>24시간</td><td class="num">0.70</td><td class="num">2.24%</td><td class="num">1.64%</td></tr>
+<tr><td>48시간</td><td class="num">1.20</td><td class="num">4.07%</td><td class="num">3.22%</td></tr>
+<tr><td>72시간</td><td class="num">1.50</td><td class="num">5.61%</td><td class="num">4.68%</td></tr>
+<tr><td>96시간</td><td class="num">1.50</td><td class="num">7.00%</td><td class="num">6.21%</td></tr>
+<tr><td>7일</td><td class="num">1.20</td><td class="num">10.06%</td><td class="num">9.74%</td></tr>
+</tbody>
+</table></div>
+<p class="cap">사흘 간격으로 고른 과거 시점의 평균. 예측 대상 시각은 모두 2026-12-14 07:00 UTC 이전입니다</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s3"><header class="sec-head"><h2>2. 변화 없음보다 크게, 추세식보다 조금 낮은 오차</h2><p class="lede">모델은 모든 기간에서 가장 정확했지만 하루 뒤 예측에서 얻은 장점의 대부분은 추세식만으로도 얻는 몫이었습니다.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>예측 기간</th><th>Chronos-3 Base</th><th>추세식</th><th>변화 없음</th><th>추세식 대비</th><th>변화 없음 대비</th><th>비교한 예측</th></tr>
+</thead>
+<tbody>
+<tr><td>24시간</td><td class="num"><b>1.45%</b></td><td class="num">1.51%</td><td class="num">2.10%</td><td class="num">4% 낮음</td><td class="num">31% 낮음</td><td class="num">87,891개(5회)</td></tr>
+<tr><td>48시간</td><td class="num"><b>2.80%</b></td><td class="num">2.97%</td><td class="num">3.80%</td><td class="num">6% 낮음</td><td class="num">26% 낮음</td><td class="num">70,284개(4회)</td></tr>
+<tr><td>72시간</td><td class="num"><b>4.10%</b></td><td class="num">4.44%</td><td class="num">5.22%</td><td class="num">8% 낮음</td><td class="num">21% 낮음</td><td class="num">52,713개(3회)</td></tr>
+<tr><td>96시간</td><td class="num"><b>5.26%</b></td><td class="num">5.70%</td><td class="num">6.42%</td><td class="num">8% 낮음</td><td class="num">18% 낮음</td><td class="num">35,142개(2회)</td></tr>
+<tr><td>7일(과거 시점)</td><td class="num"><b>8.73%</b></td><td class="num">9.36%</td><td class="num">9.57%</td><td class="num">7% 낮음</td><td class="num">9% 낮음</td><td class="num">17,571개(1회)</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 2.</b> 예측 기간별 P50의 평균 오차. 낮을수록 정확합니다. 7일은 과거 시점의 검증 한 번이고 나머지는 운영 예측입니다</p>
+<p>변화 없음과의 차이는 기간이 길수록 줄었고 추세식과의 차이는 조금 늘었습니다. 모델이 추세식보다 정확하다는 순서는 비교한 시점마다 같았지만 차이는 한 자릿수 백분율입니다. GPU 유형만 모으면 24시간 오차가 모델 0.79%, 추세식 0.81%로 거의 같았습니다.</p>
+<p>변화 없음이 약한 비교 대상이었던 이유는 Spot 가격의 움직임에 있습니다. EC2 문서는 <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-spot-instances.html" target="_blank" rel="noopener">Spot 가격이 장기적인 수요와 공급에 따라 서서히 조정된다</a>고 설명합니다. 수집한 이력에서도 오늘의 변화율과 다음 날의 변화율은 상관계수의 중앙값이 0.63이었습니다. 어제 내린 가격은 오늘도 내리는 경우가 많아서 직전의 변화를 이어 붙이기만 해도 오차가 크게 줄어듭니다.</p>
+<h3>가격이 멈춘 시리즈에서 생긴 차이</h3>
+<div class="scroll"><table>
+<thead>
+<tr><th>24시간 동안의 실제 변화</th><th>비중</th><th>Chronos-3 Base</th><th>추세식</th><th>변화 없음</th></tr>
+</thead>
+<tbody>
+<tr><td>1% 미만</td><td class="num">36%</td><td class="num">0.67%</td><td class="num">0.82%</td><td class="num"><b>0.42%</b></td></tr>
+<tr><td>1% 이상 2% 미만</td><td class="num">21%</td><td class="num"><b>1.14%</b></td><td class="num">1.25%</td><td class="num">1.47%</td></tr>
+<tr><td>2% 이상 5% 미만</td><td class="num">34%</td><td class="num">1.89%</td><td class="num"><b>1.85%</b></td><td class="num">3.26%</td></tr>
+<tr><td>5% 이상</td><td class="num">9%</td><td class="num">3.75%</td><td class="num"><b>3.63%</b></td><td class="num">6.04%</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 3.</b> 실제 변화의 크기로 나눈 24시간 예측의 평균 오차. 굵은 값이 그 줄에서 가장 낮은 오차입니다</p>
+<p>모델이 추세식을 앞선 곳은 가격이 거의 움직이지 않은 시리즈입니다. 추세식은 움직임이 멈춘 시리즈에도 직전의 변화를 더했고 모델은 변화를 더 작게 예측했습니다. 반대로 2% 이상 움직인 시리즈에서는 추세식이 조금 더 정확했습니다. 이 구분은 결과가 나온 뒤에 나눈 것이므로 예측하기 전에 방법을 선택하는 기준으로는 사용하지 못합니다.</p>
+<h3>시간과 메모리가 두 배인 Large의 작은 장점</h3>
+<p>모델 카드는 Base를 <a href="https://huggingface.co/amazon/chronos-3-large" target="_blank" rel="noopener">Large</a>의 절반쯤 되는 비용으로 최고에 가까운 정확도를 내는 크기로 소개합니다. 같은 과거 시점에서 두 모델을 실행해 보니 Large는 처리 시간과 GPU 메모리를 두 배쯤 사용하고도 오차를 최대 2.5% 줄이는 데 그쳤습니다. 미리 정한 교체 기준(네 항목 모두 10% 이상 감소)에 미치지 못해 Base를 그대로 사용합니다.</p>
+<details class="more"><summary><span>GPU 유형과 일반 유형의 기간별 오차, 선형 회귀와의 비교</span></summary><div class="more-body prose">
+<p>계수 하나 대신 최근 7일의 하루 변화율 일곱 개로 만든 선형 회귀도 비교했습니다. 전체로는 추세식보다 조금 정확해 모델과의 차이가 더 줄었고 GPU 유형에서는 추세식보다 부정확했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>기간</th><th>대상</th><th>예측 수</th><th>Chronos-3 Base</th><th>추세식</th><th>선형 회귀</th><th>변화 없음</th></tr>
+</thead>
+<tbody>
+<tr><td>24시간</td><td>전체</td><td class="num">87,891</td><td class="num">1.451%</td><td class="num">1.505%</td><td class="num">1.496%</td><td class="num">2.100%</td></tr>
+<tr><td>24시간</td><td>GPU</td><td class="num">3,491</td><td class="num">0.793%</td><td class="num">0.805%</td><td class="num">0.855%</td><td class="num">1.441%</td></tr>
+<tr><td>24시간</td><td>일반</td><td class="num">84,400</td><td class="num">1.478%</td><td class="num">1.533%</td><td class="num">1.522%</td><td class="num">2.128%</td></tr>
+<tr><td>48시간</td><td>전체</td><td class="num">70,284</td><td class="num">2.799%</td><td class="num">2.965%</td><td class="num">2.932%</td><td class="num">3.796%</td></tr>
+<tr><td>48시간</td><td>GPU</td><td class="num">2,764</td><td class="num">1.558%</td><td class="num">1.608%</td><td class="num">1.750%</td><td class="num">2.788%</td></tr>
+<tr><td>72시간</td><td>전체</td><td class="num">52,713</td><td class="num">4.104%</td><td class="num">4.438%</td><td class="num">4.336%</td><td class="num">5.217%</td></tr>
+<tr><td>72시간</td><td>GPU</td><td class="num">2,073</td><td class="num">2.391%</td><td class="num">2.558%</td><td class="num">2.717%</td><td class="num">4.078%</td></tr>
+<tr><td>96시간</td><td>전체</td><td class="num">35,142</td><td class="num">5.255%</td><td class="num">5.699%</td><td class="num">5.547%</td><td class="num">6.424%</td></tr>
+<tr><td>96시간</td><td>GPU</td><td class="num">1,382</td><td class="num">3.245%</td><td class="num">3.747%</td><td class="num">3.784%</td><td class="num">5.290%</td></tr>
+</tbody>
+</table></div>
+<p class="cap">운영 예측의 평균 오차. 이력이 7일보다 짧은 시리즈는 회귀를 계산할 수 없어 네 방법에서 모두 뺐습니다</p>
+</div></details>
+<details class="more"><summary><span>Base와 Large의 오차, 처리 시간, 메모리</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>항목</th><th>Base</th><th>Large</th><th>Large의 차이</th></tr>
+</thead>
+<tbody>
+<tr><td>GPU 유형, 24시간 오차</td><td class="num">1.374%</td><td class="num">1.355%</td><td class="num">1.4% 낮음</td></tr>
+<tr><td>GPU 유형, 7일 오차</td><td class="num">7.058%</td><td class="num">6.883%</td><td class="num">2.5% 낮음</td></tr>
+<tr><td>일반 유형, 24시간 오차</td><td class="num">1.575%</td><td class="num">1.566%</td><td class="num">0.6% 낮음</td></tr>
+<tr><td>일반 유형, 7일 오차</td><td class="num">8.823%</td><td class="num">8.775%</td><td class="num">0.5% 낮음</td></tr>
+<tr><td>전체 처리 시간</td><td class="num">272초</td><td class="num">616초</td><td class="num">2.3배</td></tr>
+<tr><td>GPU 메모리</td><td class="num">2,964 MB</td><td class="num">5,728 MB</td><td class="num">1.9배</td></tr>
+<tr><td>모델 파일</td><td class="num">947 MB</td><td class="num">3.02 GB</td><td class="num">3.2배</td></tr>
+</tbody>
+</table></div>
+<p class="cap">2026-12-14 시점의 시리즈 17,571개를 g6.xlarge에서 한 번씩 예측한 결과</p>
+<p>한 시점에서 한 번만 비교했으므로 다른 데이터에서는 두 크기를 다시 비교해야 합니다. Small 이하의 크기는 실행하지 않았습니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s4"><header class="sec-head"><h2>3. 비슷한 적중률에서 더 좁은 가격 범위</h2><p class="lede">모델의 예측 범위는 추세식의 과거 오차로 만든 범위보다 6%에서 10% 좁았고 적중률은 비슷하거나 조금 높았습니다.</p></header><div class="prose">
+<p>예산이나 입찰 상한을 정할 때는 값 하나보다 범위가 필요합니다. 추세식에도 과거 오차의 10%와 90% 분위수를 더하면 범위를 만들 수 있으므로 같은 조건에서 비교했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>예측 기간</th><th>모델의 적중률</th><th>모델의 범위 폭</th><th>추세식 범위의 적중률</th><th>추세식 범위의 폭</th></tr>
+</thead>
+<tbody>
+<tr><td>24시간</td><td class="num">83%</td><td class="num"><b>5.0%</b></td><td class="num">83%</td><td class="num">5.5%</td></tr>
+<tr><td>48시간</td><td class="num">84%</td><td class="num"><b>10.0%</b></td><td class="num">83%</td><td class="num">10.9%</td></tr>
+<tr><td>72시간</td><td class="num">85%</td><td class="num"><b>15.0%</b></td><td class="num">82%</td><td class="num">16.0%</td></tr>
+<tr><td>96시간</td><td class="num">86%</td><td class="num"><b>19.8%</b></td><td class="num">84%</td><td class="num">21.9%</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 4.</b> P10과 P90 사이의 범위 비교. 폭은 현재 가격에 대한 비율의 평균이고 적중률의 기대값은 80%입니다</p>
+<p>모델의 적중률은 기대값보다 3에서 6%포인트 높아 범위가 조금 넓은 편이었습니다. 그래도 범위를 벗어나는 시리즈는 생깁니다. 24시간 동안 5% 이상 움직인 시리즈에서는 적중률이 약 43%로 떨어졌습니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-chronos-3-base-ec2-spot-price-forecast-assets/fig03-two-forecasts.png" alt="us-east-1c의 두 시리즈에서 12월 21일에 만든 7일 예측과 실제 가격. g6.xlarge의 실제 가격은 예측 범위 안에서 내렸고, c7i.12xlarge의 실제 가격은 예측이 반등을 예상한 뒤에도 계속 내려 범위 아래로 벗어났다" width="1280" height="540" loading="lazy"></div><figcaption><b>그림 3.</b> 2026-12-21 09:00 UTC에 만든 예측과 그 뒤의 실제 가격(us-east-1c). 왼쪽은 96시간 오차가 중앙값에 가까운 시리즈, 오른쪽은 범위를 벗어난 시리즈에서 골랐습니다</figcaption></figure>
+<p>오른쪽 시리즈에서 모델은 가격이 최근의 평균으로 돌아온다고 예측했지만 실제 가격은 계속 내렸습니다. 화면에 P50만 보여 주면 이런 경우를 알릴 수 없어 범위와 과거 적중률을 함께 표시합니다.</p>
+<h3>이력이 며칠뿐인 배치 점수의 예외</h3>
+<p>같은 모델로 <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/how-sps-works.html" target="_blank" rel="noopener">Spot 배치 점수</a>(1부터 10까지의 정수)도 예측했는데 결과가 달랐습니다. 점수는 12월 20일부터 모으기 시작해 입력할 이력이 며칠뿐이었습니다. 24시간 오차는 모델 11.5%, 변화 없음 12.0%였고 닷새 가운데 이틀은 변화 없음이 더 정확했습니다. 적중률은 97%여서 범위가 지나치게 넓었습니다.</p>
+<p>이 결과가 짧은 이력 때문인지 정수로 된 점수의 성질 때문인지는 구분하지 못했습니다. 이력이 쌓인 뒤 다시 비교하기 전까지는 점수 예측을 참고값으로만 봅니다.</p>
+<details class="more"><summary><span>범위의 손실 값과 시리즈별 변동을 반영한 범위</span></summary><div class="more-body prose">
+<p>폭과 적중률을 한 값으로 비교하려고 P10, P50, P90의 분위수 손실도 계산했습니다. 낮을수록 좋습니다. 추세식의 범위는 모든 시리즈에 같은 폭을 적용한 것과 시리즈마다 최근 14일의 변동 크기로 폭을 조절한 것 두 가지를 만들었습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>예측 기간</th><th>방법</th><th>적중률</th><th>범위 폭</th><th>분위수 손실</th></tr>
+</thead>
+<tbody>
+<tr><td>24시간</td><td>Chronos-3 Base</td><td class="num">82.6%</td><td class="num">4.97%</td><td class="num">0.941</td></tr>
+<tr><td>24시간</td><td>추세식, 같은 폭</td><td class="num">82.8%</td><td class="num">5.48%</td><td class="num">1.026</td></tr>
+<tr><td>24시간</td><td>추세식, 변동 반영</td><td class="num">84.5%</td><td class="num">5.92%</td><td class="num">1.015</td></tr>
+<tr><td>96시간</td><td>Chronos-3 Base</td><td class="num">86.3%</td><td class="num">19.78%</td><td class="num">3.345</td></tr>
+<tr><td>96시간</td><td>추세식, 같은 폭</td><td class="num">83.5%</td><td class="num">21.86%</td><td class="num">3.781</td></tr>
+<tr><td>96시간</td><td>추세식, 변동 반영</td><td class="num">86.3%</td><td class="num">22.39%</td><td class="num">3.685</td></tr>
+</tbody>
+</table></div>
+<p class="cap">24시간 87,569개, 96시간 34,882개 예측의 평균. 손실은 실제 가격으로 나눈 백분율이며 세 분위수의 평균입니다</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s5"><header class="sec-head"><h2>4. 매시간 만들고 지우는 Spot GPU 서버의 구조</h2><p class="lede">매시간 몇 분이면 끝나는 계산이어서 GPU 서버를 켜 두지 않고 예측할 때마다 Spot 노드에 새로 만듭니다.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="amazon-chronos-3-base-ec2-spot-price-forecast-assets/fig04-spot-gpu-architecture.png" alt="Amazon EKS의 GPU 서버 작업이 매시 22분에 서버 Pod를 만들면 Karpenter가 EC2에 노드를 요청하고, 만들어진 Spot GPU 노드가 S3에서 모델과 이미지를 내려받은 뒤, 25분에 시작한 예측 작업이 요청 23번과 종료 요청을 보내고, 30초 뒤 빈 노드를 삭제하는 구성도" width="1280" height="600" loading="lazy"></div><figcaption><b>그림 4.</b> Spot GPU 서버의 구조와 매시간 반복하는 순서</figcaption></figure>
+<p>매시 22분에 CronJob이 서버 Pod를 만들면 맞는 노드가 없으므로 Karpenter가 새 노드를 요청합니다. 서버는 S3에서 모델을 복사해 GPU에 올립니다. 25분에 시작한 예측 작업은 서버가 준비되기를 기다렸다가 요청을 보내고 마지막 계산이 끝나면 종료를 알립니다. 노드가 비면 Karpenter가 30초 뒤에 지웁니다.</p>
+<p>서버와 예측 작업을 나눈 것은 권한과 비용 때문입니다. 예측 작업이 서버의 Pod 수를 직접 바꾸게 하면 클러스터 변경 권한이 필요하고 작업이 중간에 멈추면 GPU가 계속 실행됩니다. 지금 구조에서 예측 작업은 HTTP로 종료만 요청하고 서버와 노드의 시간 제한이 비용의 상한이 됩니다.</p>
+<p>노드로 허용한 유형은 g6와 g5의 xlarge와 2xlarge입니다. 2026-12-24에 조회한 서울 리전의 배치 점수는 g6.xlarge만 요청할 때 1이었고 네 유형을 함께 요청할 때 9였습니다. 모델이 사용하는 GPU 메모리가 3 GB 안팎이라 네 유형 모두에서 실행됩니다. Spot과 온디맨드를 함께 허용하면 <a href="https://karpenter.sh/docs/concepts/nodepools/" target="_blank" rel="noopener">Karpenter가 Spot을 먼저 요청하고 없을 때 온디맨드를 만듭니다</a>.</p>
+<h3>회수와 실패에 대비한 설정</h3>
+<div class="scroll"><table>
+<thead>
+<tr><th>상황</th><th>동작</th><th>설정</th></tr>
+</thead>
+<tbody>
+<tr><td>Spot 용량이 없음</td><td>온디맨드 노드에서 실행합니다</td><td>NodePool의 용량 유형에 둘 다 허용</td></tr>
+<tr><td>Spot 노드가 회수됨</td><td>새 노드에 서버를 다시 만들고 끝나지 않은 요청부터 다시 보냅니다</td><td>회수로 끝난 Pod를 실패로 세지 않는 <code>podFailurePolicy</code></td></tr>
+<tr><td>서버가 20분 안에 준비되지 않음</td><td>그 시간의 예측을 건너뛰고 화면은 이전 예측을 유지합니다</td><td>예측 작업의 대기 시간</td></tr>
+<tr><td>예측 작업이 중간에 멈춤</td><td>10분 동안 요청이 없으면 서버가 스스로 끝납니다</td><td>서버의 유휴 시간 제한</td></tr>
+<tr><td>서버가 끝나지 않음</td><td>작업은 40분, 노드는 1시간에 종료됩니다</td><td><code>activeDeadlineSeconds</code>, <code>expireAfter</code></td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 5.</b> 상황별 동작과 설정. 운영에서 실제로 일어난 것은 두 번째 상황입니다</p>
+<details class="more"><summary><span>NodePool과 CronJob의 주요 설정</span></summary><div class="more-body prose">
+<p><a href="https://github.com/whchoi98/spot-monitor" target="_blank" rel="noopener">저장소</a>의 매니페스트에서 이 구조와 관계있는 부분만 옮겼습니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># NodePool (karpenter.sh/v1)
+spec:
+  template:
+    spec:
+      requirements:
+        - { key: karpenter.sh/capacity-type, operator: In, values: [spot, on-demand] }
+        - { key: karpenter.k8s.aws/instance-family, operator: In, values: [g6, g5] }
+        - { key: karpenter.k8s.aws/instance-size, operator: In, values: [xlarge, 2xlarge] }
+      expireAfter: 1h
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 30s
+  limits:
+    nvidia.com/gpu: "1"
+---
+# GPU 서버의 CronJob (batch/v1)
+spec:
+  schedule: "22 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 2400
+      podFailurePolicy:
+        rules:
+          - action: Ignore
+            onPodConditions:
+              - { type: DisruptionTarget, status: "True" }</code></pre></div>
+</div></details>
+<details class="more"><summary><span>모델을 내려받는 경로와 접속 제한</span></summary><div class="more-body prose">
+<p>노드를 매시간 새로 만들므로 모델 파일과 컨테이너 이미지도 매시간 새로 내려받습니다. 두 가지 모두 S3 게이트웨이 엔드포인트를 지나게 해 NAT 게이트웨이의 데이터 처리 요금이 생기지 않습니다. AWS 문서에 따르면 <a href="https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html" target="_blank" rel="noopener">게이트웨이 엔드포인트에는 추가 요금이 없습니다</a>.</p>
+<p>모델은 미리 S3에 복사해 둔 파일만 사용하고 실행 중에 Hugging Face에 접속하지 않습니다. NetworkPolicy는 예측 작업의 Pod에서 오는 접속만 허용합니다. 방문자의 요청을 받는 API는 GPU 서버에 접속하지 못하므로 방문자가 늘어도 GPU 비용은 그대로입니다.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s6"><header class="sec-head"><h2>5. 실행 기록으로 확인한 Spot GPU의 효용</h2><p class="lede">월 비용은 상시 온디맨드의 10분의 1 아래로 줄었고 Spot이 회수된 시간에도 예측은 빠지지 않았습니다.</p></header><div class="prose">
+<p>이틀 동안 예약된 실행 44번을 CloudTrail과 로그에서 확인했습니다. 44번 모두 Spot 노드에서 실행돼 가격과 배치 점수의 시리즈 18,162개를 빠짐없이 예측했고 한 번에 노드를 사용한 시간은 평균 10분이었습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>실행 방식</th><th>온디맨드</th><th>Spot</th></tr>
+</thead>
+<tbody>
+<tr><td>상시 실행(g6.xlarge 한 대)</td><td class="num">722 USD</td><td class="num">356 USD</td></tr>
+<tr><td>예측할 때만 실행</td><td class="num">142 USD</td><td class="num"><b>68 USD</b></td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 6.</b> 서울 리전의 월 인스턴스 비용(730시간). 굵은 값은 실행 44번의 노드 시간과 그때의 Spot 가격으로 구한 4.11 USD를 한 달로 환산한 것이고 나머지는 비교를 위해 계산한 값입니다</p>
+<p>비용을 가장 많이 줄인 것은 Spot이 아니라 서버를 끄는 구조였습니다. 온디맨드로도 예측할 때만 실행하면 비용의 80%가 줄고 Spot은 남은 비용을 다시 절반으로 줄입니다.</p>
+<h3>첫 요청 직전에 회수된 노드</h3>
+<p>회수는 두 번 있었습니다. 한 번은 모델을 올린 서버가 첫 요청을 기다리던 때였습니다. 서버가 종료 신호를 받은 지 14초 뒤 Karpenter가 다른 가용 영역에 새 노드를 요청했고 새 서버는 그로부터 2분 6초 만에 준비됐습니다. 그 시간의 예측은 평소보다 2분 30초쯤 늦게 끝났고 빠진 시리즈는 없었습니다.</p>
+<p>다른 한 번은 계산이 끝나 노드를 지운 뒤에 기록돼 영향이 없었습니다. 요청을 처리하는 도중에 회수된 경우는 아직 없어서 끝나지 않은 요청을 다시 보내는 동작은 단위 테스트로만 확인했습니다.</p>
+<h3>vCPU 수보다 GPU 유형에 따라 달라진 속도</h3>
+<div class="scroll"><table>
+<thead>
+<tr><th>유형</th><th>GPU</th><th>vCPU</th><th>시리즈 1,024개</th><th>한 번의 예측 계산</th><th>실행</th></tr>
+</thead>
+<tbody>
+<tr><td>g6.xlarge</td><td>NVIDIA L4</td><td class="num">4</td><td class="num">14.6초</td><td class="num">254초</td><td class="num">14번</td></tr>
+<tr><td>g6.2xlarge</td><td>NVIDIA L4</td><td class="num">8</td><td class="num">14.6초</td><td class="num">257초</td><td class="num">11번</td></tr>
+<tr><td>g5.xlarge</td><td>NVIDIA A10G</td><td class="num">4</td><td class="num"><b>9.4초</b></td><td class="num"><b>165초</b></td><td class="num">19번</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 7.</b> 인스턴스 유형별 처리 시간의 중앙값</p>
+<p>필자는 처음에 CPU가 속도를 제한한다고 추정했습니다. 예측하는 동안 Pod의 CPU 사용량이 코어 하나를 모두 사용한 995m이었기 때문입니다. 실행 기록은 이 추정과 맞지 않았습니다. vCPU가 두 배인 g6.2xlarge는 빨라지지 않았고 GPU가 다른 g5.xlarge는 계산 시간이 약 35% 짧았습니다.</p>
+<p>그래도 g5.xlarge로 고정하지는 않았습니다. 예측 계산은 노드를 사용한 시간의 절반이 되지 않아 GPU가 빨라도 한 번의 비용은 단가가 낮은 g6.xlarge보다 조금 높았습니다. 유형은 <a href="https://karpenter.sh/docs/faq/" target="_blank" rel="noopener">가격과 회수 가능성을 함께 보는 할당 전략</a>에 맡기고 있습니다.</p>
+<details class="more"><summary><span>노드를 사용한 시간의 구성</span></summary><div class="more-body prose">
+<p>서버의 시작 시각을 매시 20분에서 22분으로 옮긴 뒤의 실행 19번을 평균한 값입니다. 서버가 예측 작업보다 먼저 준비돼 기다리는 시간을 줄이려고 옮겼습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>구간</th><th>평균 시간</th><th>하는 일</th></tr>
+</thead>
+<tbody>
+<tr><td>준비</td><td class="num">145초</td><td>노드 생성, 이미지와 모델 내려받기, 모델 로딩</td></tr>
+<tr><td>대기</td><td class="num">55초</td><td>예측 작업의 시작과 90일 이력 읽기</td></tr>
+<tr><td>요청 처리</td><td class="num">297초</td><td>요청 23번. 이 가운데 예측 계산은 236초</td></tr>
+<tr><td>정리</td><td class="num">58초</td><td>서버 종료, 빈 노드 확인과 삭제</td></tr>
+</tbody>
+</table></div>
+<p class="cap">노드를 요청한 시각부터 삭제한 시각까지의 평균 9.2분을 나눈 값</p>
+<p>컨테이너 이미지에는 줄일 수 있는 시간이 남아 있습니다. 라이브러리는 PyTorch 2.14 이상에서 GPU용 커널을 처음 실행할 때 C 컴파일러로 빌드하는데 필자의 이미지에는 컴파일러가 없어 모든 실행에서 더 느린 경로를 사용한다는 경고가 나왔습니다. 이 글의 속도는 그 상태에서 측정한 값입니다.</p>
+</div></details>
+<details class="more"><summary><span>요청 크기와 배치 크기별 처리 시간</span></summary><div class="more-body prose">
+<p>값 2,160개짜리 시리즈를 g6.xlarge(NVIDIA L4)로 예측한 시간입니다. 요청 크기는 3회씩, 배치 크기는 2회씩 측정했습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>요청의 시리즈 수</th><th>배치 크기</th><th>처리 시간</th><th>GPU 메모리 최대</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">128</td><td class="num">256</td><td class="num">1.93초</td><td class="num">기록하지 않음</td></tr>
+<tr><td class="num">256</td><td class="num">256</td><td class="num">3.90초</td><td class="num">기록하지 않음</td></tr>
+<tr><td class="num">512</td><td class="num">256</td><td class="num">7.77초</td><td class="num">기록하지 않음</td></tr>
+<tr><td class="num">1,024</td><td class="num">256</td><td class="num">15.58초</td><td class="num">3,280 MB</td></tr>
+<tr><td class="num">1,024</td><td class="num">128</td><td class="num">15.4초</td><td class="num">기록하지 않음</td></tr>
+<tr><td class="num">1,024</td><td class="num">512</td><td class="num">16.3초</td><td class="num">6,044 MB</td></tr>
+<tr><td class="num">1,024</td><td class="num">1,024</td><td class="num">17.2초</td><td class="num">12,764 MB</td></tr>
+</tbody>
+</table></div>
+<p class="cap">2026-12-21 측정. 요청 크기별 값은 중앙값입니다. 시리즈 1,024개의 요청 본문은 13.98 MB, 응답은 8.99 MB였습니다</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="ko-s7"><header class="sec-head"><h2>6. 추세식과 비교하는 도입 순서, Chronos-3 Base의 장점과 활용 산업</h2><p class="lede">추세식의 오차를 먼저 구하고 시리즈가 많거나 가격 범위까지 필요할 때 Chronos-3 Base를 추가하는 순서를 권고합니다.</p></header><div class="prose">
+<ol>
+<li>보관한 이력에서 변화 없음과 추세식의 오차를 구합니다. 계수는 평가할 기간보다 앞선 값으로만 정합니다.</li>
+<li>같은 시점과 같은 시리즈로 Base를 실행해 오차와 범위를 비교합니다. 과거 시점 여러 곳에서 순서가 같은지도 확인합니다.</li>
+<li>모델을 적용하기로 하면 예측할 때만 실행하는 구조를 먼저 만들고 그 위에 Spot을 허용합니다. 운영 중에도 하루 한 번 예측을 보관해 실제 값과 비교합니다.</li>
+</ol>
+<p>Spot GPU를 매시간 만들고 지우는 구조는 결과를 미리 저장해 두는 작업에 맞습니다. 사용자의 요청마다 바로 예측해야 하면 준비에 걸리는 2분 남짓을 기다리게 되므로 상시 실행하는 서버가 필요합니다.</p>
+<h3>맞지 않는 조건과 결론이 달라질 수 있는 부분</h3>
+<p>하루 뒤의 값 하나만 필요하면 추세식으로 충분합니다. 이력이 며칠뿐인 데이터에서는 장점을 확인하지 못했습니다. 모델 카드에 따르면 Chronos-3는 아직 파인튜닝을 지원하지 않으므로 자체 데이터로 더 학습해야 하는 경우에도 맞지 않습니다.</p>
+<p>운영 예측은 닷새, Spot 실행은 이틀 동안만 확인했습니다. 시리즈들의 가격이 서로 비슷하게 움직여 독립인 표본은 예측 수보다 훨씬 적고 다른 시계열 모델과는 비교하지 않았습니다. Spot 용량이 부족한 시기에는 비용과 회수 빈도가 달라질 수 있습니다.</p>
+<p>7일 예측은 과거 시점 한 번으로만 확인했고 운영 중에 만든 예측의 첫 비교 결과는 12월 28일에 나옵니다. 그 값이 표 2의 마지막 줄과 크게 다르면 일주일 뒤 예측에 대한 판단은 바꿔야 합니다.</p>
+<h3>학습 없이 정확도와 범위를 함께 얻는 Chronos-3 Base의 장점</h3>
+<p>이런 한계가 있어도 다음 장점 때문에 Spot Monitor에서 Base를 계속 사용합니다.</p>
+<ul>
+<li><b>학습 없이 시작하는 예측</b>: 시리즈마다 모델을 학습하거나 계수를 조정하지 않았습니다. 새 인스턴스 유형이 추가돼도 다시 학습할 모델이 없습니다.</li>
+<li><b>모든 기간에서 가장 낮은 평균 오차</b>: 하루 뒤부터 일주일 뒤까지 추세식과 변화 없음보다 정확했습니다(표 2). 기간마다 계수를 따로 구할 필요 없이 한 번의 예측으로 모든 기간의 값을 얻습니다.</li>
+<li><b>값과 함께 나오는 가격 범위</b>: P10과 P90을 함께 예측합니다. 추세식으로 만든 범위보다 좁으면서 적중률은 비슷하거나 조금 높았습니다(표 4).</li>
+<li><b>작은 GPU 한 대로 끝나는 계산</b>: GPU 메모리를 적게 사용해 g6나 g5의 xlarge 한 대로 모든 시리즈를 몇 분 안에 예측합니다. 여러 유형을 함께 허용할 수 있어 Spot에서 실행하기에도 유리했습니다.</li>
+<li><b>직접 운영할 수 있는 모델 파일</b>: Apache-2.0 라이선스의 모델 파일을 S3에 복사하고 리비전을 고정해 사용합니다. 외부 API를 호출하지 않으므로 호출 요금이 없고 모델이 예고 없이 바뀌지도 않습니다.</li>
+</ul>
+<h3>장점이 맞는 산업과 활용 예시</h3>
+<p>이 장점들은 예측할 시리즈가 많고 이력이 몇 주 이상 쌓여 있으며 범위까지 필요한 업무에 맞습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>산업</th><th>예측할 값</th><th>활용 예시</th><th>참고한 자료</th></tr>
+</thead>
+<tbody>
+<tr><td>유통, 이커머스</td><td>상품과 매장별 판매량</td><td>앞으로 몇 주의 판매량으로 발주량을 정하고 높은 분위수로 안전 재고를 계산합니다</td><td><a href="https://aws.amazon.com/blogs/machine-learning/how-decathlon-runs-demand-forecasting-at-scale-with-chronos-2/" target="_blank" rel="noopener">Decathlon의 주간 판매량 예측</a>(Chronos-2)</td></tr>
+<tr><td>에너지, 제조</td><td>지역별 전력 수요, 설비의 전력 사용량</td><td>다음 날의 최대 수요에 맞춰 전력 구매량과 설비 가동 시간을 조정합니다</td><td><a href="https://www.amazon.science/blog/introducing-chronos-3-steering-forecasts-with-natural-language" target="_blank" rel="noopener">Chronos-3 발표 글</a>의 전력 수요 예시</td></tr>
+<tr><td>운송, 철도</td><td>역과 노선별 이용률, 승차권 판매량</td><td>혼잡할 시간대를 미리 파악해 배차와 인력을 배치합니다</td><td><a href="https://aws.amazon.com/blogs/machine-learning/how-deutsche-bahn-redefines-forecasting-using-chronos-models-now-available-on-amazon-bedrock-marketplace/" target="_blank" rel="noopener">Deutsche Bahn의 역 이용률 예제</a>(Chronos-Bolt)</td></tr>
+<tr><td>클라우드 운영</td><td>서버의 CPU 사용량, 요청 수, Spot 가격</td><td>사용량이 늘기 전에 서버를 추가하고 배치 작업을 실행할 시간과 리전을 정합니다</td><td>이 글의 측정(Spot 가격), Chronos-3 발표 글의 CPU 수요 예시</td></tr>
+<tr><td>의료</td><td>병원별 방문자 수</td><td>요일과 계절에 따른 변화에 맞춰 병상과 근무 인원을 계획합니다</td><td><a href="https://docs.aws.amazon.com/sagemaker/latest/dg/jumpstart-solutions.html" target="_blank" rel="noopener">SageMaker AI 문서</a>의 수요 예측 사용 사례</td></tr>
+<tr><td>재무</td><td>월 매출, 사업 비용</td><td>P50으로 예산의 기준을 정하고 범위로 여유분을 책정합니다</td><td>Deutsche Bahn의 공사비와 역 매장 매출 시험(Chronos-Bolt)</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>표 8.</b> 산업별 활용 예시. 마지막 열의 자료를 참고해 정리한 것이며 필자가 직접 측정한 것은 Spot 가격뿐입니다</p>
+<p>공개된 사례의 모델은 이전 세대이고 추가 학습 여부에 따라 결과가 달랐습니다. 산업과 관계없이 자체 데이터로 추세식과 먼저 비교해야 합니다.</p>
+<p><a href="https://huggingface.co/amazon/chronos-3-base" target="_blank" rel="noopener">모델 카드</a>에 따르면 Chronos-3는 프로모션 일정이나 휴일처럼 미리 아는 값을 함께 입력할 수 있고 기간 전체의 합계와 최댓값도 바로 예측합니다. Small 이하의 크기는 CPU에서도 실행됩니다. 이 기능과 작은 크기는 이번에 측정하지 않았습니다.</p>
+<details class="more"><summary><span>공개 사례의 조건과 결과: Decathlon, Deutsche Bahn</span></summary><div class="more-body prose">
+<p>Decathlon은 공급 지역마다 최대 25,000개 상품의 주간 판매량을 12주와 52주 앞까지 예측합니다. AWS 블로그에 실린 글에 따르면 추가 학습을 하지 않은 Chronos-2도 매주 다시 학습하던 기존 모델과 비슷하거나 더 정확했습니다. 운영에는 6개월마다 추가 학습한 모델을 CPU 인스턴스에서 실행합니다.</p>
+<p>Deutsche Bahn은 사내 여러 팀이 함께 사용하는 예측 API를 만들고 두 가지 데이터로 시험했습니다. 추가 학습을 하지 않은 모델은 한 시험에서만 기존 통계 방법보다 정확했습니다. Chronos-3는 아직 추가 학습을 지원하지 않으므로 두 번째 시험 같은 데이터에서는 기존 방법이 나을 수 있습니다.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>시험</th><th>AutoARIMA</th><th>Chronos-Bolt, 추가 학습 없음</th><th>Chronos-Bolt, 추가 학습</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td class="num">0.202</td><td class="num">0.195</td><td class="num">0.181</td></tr>
+<tr><td>2</td><td class="num">0.130</td><td class="num">0.185</td><td class="num">0.127</td></tr>
+</tbody>
+</table></div>
+<p class="cap">AWS 블로그의 표에서 옮긴 오차(SMAPE). 낮을수록 정확하며 Chronos-Bolt는 Small과 Base 가운데 오차가 낮은 값입니다</p>
+</div></details>
+<h3>Spot Monitor의 웹사이트와 저장소</h3>
+<ul>
+<li><b>웹사이트</b>: <a href="https://spot-monitor.whchoi.net/" target="_blank" rel="noopener">spot-monitor.whchoi.net</a>에 로그인 없이 접속합니다. "예측" 메뉴에는 매시간 갱신하는 7일 예측과 지난 예측의 오차가 있고 "<a href="https://spot-monitor.whchoi.net/architecture" target="_blank" rel="noopener">구조</a>" 메뉴는 그림 1의 흐름을 단계별로 보여 줍니다.</li>
+<li><b>저장소</b>: <a href="https://github.com/whchoi98/spot-monitor" target="_blank" rel="noopener">github.com/whchoi98/spot-monitor</a>에 전체 코드가 있습니다. <code>serving/chronos</code>는 모델을 실행하는 GPU 서버이고 <code>infra/k8s</code>에는 NodePool과 CronJob의 매니페스트가 있습니다.</li>
+</ul>
+</div></section>
+</div>
+<div class="col l-en" lang="en">
+<section class="sec" id="en-s1"><header class="sec-head"><h2>Forecasts without training, and the comparison to settle first</h2></header><div class="prose">
+<p>There are many time series whose next values you would like to know, such as prices, stock levels and traffic, but few people have time to train and maintain a model for each one. A pretrained time series model eases this: give it past values and it returns a forecast without training.</p>
+<p>How large the advantage of such a model looks depends on what you compare it with. The same forecast has a large advantage over assuming that the value stays the same, and a small one over a trend formula that assumes the recent change goes on a little longer. You have to settle the comparison first to judge whether the advantage is worth a GPU.</p>
+<p>Spot Monitor, a web app I built, collects EC2 Spot prices in four Regions and forecasts them one week ahead. You can see its screens at <a href="https://spot-monitor.whchoi.net/" target="_blank" rel="noopener">spot-monitor.whchoi.net</a> and its source code in the <a href="https://github.com/whchoi98/spot-monitor" target="_blank" rel="noopener">GitHub repository</a>.</p>
+<p>At first I designed it so that an LLM wrote the price ranges as well, and then changed that. Errors can only be calculated when the same input gives the same numbers, and I needed forecasts for every instance type instead of a few popular ones. Now a time series model produces the numbers and the LLM only writes the text that explains them.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-chronos-3-base-ec2-spot-price-forecast-assets/fig01-spot-monitor-structure-en.png" alt="Diagram in which browser requests pass CloudFront and a load balancer to API Pods in EKS, collection jobs store values from the EC2 API, Spot Advisor and Hugging Face in S3 and DynamoDB, and the forecast job reads 90 days of history from DynamoDB, calculates with Chronos-3 on a GPU that exists only for each forecast, stores the result in S3 and has Bedrock write the explanations" width="1160" height="522" loading="lazy"></div><figcaption><b>Figure 1.</b> The whole structure of Spot Monitor. This is the <a href="https://spot-monitor.whchoi.net/architecture" target="_blank" rel="noopener">Architecture screen of the website</a> with the forecast flow selected, and the filled boxes are the components used for forecasts</figcaption></figure>
+<p>The model needs a GPU, and keeping a GPU server on all day costs too much for a personal project. So I decided to run the model that forecasts Spot prices on Spot GPUs. The remaining task was to check whether the advantage of a model without further training is worth this reduced GPU cost.</p>
+</div></section>
+
+<section class="sec" id="en-s2"><header class="sec-head"><h2>1. A test setup that forecasts every price series each hour</h2><p class="lede">I kept the forecasts that the running service made and calculated their errors once the actual prices were known.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="amazon-chronos-3-base-ec2-spot-price-forecast-assets/fig02-hourly-forecast-setup-en.png" alt="Diagram: EC2 Spot prices are collected into DynamoDB every 10 minutes; a forecast job on EKS turns 90 days of history into hourly values, sends them to chronos-3-base on a GPU server and stores the results in S3; copies that are 24 hours and 7 days old are compared with the actual prices" width="1280" height="540" loading="lazy"></div><figcaption><b>Figure 2.</b> How forecasts are made and errors are calculated</figcaption></figure>
+<p><a href="https://huggingface.co/amazon/chronos-3-base" target="_blank" rel="noopener"><code>amazon/chronos-3-base</code></a> is an open-weight model with 473 million parameters, licensed under Apache-2.0. According to the model card, it reads up to 32,768 past values and predicts 103 quantiles at once. The card gives January 15, 2025 as the cutoff of the training data, so the model was not trained on the prices compared here.</p>
+<p>One series is a combination of instance type and Availability Zone. I turned 90 days of history into 2,160 hourly values as the input and received P10, P50 and P90 for the next 168 hours. I did no further training.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Condition</th></tr>
+</thead>
+<tbody>
+<tr><td>Data</td><td>Linux Spot prices in 4 Regions, 17,642 series (as of 2026-12-26)</td></tr>
+<tr><td>Production forecasts</td><td>5 forecasts, one kept per day from 2026-12-21 to 12-25, compared with the actual prices 24, 48, 72 and 96 hours later</td></tr>
+<tr><td>Backtest</td><td>1 forecast from the history up to 2026-12-14 07:00 UTC, compared with the actual prices 24 hours and 7 days later</td></tr>
+<tr><td>Runs on Spot GPUs</td><td>44 runs, scheduled once an hour from 2026-12-24 05:00 to 12-26 00:00 (UTC)</td></tr>
+<tr><td>Compared with</td><td>No change (the current price stays), trend formula (adds the change of the last 24 hours times a coefficient)</td></tr>
+<tr><td>Metrics</td><td>Mean absolute percentage error (MAPE) of P50, and the share of actual prices between P10 and P90 (hit rate, expected value 80%)</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 1.</b> Test conditions. The model ran with <code>chronos-forecasting</code> 3.0.0</p>
+<p>I set the coefficients of the trend formula without looking at the prices of the evaluation period. For each forecast horizon I found the value with the lowest error on prices from late October to December 14 and applied it to the prices after that.</p>
+<details class="more"><summary><span>Code of the model call and the input format</span></summary><div class="more-body prose">
+<p>This is a shortened version of the part of the server that calls the model. Series with histories of different lengths can be sent together in one table. This server assigns new dates so that every series ends at the same time.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">python</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code>from chronos import Chronos3Pipeline
+
+pipeline = Chronos3Pipeline.from_pretrained("amazon/chronos-3-base", device_map="cuda")
+
+# frame: a pandas DataFrame with the columns item_id, timestamp, target
+# up to 2,160 rows of hourly values per series
+forecast = pipeline.predict_df(
+    frame,
+    prediction_length=168,
+    quantile_levels=[0.1, 0.5, 0.9],
+    id_column="item_id",
+    timestamp_column="timestamp",
+    target="target",
+    batch_size=256,
+    freq="h",
+)</code></pre></div>
+<p>The Spot price history holds only the times when a price changed. I filled each hour with the price in effect at that time, so that the interval is constant, and used that as the input.</p>
+</div></details>
+<details class="more"><summary><span>Library defaults that change the result</span></summary><div class="more-body prose">
+<p>These are defaults I found in the source of <code>chronos-forecasting</code> 3.0.0. All tests used the defaults, and I did not compare other values.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Option</th><th>Default</th><th>Effect</th></tr>
+</thead>
+<tbody>
+<tr><td><code>cross_learning</code></td><td>True</td><td>Forecasts the series of a batch together. A forecast depends on the other series in the same batch and on <code>batch_size</code></td></tr>
+<tr><td><code>symmetric_averaging</code></td><td>True</td><td>Averages with the forecast of the sign-flipped series. The computation can double</td></tr>
+<tr><td><code>context_upsampling</code></td><td>True</td><td>Stretches series with a history of 1,024 values or fewer to four times the length. The computation for those series can grow to four times</td></tr>
+<tr><td><code>snap_integers</code></td><td>True</td><td>Rounds the forecast to integers when the whole history is integers</td></tr>
+<tr><td><code>clip_nonnegative</code></td><td>True</td><td>Limits the forecast to 0 or more when the history has no negative value</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Defaults of <code>predict</code>, with descriptions taken from its docstring</p>
+</div></details>
+<details class="more"><summary><span>Coefficients of the trend formula and how I found them</span></summary><div class="more-body prose">
+<p>The formula is "current price + coefficient × (current price - price 24 hours ago)". I compared look-back times of 24, 48, 72 and 168 hours and coefficients from 0 to 1.5 in steps of 0.05, and 24 hours was the most accurate for every horizon. The coefficients for 72 and 96 hours are at the end of the range I compared.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Horizon</th><th>Coefficient</th><th>Error in the fitting period (no change)</th><th>Error in the fitting period (trend formula)</th></tr>
+</thead>
+<tbody>
+<tr><td>24 hours</td><td class="num">0.70</td><td class="num">2.24%</td><td class="num">1.64%</td></tr>
+<tr><td>48 hours</td><td class="num">1.20</td><td class="num">4.07%</td><td class="num">3.22%</td></tr>
+<tr><td>72 hours</td><td class="num">1.50</td><td class="num">5.61%</td><td class="num">4.68%</td></tr>
+<tr><td>96 hours</td><td class="num">1.50</td><td class="num">7.00%</td><td class="num">6.21%</td></tr>
+<tr><td>7 days</td><td class="num">1.20</td><td class="num">10.06%</td><td class="num">9.74%</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Averages over past points in time, three days apart. All forecast hours are before 2026-12-14 07:00 UTC</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s3"><header class="sec-head"><h2>2. Errors far below no change and slightly below the trend formula</h2><p class="lede">The model was the most accurate at every horizon, but the trend formula alone gives most of the advantage one day ahead.</p></header><div class="prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Horizon</th><th>Chronos-3 Base</th><th>Trend formula</th><th>No change</th><th>Against the trend formula</th><th>Against no change</th><th>Forecasts compared</th></tr>
+</thead>
+<tbody>
+<tr><td>24 hours</td><td class="num"><b>1.45%</b></td><td class="num">1.51%</td><td class="num">2.10%</td><td class="num">4% lower</td><td class="num">31% lower</td><td class="num">87,891 (5 runs)</td></tr>
+<tr><td>48 hours</td><td class="num"><b>2.80%</b></td><td class="num">2.97%</td><td class="num">3.80%</td><td class="num">6% lower</td><td class="num">26% lower</td><td class="num">70,284 (4 runs)</td></tr>
+<tr><td>72 hours</td><td class="num"><b>4.10%</b></td><td class="num">4.44%</td><td class="num">5.22%</td><td class="num">8% lower</td><td class="num">21% lower</td><td class="num">52,713 (3 runs)</td></tr>
+<tr><td>96 hours</td><td class="num"><b>5.26%</b></td><td class="num">5.70%</td><td class="num">6.42%</td><td class="num">8% lower</td><td class="num">18% lower</td><td class="num">35,142 (2 runs)</td></tr>
+<tr><td>7 days (backtest)</td><td class="num"><b>8.73%</b></td><td class="num">9.36%</td><td class="num">9.57%</td><td class="num">7% lower</td><td class="num">9% lower</td><td class="num">17,571 (1 run)</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 2.</b> Mean error of P50 by horizon. Lower is more accurate. The 7-day row is one backtest and the others are production forecasts</p>
+<p>The difference from no change became smaller at longer horizons, and the difference from the trend formula grew a little. The model was more accurate than the trend formula at every point in time I compared, but the difference is a single-digit percentage. For GPU types alone, the 24-hour errors were almost the same: 0.79% for the model and 0.81% for the trend formula.</p>
+<p>No change was a weak comparison because of how Spot prices move. The EC2 documentation says that <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-spot-instances.html" target="_blank" rel="noopener">the Spot price is adjusted gradually based on long-term supply and demand</a>. In the history I collected, the median correlation between the change of one day and the change of the next was 0.63. A price that fell yesterday often falls today as well, so continuing the last change is enough to cut the error a lot.</p>
+<h3>The difference on series that stopped moving</h3>
+<div class="scroll"><table>
+<thead>
+<tr><th>Actual change in 24 hours</th><th>Share</th><th>Chronos-3 Base</th><th>Trend formula</th><th>No change</th></tr>
+</thead>
+<tbody>
+<tr><td>Under 1%</td><td class="num">36%</td><td class="num">0.67%</td><td class="num">0.82%</td><td class="num"><b>0.42%</b></td></tr>
+<tr><td>1% to under 2%</td><td class="num">21%</td><td class="num"><b>1.14%</b></td><td class="num">1.25%</td><td class="num">1.47%</td></tr>
+<tr><td>2% to under 5%</td><td class="num">34%</td><td class="num">1.89%</td><td class="num"><b>1.85%</b></td><td class="num">3.26%</td></tr>
+<tr><td>5% or more</td><td class="num">9%</td><td class="num">3.75%</td><td class="num"><b>3.63%</b></td><td class="num">6.04%</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 3.</b> Mean error of the 24-hour forecasts by the size of the actual change. The bold value is the lowest error of the row</p>
+<p>The model beat the trend formula on series whose price hardly moved. The trend formula added the last change to series that had stopped moving, and the model predicted a smaller change. On series that moved 2% or more, the trend formula was slightly more accurate. These groups were formed after the results were known, so they cannot be used to choose a method before forecasting.</p>
+<h3>The small advantage of Large for twice the time and memory</h3>
+<p>The model card describes Base as the size that gives near-best accuracy at about half the cost of <a href="https://huggingface.co/amazon/chronos-3-large" target="_blank" rel="noopener">Large</a>. I ran both models at the same past point in time, and Large used about twice the processing time and GPU memory but lowered the error by 2.5% at most. That did not meet the condition for switching that I had set beforehand (10% or more lower on all four items), so I keep using Base.</p>
+<details class="more"><summary><span>Errors of GPU and general types by horizon, with a linear regression</span></summary><div class="more-body prose">
+<p>I also compared a linear regression on the seven daily changes of the last 7 days instead of one coefficient. Overall it was slightly more accurate than the trend formula, which made the difference from the model smaller, and on GPU types it was less accurate than the trend formula.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Horizon</th><th>Types</th><th>Forecasts</th><th>Chronos-3 Base</th><th>Trend formula</th><th>Linear regression</th><th>No change</th></tr>
+</thead>
+<tbody>
+<tr><td>24 hours</td><td>All</td><td class="num">87,891</td><td class="num">1.451%</td><td class="num">1.505%</td><td class="num">1.496%</td><td class="num">2.100%</td></tr>
+<tr><td>24 hours</td><td>GPU</td><td class="num">3,491</td><td class="num">0.793%</td><td class="num">0.805%</td><td class="num">0.855%</td><td class="num">1.441%</td></tr>
+<tr><td>24 hours</td><td>General</td><td class="num">84,400</td><td class="num">1.478%</td><td class="num">1.533%</td><td class="num">1.522%</td><td class="num">2.128%</td></tr>
+<tr><td>48 hours</td><td>All</td><td class="num">70,284</td><td class="num">2.799%</td><td class="num">2.965%</td><td class="num">2.932%</td><td class="num">3.796%</td></tr>
+<tr><td>48 hours</td><td>GPU</td><td class="num">2,764</td><td class="num">1.558%</td><td class="num">1.608%</td><td class="num">1.750%</td><td class="num">2.788%</td></tr>
+<tr><td>72 hours</td><td>All</td><td class="num">52,713</td><td class="num">4.104%</td><td class="num">4.438%</td><td class="num">4.336%</td><td class="num">5.217%</td></tr>
+<tr><td>72 hours</td><td>GPU</td><td class="num">2,073</td><td class="num">2.391%</td><td class="num">2.558%</td><td class="num">2.717%</td><td class="num">4.078%</td></tr>
+<tr><td>96 hours</td><td>All</td><td class="num">35,142</td><td class="num">5.255%</td><td class="num">5.699%</td><td class="num">5.547%</td><td class="num">6.424%</td></tr>
+<tr><td>96 hours</td><td>GPU</td><td class="num">1,382</td><td class="num">3.245%</td><td class="num">3.747%</td><td class="num">3.784%</td><td class="num">5.290%</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Mean errors of the production forecasts. Series with less than 7 days of history were left out for all four methods, because the regression cannot be calculated for them</p>
+</div></details>
+<details class="more"><summary><span>Errors, processing time and memory of Base and Large</span></summary><div class="more-body prose">
+<div class="scroll"><table>
+<thead>
+<tr><th>Item</th><th>Base</th><th>Large</th><th>Difference of Large</th></tr>
+</thead>
+<tbody>
+<tr><td>GPU types, 24-hour error</td><td class="num">1.374%</td><td class="num">1.355%</td><td class="num">1.4% lower</td></tr>
+<tr><td>GPU types, 7-day error</td><td class="num">7.058%</td><td class="num">6.883%</td><td class="num">2.5% lower</td></tr>
+<tr><td>General types, 24-hour error</td><td class="num">1.575%</td><td class="num">1.566%</td><td class="num">0.6% lower</td></tr>
+<tr><td>General types, 7-day error</td><td class="num">8.823%</td><td class="num">8.775%</td><td class="num">0.5% lower</td></tr>
+<tr><td>Total processing time</td><td class="num">272 s</td><td class="num">616 s</td><td class="num">2.3 times</td></tr>
+<tr><td>GPU memory</td><td class="num">2,964 MB</td><td class="num">5,728 MB</td><td class="num">1.9 times</td></tr>
+<tr><td>Model file</td><td class="num">947 MB</td><td class="num">3.02 GB</td><td class="num">3.2 times</td></tr>
+</tbody>
+</table></div>
+<p class="cap">One forecast each of 17,571 series as of 2026-12-14, on g6.xlarge</p>
+<p>I compared them once at one point in time, so compare the two sizes again on other data. I did not run Small or anything smaller.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s4"><header class="sec-head"><h2>3. Narrower price ranges at a similar hit rate</h2><p class="lede">The model's ranges were 6% to 10% narrower than ranges built from the trend formula's past errors, at a similar or slightly higher hit rate.</p></header><div class="prose">
+<p>To set a budget or a maximum price, you need a range more than a single value. The trend formula can give a range too, by adding the 10% and 90% quantiles of its past errors, so I compared the two under the same conditions.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Horizon</th><th>Hit rate of the model</th><th>Range width of the model</th><th>Hit rate of the trend range</th><th>Width of the trend range</th></tr>
+</thead>
+<tbody>
+<tr><td>24 hours</td><td class="num">83%</td><td class="num"><b>5.0%</b></td><td class="num">83%</td><td class="num">5.5%</td></tr>
+<tr><td>48 hours</td><td class="num">84%</td><td class="num"><b>10.0%</b></td><td class="num">83%</td><td class="num">10.9%</td></tr>
+<tr><td>72 hours</td><td class="num">85%</td><td class="num"><b>15.0%</b></td><td class="num">82%</td><td class="num">16.0%</td></tr>
+<tr><td>96 hours</td><td class="num">86%</td><td class="num"><b>19.8%</b></td><td class="num">84%</td><td class="num">21.9%</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 4.</b> Ranges between P10 and P90. The width is the mean share of the current price, and the expected hit rate is 80%</p>
+<p>The model's hit rate was 3 to 6 percentage points above the expected value, so its ranges were a little wide. Some series still leave the range. On series that moved 5% or more in 24 hours, the hit rate fell to about 43%.</p>
+<figure class="fig"><div class="canvas wide"><img src="amazon-chronos-3-base-ec2-spot-price-forecast-assets/fig03-two-forecasts-en.png" alt="Two series in us-east-1c with the 7-day forecast made on December 21 and the actual prices. The actual price of g6.xlarge fell within the forecast range; the actual price of c7i.12xlarge kept falling after the forecast expected a rebound and left the range at the bottom" width="1280" height="540" loading="lazy"></div><figcaption><b>Figure 3.</b> Forecasts made at 2026-12-21 09:00 UTC and the actual prices after that (us-east-1c). The left one is from the series with a 96-hour error near the median, the right one from the series that left the range</figcaption></figure>
+<p>For the series on the right, the model expected the price to return to its recent average, but the actual price kept falling. Showing only P50 on the screen would hide such cases, so the app shows the range and the past hit rate with it.</p>
+<h3>The exception of placement scores with a few days of history</h3>
+<p>I also forecast <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/how-sps-works.html" target="_blank" rel="noopener">Spot placement scores</a> (integers from 1 to 10) with the same model, and the result was different. I started collecting the scores on December 20, so there were only a few days of history to give the model. The 24-hour error was 11.5% for the model and 12.0% for no change, and on two of the five days no change was more accurate. The hit rate was 97%, which means the ranges were too wide.</p>
+<p>I could not tell whether this comes from the short history or from the nature of integer scores. Until I compare again with a longer history, I treat the score forecasts as a reference only.</p>
+<details class="more"><summary><span>Loss values of the ranges, and ranges that follow each series' variation</span></summary><div class="more-body prose">
+<p>To compare width and hit rate in one value, I also calculated the quantile loss of P10, P50 and P90. Lower is better. I built two kinds of trend ranges: one with the same width for every series, and one with a width that follows the variation of each series over the last 14 days.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Horizon</th><th>Method</th><th>Hit rate</th><th>Range width</th><th>Quantile loss</th></tr>
+</thead>
+<tbody>
+<tr><td>24 hours</td><td>Chronos-3 Base</td><td class="num">82.6%</td><td class="num">4.97%</td><td class="num">0.941</td></tr>
+<tr><td>24 hours</td><td>Trend formula, same width</td><td class="num">82.8%</td><td class="num">5.48%</td><td class="num">1.026</td></tr>
+<tr><td>24 hours</td><td>Trend formula, by variation</td><td class="num">84.5%</td><td class="num">5.92%</td><td class="num">1.015</td></tr>
+<tr><td>96 hours</td><td>Chronos-3 Base</td><td class="num">86.3%</td><td class="num">19.78%</td><td class="num">3.345</td></tr>
+<tr><td>96 hours</td><td>Trend formula, same width</td><td class="num">83.5%</td><td class="num">21.86%</td><td class="num">3.781</td></tr>
+<tr><td>96 hours</td><td>Trend formula, by variation</td><td class="num">86.3%</td><td class="num">22.39%</td><td class="num">3.685</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Means of 87,569 forecasts at 24 hours and 34,882 at 96 hours. The loss is a percentage of the actual price, averaged over the three quantiles</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s5"><header class="sec-head"><h2>4. The structure of a Spot GPU server created and removed every hour</h2><p class="lede">The computation takes a few minutes an hour, so the GPU server is not kept on but created on a Spot node for each forecast.</p></header><div class="prose">
+<figure class="fig"><div class="canvas wide"><img src="amazon-chronos-3-base-ec2-spot-price-forecast-assets/fig04-spot-gpu-architecture-en.png" alt="Diagram: the GPU server job on Amazon EKS creates a server Pod at minute 22, Karpenter requests a node from EC2, the new Spot GPU node downloads the model and the image from S3, the forecast job that starts at minute 25 sends 23 requests and a finish request, and the empty node is removed after 30 seconds" width="1280" height="600" loading="lazy"></div><figcaption><b>Figure 4.</b> The structure of the Spot GPU server and the order that repeats every hour</figcaption></figure>
+<p>When the CronJob creates the server Pod at minute 22, no node fits it, so Karpenter requests a new one. The server copies the model from S3 and loads it onto the GPU. The forecast job starts at minute 25, waits until the server is ready, sends its requests and tells the server to end after the last computation. Karpenter removes the node 30 seconds after it is empty.</p>
+<p>I separated the server from the forecast job because of permissions and cost. If the forecast job changed the number of server Pods itself, it would need permission to change the cluster, and the GPU would keep running if the job stopped halfway. In this structure the forecast job only asks the server to end over HTTP, and the time limits of the server and the node cap the cost.</p>
+<p>The allowed types are xlarge and 2xlarge of g6 and g5. The placement score for the Seoul Region, looked up on 2026-12-24, was 1 when I asked for g6.xlarge alone and 9 when I asked for the four types together. The model uses about 3 GB of GPU memory, so it runs on all four. When both Spot and On-Demand are allowed, <a href="https://karpenter.sh/docs/concepts/nodepools/" target="_blank" rel="noopener">Karpenter requests Spot first and creates On-Demand nodes when there is none</a>.</p>
+<h3>Settings for interruptions and failures</h3>
+<div class="scroll"><table>
+<thead>
+<tr><th>Situation</th><th>What happens</th><th>Setting</th></tr>
+</thead>
+<tbody>
+<tr><td>No Spot capacity</td><td>Runs on an On-Demand node</td><td>Both capacity types allowed in the NodePool</td></tr>
+<tr><td>The Spot node is reclaimed</td><td>Creates the server again on a new node and resends from the unfinished request</td><td>A <code>podFailurePolicy</code> that does not count a reclaimed Pod as a failure</td></tr>
+<tr><td>The server is not ready within 20 minutes</td><td>Skips the forecast of that hour, and the screen keeps the previous one</td><td>Waiting time of the forecast job</td></tr>
+<tr><td>The forecast job stops halfway</td><td>The server ends by itself after 10 minutes without a request</td><td>Idle time limit of the server</td></tr>
+<tr><td>The server does not end</td><td>The job ends after 40 minutes and the node after 1 hour</td><td><code>activeDeadlineSeconds</code>, <code>expireAfter</code></td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 5.</b> What happens in each situation, and the setting behind it. Only the second one has occurred in production</p>
+<details class="more"><summary><span>Main settings of the NodePool and the CronJob</span></summary><div class="more-body prose">
+<p>These are only the parts of the manifests in the <a href="https://github.com/whchoi98/spot-monitor" target="_blank" rel="noopener">repository</a> that concern this structure.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># NodePool (karpenter.sh/v1)
+spec:
+  template:
+    spec:
+      requirements:
+        - { key: karpenter.sh/capacity-type, operator: In, values: [spot, on-demand] }
+        - { key: karpenter.k8s.aws/instance-family, operator: In, values: [g6, g5] }
+        - { key: karpenter.k8s.aws/instance-size, operator: In, values: [xlarge, 2xlarge] }
+      expireAfter: 1h
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 30s
+  limits:
+    nvidia.com/gpu: "1"
+---
+# CronJob of the GPU server (batch/v1)
+spec:
+  schedule: "22 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 2400
+      podFailurePolicy:
+        rules:
+          - action: Ignore
+            onPodConditions:
+              - { type: DisruptionTarget, status: "True" }</code></pre></div>
+</div></details>
+<details class="more"><summary><span>The download path of the model, and access limits</span></summary><div class="more-body prose">
+<p>The node is new every hour, so the model file and the container image are downloaded again every hour. Both go through an S3 gateway endpoint, so there is no data processing charge of a NAT gateway. According to the AWS documentation, <a href="https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html" target="_blank" rel="noopener">there is no additional charge for gateway endpoints</a>.</p>
+<p>The server only uses the model file copied to S3 beforehand and does not connect to Hugging Face while running. A NetworkPolicy allows connections from the Pods of the forecast job only. The API that serves visitors cannot connect to the GPU server, so the GPU cost stays the same when there are more visitors.</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s6"><header class="sec-head"><h2>5. The usefulness of Spot GPUs in the run records</h2><p class="lede">The monthly cost fell below a tenth of always-on On-Demand, and no forecast was missed in the hour when Spot was reclaimed.</p></header><div class="prose">
+<p>I checked the 44 runs scheduled over two days in CloudTrail and the logs. All 44 ran on Spot nodes and forecast all 18,162 series of prices and placement scores, and a run used a node for 10 minutes on average.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>How it runs</th><th>On-Demand</th><th>Spot</th></tr>
+</thead>
+<tbody>
+<tr><td>Always on (one g6.xlarge)</td><td class="num">722 USD</td><td class="num">356 USD</td></tr>
+<tr><td>Only while forecasting</td><td class="num">142 USD</td><td class="num"><b>68 USD</b></td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 6.</b> Monthly instance cost in the Seoul Region (730 hours). The bold value scales up the 4.11 USD that the 44 runs cost by their node time and the Spot prices at the time. The others are calculated for comparison</p>
+<p>Turning the server off saved more than Spot did. Even with On-Demand, running only while forecasting cuts the cost by 80%, and Spot halves what is left.</p>
+<h3>A node reclaimed just before the first request</h3>
+<p>There were two interruptions. One came while a server with the model loaded was waiting for its first request. Karpenter requested a new node in another Availability Zone 14 seconds after the server received the signal to end, and the new server was ready 2 minutes 6 seconds after that. The forecast of that hour finished about 2 minutes 30 seconds later than usual, with no series missing.</p>
+<p>The other was recorded after the computation had ended and the node had been removed, so it had no effect. No node has been reclaimed in the middle of a request yet, so I have checked the resending of unfinished requests in unit tests only.</p>
+<h3>Speed set by the GPU type more than by the number of vCPUs</h3>
+<div class="scroll"><table>
+<thead>
+<tr><th>Type</th><th>GPU</th><th>vCPU</th><th>1,024 series</th><th>Computation of one run</th><th>Runs</th></tr>
+</thead>
+<tbody>
+<tr><td>g6.xlarge</td><td>NVIDIA L4</td><td class="num">4</td><td class="num">14.6 s</td><td class="num">254 s</td><td class="num">14</td></tr>
+<tr><td>g6.2xlarge</td><td>NVIDIA L4</td><td class="num">8</td><td class="num">14.6 s</td><td class="num">257 s</td><td class="num">11</td></tr>
+<tr><td>g5.xlarge</td><td>NVIDIA A10G</td><td class="num">4</td><td class="num"><b>9.4 s</b></td><td class="num"><b>165 s</b></td><td class="num">19</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 7.</b> Median processing time by instance type</p>
+<p>At first I assumed that the CPU limited the speed, because the Pod used 995m of CPU while forecasting, which is all of one core. The run records did not agree. g6.2xlarge has twice the vCPUs and was not faster, while g5.xlarge has a different GPU and needed about 35% less computation time.</p>
+<p>I still did not fix the type to g5.xlarge. The computation takes less than half of the time a node is used, so even with the faster GPU a run cost slightly more than on g6.xlarge, which has a lower price per hour. I leave the choice to <a href="https://karpenter.sh/docs/faq/" target="_blank" rel="noopener">an allocation strategy that weighs the price and the chance of interruption together</a>.</p>
+<details class="more"><summary><span>What the node time consists of</span></summary><div class="more-body prose">
+<p>These are averages of the 19 runs after I moved the start of the server from minute 20 to minute 22. I moved it because the server was ready before the forecast job and had to wait.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Part</th><th>Average time</th><th>What is done</th></tr>
+</thead>
+<tbody>
+<tr><td>Preparation</td><td class="num">145 s</td><td>Creating the node, downloading the image and the model, loading the model</td></tr>
+<tr><td>Waiting</td><td class="num">55 s</td><td>Start of the forecast job and reading of 90 days of history</td></tr>
+<tr><td>Requests</td><td class="num">297 s</td><td>23 requests, of which 236 s are computation</td></tr>
+<tr><td>Cleanup</td><td class="num">58 s</td><td>End of the server, check for an empty node and removal</td></tr>
+</tbody>
+</table></div>
+<p class="cap">The average 9.2 minutes from the request of the node to its removal, split into parts</p>
+<p>The container image still leaves time to save. With PyTorch 2.14 or later, the library builds its GPU kernel with a C compiler on first use. My image has no compiler, so every run logged a warning that it uses a slower path. The speeds in this post were measured in that state.</p>
+</div></details>
+<details class="more"><summary><span>Processing time by request size and batch size</span></summary><div class="more-body prose">
+<p>These are the times to forecast series of 2,160 values on g6.xlarge (NVIDIA L4). I measured each request size 3 times and each batch size 2 times.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Series in the request</th><th>Batch size</th><th>Processing time</th><th>Peak GPU memory</th></tr>
+</thead>
+<tbody>
+<tr><td class="num">128</td><td class="num">256</td><td class="num">1.93 s</td><td class="num">Not recorded</td></tr>
+<tr><td class="num">256</td><td class="num">256</td><td class="num">3.90 s</td><td class="num">Not recorded</td></tr>
+<tr><td class="num">512</td><td class="num">256</td><td class="num">7.77 s</td><td class="num">Not recorded</td></tr>
+<tr><td class="num">1,024</td><td class="num">256</td><td class="num">15.58 s</td><td class="num">3,280 MB</td></tr>
+<tr><td class="num">1,024</td><td class="num">128</td><td class="num">15.4 s</td><td class="num">Not recorded</td></tr>
+<tr><td class="num">1,024</td><td class="num">512</td><td class="num">16.3 s</td><td class="num">6,044 MB</td></tr>
+<tr><td class="num">1,024</td><td class="num">1,024</td><td class="num">17.2 s</td><td class="num">12,764 MB</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Measured on 2026-12-21. The values by request size are medians. The request body for 1,024 series was 13.98 MB and the response 8.99 MB</p>
+</div></details>
+</div></section>
+
+<section class="sec" id="en-s7"><header class="sec-head"><h2>6. An adoption order based on a trend formula, and the strengths and industries of Chronos-3 Base</h2><p class="lede">I recommend measuring the error of a trend formula first and adding Chronos-3 Base when you have many series or need price ranges.</p></header><div class="prose">
+<ol>
+<li>Calculate the errors of no change and of a trend formula on the history you have. Set the coefficients only from values before the evaluation period.</li>
+<li>Run Base on the same points in time and the same series, and compare errors and ranges. Check at several past points in time that the order stays the same.</li>
+<li>If you adopt the model, first build a structure that runs only while forecasting, and then allow Spot on top of it. In production, keep one forecast a day and compare it with the actual values.</li>
+</ol>
+<p>Creating and removing a Spot GPU every hour fits work whose results are stored ahead of time. If you have to forecast at each user request, users would wait the two minutes or more of preparation, so you need a server that is always on.</p>
+<h3>Conditions that do not fit, and what could change the conclusion</h3>
+<p>If you only need one value a day ahead, a trend formula is enough. On data with a few days of history, I could not confirm an advantage. According to the model card, Chronos-3 does not support fine-tuning yet, so it does not fit either when you have to train further on your own data.</p>
+<p>I checked the production forecasts for only five days and the Spot runs for only two. The prices of the series move in similar ways, so there are far fewer independent samples than forecasts, and I did not compare other time series models. The cost and the frequency of interruptions can differ when Spot capacity is short.</p>
+<p>I checked the 7-day forecast at only one past point in time, and the first result for one made in production comes on December 28. If it differs much from the last row of Table 2, the judgment on forecasts one week ahead has to change.</p>
+<h3>Strengths of Chronos-3 Base: accuracy and ranges without training</h3>
+<p>Even with these limits, Spot Monitor keeps using Base because of the following strengths.</p>
+<ul>
+<li><b>Forecasts without training</b>: I did not train a model or tune a coefficient for any series. When a new instance type is added, there is no model to train again.</li>
+<li><b>The lowest average error at every horizon</b>: From one day to one week ahead, it was more accurate than the trend formula and no change (Table 2). One forecast gives the values for all horizons, with no separate coefficient for each.</li>
+<li><b>A price range together with the value</b>: It forecasts P10 and P90 as well. The range was narrower than the one built from the trend formula, with similar or slightly higher coverage (Table 4).</li>
+<li><b>A calculation that fits on one small GPU</b>: It uses little GPU memory, so a single g6 or g5 xlarge forecasts every series within minutes. Being able to allow several instance types also helped when running on Spot.</li>
+<li><b>Model files you can run yourself</b>: The model files, under the Apache-2.0 license, are copied to S3 and pinned to one revision. There is no call to an external API, so there is no fee per call and the model does not change without notice.</li>
+</ul>
+<h3>Industries that match these strengths, with example uses</h3>
+<p>These strengths fit work with many series to forecast, a history of several weeks or more, and a need for ranges.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Industry</th><th>What to forecast</th><th>Example use</th><th>Reference</th></tr>
+</thead>
+<tbody>
+<tr><td>Retail, e-commerce</td><td>Sales per product and store</td><td>Sets order quantities from the sales of the coming weeks and safety stock from a high quantile</td><td><a href="https://aws.amazon.com/blogs/machine-learning/how-decathlon-runs-demand-forecasting-at-scale-with-chronos-2/" target="_blank" rel="noopener">Weekly sales forecasts at Decathlon</a> (Chronos-2)</td></tr>
+<tr><td>Energy, manufacturing</td><td>Power demand per region, power use of equipment</td><td>Adjusts power purchases and equipment run times to the peak demand of the next day</td><td>Power demand example in the <a href="https://www.amazon.science/blog/introducing-chronos-3-steering-forecasts-with-natural-language" target="_blank" rel="noopener">Chronos-3 announcement</a></td></tr>
+<tr><td>Transportation, rail</td><td>Use of stations and lines, ticket sales</td><td>Finds the crowded hours in advance and assigns trains and staff</td><td><a href="https://aws.amazon.com/blogs/machine-learning/how-deutsche-bahn-redefines-forecasting-using-chronos-models-now-available-on-amazon-bedrock-marketplace/" target="_blank" rel="noopener">Station utilization example of Deutsche Bahn</a> (Chronos-Bolt)</td></tr>
+<tr><td>Cloud operations</td><td>CPU use of servers, request counts, Spot prices</td><td>Adds servers before usage grows and chooses the time and Region for batch jobs</td><td>The measurements in this post (Spot prices), CPU demand example in the Chronos-3 announcement</td></tr>
+<tr><td>Healthcare</td><td>Visits per hospital</td><td>Plans beds and staffing around changes by weekday and season</td><td>Demand forecasting use cases in the <a href="https://docs.aws.amazon.com/sagemaker/latest/dg/jumpstart-solutions.html" target="_blank" rel="noopener">SageMaker AI documentation</a></td></tr>
+<tr><td>Finance</td><td>Monthly revenue, project costs</td><td>Sets the base of a budget from P50 and the reserve from the range</td><td>Tests of Deutsche Bahn on construction costs and station shop revenue (Chronos-Bolt)</td></tr>
+</tbody>
+</table></div>
+<p class="cap"><b>Table 8.</b> Example uses by industry. I based them on the material in the last column, and Spot prices are the only ones I measured myself</p>
+<p>The models in the published cases are earlier generations, and the results differed with and without fine-tuning. Whatever the industry, compare against a trend formula on your own data first.</p>
+<p>According to the <a href="https://huggingface.co/amazon/chronos-3-base" target="_blank" rel="noopener">model card</a>, Chronos-3 can also take values known in advance, such as promotion schedules or holidays, and forecasts the sum and maximum over a whole period directly. The Small size and below also run on CPUs. I did not measure these features or the smaller sizes this time.</p>
+<details class="more"><summary><span>Conditions and results of the published cases: Decathlon, Deutsche Bahn</span></summary><div class="more-body prose">
+<p>Decathlon forecasts the weekly sales of up to 25,000 products per supply zone, 12 and 52 weeks ahead. According to the post on the AWS blog, Chronos-2 without fine-tuning matched or surpassed the previous model, which was retrained every week. In production, a model fine-tuned every 6 months runs on CPU instances.</p>
+<p>Deutsche Bahn built a forecasting API shared by teams across the company and tested it on two sets of data. The model without fine-tuning was more accurate than the established statistical methods in only one of the tests. Chronos-3 does not support fine-tuning yet, so on data like the second test the existing methods may be better.</p>
+<div class="scroll"><table>
+<thead>
+<tr><th>Test</th><th>AutoARIMA</th><th>Chronos-Bolt, no fine-tuning</th><th>Chronos-Bolt, fine-tuned</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td class="num">0.202</td><td class="num">0.195</td><td class="num">0.181</td></tr>
+<tr><td>2</td><td class="num">0.130</td><td class="num">0.185</td><td class="num">0.127</td></tr>
+</tbody>
+</table></div>
+<p class="cap">Errors (SMAPE) taken from the table in the AWS blog post. Lower is more accurate, and for Chronos-Bolt this is the lower of the Small and Base sizes</p>
+</div></details>
+<h3>The website and repository of Spot Monitor</h3>
+<ul>
+<li><b>Website</b>: <a href="https://spot-monitor.whchoi.net/" target="_blank" rel="noopener">spot-monitor.whchoi.net</a> opens without a login. The "Forecast" menu has the 7-day forecasts, updated every hour, and the errors of past forecasts, and the "<a href="https://spot-monitor.whchoi.net/architecture" target="_blank" rel="noopener">Architecture</a>" menu shows the flows of Figure 1 step by step.</li>
+<li><b>Repository</b>: <a href="https://github.com/whchoi98/spot-monitor" target="_blank" rel="noopener">github.com/whchoi98/spot-monitor</a> has the whole code. <code>serving/chronos</code> is the GPU server that runs the model, and <code>infra/k8s</code> has the manifests of the NodePool and the CronJobs.</li>
+</ul>
+</div></section>
+</div>
+<section class="sec" id="sources"><header class="sec-head"><h2><span class="l-ko">참고 자료</span><span class="l-en">References</span></h2></header><div class="prose">
+<div class="scroll"><table class="src-t"><thead><tr><th>No.</th><th><span class="l-ko">출처</span><span class="l-en">Source</span></th><th><span class="l-ko">종류</span><span class="l-en">Kind</span></th><th><span class="l-ko">확인한 날</span><span class="l-en">Checked</span></th></tr></thead>
+<tbody>
+<tr id="src-1"><td class="num"><b>1</b></td><td class="t"><a href="https://huggingface.co/amazon/chronos-3-base" target="_blank" rel="noopener">amazon/chronos-3-base</a></td><td class="nowrap"><span class="l-ko">모델 카드</span><span class="l-en">Model card</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-2"><td class="num"><b>2</b></td><td class="t"><a href="https://huggingface.co/amazon/chronos-3-large" target="_blank" rel="noopener">amazon/chronos-3-large</a></td><td class="nowrap"><span class="l-ko">모델 카드</span><span class="l-en">Model card</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-3"><td class="num"><b>3</b></td><td class="t"><a href="https://github.com/amazon-science/chronos-forecasting" target="_blank" rel="noopener">amazon-science/chronos-forecasting</a></td><td class="nowrap"><span class="l-ko">소스 저장소</span><span class="l-en">Source repository</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-4"><td class="num"><b>4</b></td><td class="t"><a href="https://pypi.org/project/chronos-forecasting/3.0.0/" target="_blank" rel="noopener">chronos-forecasting 3.0.0</a></td><td class="nowrap"><span class="l-ko">패키지</span><span class="l-en">Package</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-spot-instances.html" target="_blank" rel="noopener">Spot Instances</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-spot-instances-history.html" target="_blank" rel="noopener">View Spot Instance pricing history</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/how-sps-works.html" target="_blank" rel="noopener">How Spot placement score works</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://karpenter.sh/docs/concepts/nodepools/" target="_blank" rel="noopener">NodePools</a></td><td class="nowrap"><span class="l-ko">Karpenter 문서</span><span class="l-en">Karpenter docs</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://karpenter.sh/docs/faq/" target="_blank" rel="noopener">Frequently Asked Questions</a></td><td class="nowrap"><span class="l-ko">Karpenter 문서</span><span class="l-en">Karpenter docs</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html" target="_blank" rel="noopener">Gateway endpoints for Amazon S3</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://www.amazon.science/blog/introducing-chronos-3-steering-forecasts-with-natural-language" target="_blank" rel="noopener">Introducing Chronos-3: Steering forecasts with natural language</a></td><td class="nowrap"><span class="l-ko">Amazon Science 블로그</span><span class="l-en">Amazon Science blog</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-12"><td class="num"><b>12</b></td><td class="t"><a href="https://aws.amazon.com/blogs/machine-learning/how-decathlon-runs-demand-forecasting-at-scale-with-chronos-2/" target="_blank" rel="noopener">How Decathlon runs demand forecasting at scale with Chronos-2</a></td><td class="nowrap"><span class="l-ko">AWS 블로그</span><span class="l-en">AWS blog</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-13"><td class="num"><b>13</b></td><td class="t"><a href="https://aws.amazon.com/blogs/machine-learning/how-deutsche-bahn-redefines-forecasting-using-chronos-models-now-available-on-amazon-bedrock-marketplace/" target="_blank" rel="noopener">How Deutsche Bahn redefines forecasting using Chronos models</a></td><td class="nowrap"><span class="l-ko">AWS 블로그</span><span class="l-en">AWS blog</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-14"><td class="num"><b>14</b></td><td class="t"><a href="https://docs.aws.amazon.com/sagemaker/latest/dg/jumpstart-solutions.html" target="_blank" rel="noopener">End-to-end JumpStart solution templates</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">AWS docs</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-15"><td class="num"><b>15</b></td><td class="t"><a href="https://spot-monitor.whchoi.net/" target="_blank" rel="noopener">Spot Monitor</a></td><td class="nowrap"><span class="l-ko">이 글에서 측정한 웹 앱</span><span class="l-en">Web app measured in this post</span></td><td class="nowrap num">2026-12-26</td></tr>
+<tr id="src-16"><td class="num"><b>16</b></td><td class="t"><a href="https://github.com/whchoi98/spot-monitor" target="_blank" rel="noopener">whchoi98/spot-monitor</a></td><td class="nowrap"><span class="l-ko">이 글의 소스 저장소</span><span class="l-en">Source of this project</span></td><td class="nowrap num">2026-12-26</td></tr>
+</tbody></table></div>
+</div></section>
+<footer class="foot">
+<h2><span class="l-ko">이 글에 대하여</span><span class="l-en">About this post</span></h2>
+<ul>
+<li><span class="l-ko"><b>글쓴이</b> 최우형 (WooHyung Choi)</span><span class="l-en"><b>Author</b> WooHyung Choi</span></li>
+</ul>
+<p><span class="l-ko">이 글의 수치는 필자가 운영하는 Spot Monitor에서 2026년 12월 21일부터 26일까지 측정하고 계산한 값입니다. 가격은 버지니아 북부, 오레곤, 도쿄, 서울 리전의 Linux Spot 가격이고 GPU 서버는 서울 리전에서 실행했습니다.</span><span class="l-en">The numbers in this post were measured and calculated from December 21 to 26, 2026, on Spot Monitor, which I run. The prices are Linux Spot prices in the N. Virginia, Oregon, Tokyo and Seoul Regions, and the GPU server ran in the Seoul Region.</span></p>
+<p><span class="l-ko">모델은 Hugging Face의 amazon/chronos-3-base를 리비전 b65dbfd2로, amazon/chronos-3-large를 리비전 712f5c0e로 고정해 사용했습니다. 라이브러리는 chronos-forecasting 3.0.0과 PyTorch 2.16.0입니다.</span><span class="l-en">The models are amazon/chronos-3-base at revision b65dbfd2 and amazon/chronos-3-large at revision 712f5c0e from Hugging Face. The libraries are chronos-forecasting 3.0.0 and PyTorch 2.16.0.</span></p>
+<p><span class="l-ko">추세식, 선형 회귀, 가격 범위의 비교는 운영에 저장된 가격 이력과 예측 사본으로 2026년 12월 26일에 따로 계산했습니다. 표 2의 7일 줄에서 모델과 변화 없음은 운영 작업이 저장한 값이고 추세식은 따로 계산한 값입니다. 따로 계산한 변화 없음의 오차는 9.60%로 저장된 값과 0.03%포인트 다릅니다.</span><span class="l-en">The comparisons with the trend formula, the linear regression and the price ranges were calculated separately on December 26, 2026, from the price history and the forecast copies stored in production. In the 7-day row of Table 2, the values of the model and of no change are the ones the production job stored, and the trend formula was calculated separately. The separately calculated error of no change is 9.60%, which differs from the stored value by 0.03 percentage points.</span></p>
+<p><span class="l-ko">비용은 CloudTrail에 남은 노드의 요청 시각과 삭제 시각, 요청할 때의 Spot 가격, 2026년 12월에 조회한 온디맨드 단가로 계산했습니다. 인스턴스 요금만 계산했고 디스크와 네트워크, EKS 클러스터 요금은 뺐으며 청구서와 대조하지 않았습니다. Spot 가격과 확보되는 인스턴스 유형에 따라 달라집니다.</span><span class="l-en">The costs were calculated from the request and removal times of the nodes in CloudTrail, the Spot price at the time of each request, and the On-Demand prices looked up in December 2026. They cover the instances only, without disks, network and the EKS cluster fee, and were not checked against a bill. They change with the Spot price and with the instance types that are available.</span></p>
+</footer>
+
+</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  function put(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function mark(id,v){var bs=document.querySelectorAll('#'+id+' button');for(var i=0;i<bs.length;i++){bs[i].setAttribute('aria-pressed',bs[i].getAttribute('data-v')===v?'true':'false')}}
+  function curTheme(){var t=root.getAttribute('data-theme');if(t==='dark'||t==='light')return t;return (window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'}
+  window.setLang=function(v){v=(v==='en')?'en':'ko';root.setAttribute('data-lang',v);root.setAttribute('lang',v);mark('langSeg',v);put('techblogs-lang',v)};
+  window.setTheme=function(v){v=(v==='dark')?'dark':'light';root.setAttribute('data-theme',v);mark('themeSeg',v);put('techblogs-theme',v)};
+  mark('langSeg',root.getAttribute('data-lang')==='en'?'en':'ko'); mark('themeSeg',curTheme());
+  document.getElementById('langSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setLang(v)});
+  document.getElementById('themeSeg').addEventListener('click',function(e){var v=e.target.getAttribute('data-v');if(v)setTheme(v)});
+  /* 블로그 레이아웃이 속성을 직접 바꾸고 이벤트를 보낸다. 버튼 표시와 lang 속성을 맞춘다. */
+  document.addEventListener('langchange',function(){var v=root.getAttribute('data-lang')==='en'?'en':'ko';root.setAttribute('lang',v);mark('langSeg',v)});
+  document.addEventListener('themechange',function(){mark('themeSeg',curTheme())});
+  /* 제목 맞춤: 보이는 언어의 제목이 한 줄에 들어갈 때까지 글자 크기를 줄인다. 30px에서도 넘치면 30px로 두고 줄을 바꾼다 */
+  (function(){var h=document.querySelector('h1');if(!h)return;var MIN=30,raf=0;
+    function fitTitle(){h.style.fontSize='';h.classList.remove('one');
+      var s=h.querySelector(root.getAttribute('data-lang')==='en'?'.l-en':'.l-ko');if(!s)return;
+      var base=parseFloat(getComputedStyle(h).fontSize),avail=h.getBoundingClientRect().width;if(avail<=0||base<=MIN)return;
+      function wide(){return s.getBoundingClientRect().width>avail}
+      h.classList.add('one');
+      if(!wide()){h.classList.remove('one');return}
+      var size=Math.max(MIN,Math.floor(base*avail/s.getBoundingClientRect().width*2)/2);
+      h.style.fontSize=size+'px';
+      while(size>MIN&&wide()){size-=.5;h.style.fontSize=size+'px'}
+      if(wide())h.classList.remove('one')}
+    function later(){cancelAnimationFrame(raf);raf=requestAnimationFrame(fitTitle)}
+    fitTitle();window.addEventListener('resize',later);
+    if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitTitle);
+    if('MutationObserver' in window)new MutationObserver(later).observe(root,{attributes:true,attributeFilter:['data-lang']});
+  })();
+  /* 이동 메뉴: 지금 보이는 절의 링크를 표시하고 메뉴 안에서 그 링크가 보이게 옮긴다 */
+  (function(){var navs=document.querySelectorAll('nav.toc');if(!navs.length||!('IntersectionObserver' in window))return;
+    var links={};for(var n=0;n<navs.length;n++){var as=navs[n].querySelectorAll('a');for(var j=0;j<as.length;j++){var id=as[j].getAttribute('href').slice(1);(links[id]=links[id]||[]).push(as[j])}}
+    var io=new IntersectionObserver(function(es){for(var k=0;k<es.length;k++){if(!es[k].isIntersecting)continue;var ls=links[es[k].target.id]||[];if(!ls.length)continue;
+      for(var m=0;m<navs.length;m++){var on=navs[m].querySelectorAll('a.on');for(var q=0;q<on.length;q++)on[q].classList.remove('on')}
+      for(var r=0;r<ls.length;r++){ls[r].classList.add('on');var p=ls[r].parentNode;p.scrollLeft=Math.max(0,ls[r].offsetLeft-p.clientWidth/3)}}},{rootMargin:'-72px 0px -65% 0px'});
+    for(var id2 in links){var el=document.getElementById(id2);if(el)io.observe(el)}})();
+  /* 접는 상자: 인쇄할 때는 모두 펼친다 */
+  window.addEventListener('beforeprint',function(){var ds=document.querySelectorAll('details.more');for(var i=0;i<ds.length;i++){ds[i].setAttribute('open','')}});
+  function fallbackCopy(t){var a=document.createElement('textarea');a.value=t;a.setAttribute('readonly','');a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(a);return ok}
+  function markCopy(b,ok){b.setAttribute('data-copied',ok?'1':'0');if(!ok)return;b.classList.add('done');clearTimeout(b._t);b._t=setTimeout(function(){b.classList.remove('done')},1600)}
+  document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+    var pre=b.closest('.snippet').querySelector('pre');var txt=pre.innerText.replace(/\n$/,'');
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){markCopy(b,true)},function(){markCopy(b,fallbackCopy(txt))})}
+    else{markCopy(b,fallbackCopy(txt))}});
+})();
+</script>
+</body>
+</html>
