@@ -22,6 +22,7 @@ Jekyll Liquid 레이아웃. 모든 페이지의 HTML 골격과 사이트 크롬(
 
 - 레이아웃 텍스트는 `.l-ko`/`.l-en` 스팬 쌍으로 이중 언어를 제공한다 (html.lang-en 클래스로 전환)
 - report.html의 iframe 격리를 깨지 말 것 - 리포트 HTML을 인라인 삽입하면 사이트 CSS와 충돌한다
+- report.html은 글 주소 끝의 `#sN`(N은 챕터 번호, `#s0`은 리포트의 맨 위)을 읽어 iframe 안의 `ko-sN`이나 `en-sN` 위치로 바깥 창을 스크롤한다 (`chapterTarget`, `scrollToChapter`). 블로그 챗의 출처 링크와 색인(`scripts/build_chat_index.py`)의 조각 id가 이 형식을 사용하므로 리포트의 `section` id 규칙을 바꾸면 함께 고친다
 - 스타일은 `assets/css/main.css`에만 추가. 레이아웃 내 인라인 `<style>` 금지 (default.html의 첫 페인트 스크립트는 예외적 허용)
 - 게시물 순서는 `date` 내림차순 정렬 (`site.pages` 기반 - 이 사이트는 `_posts/` 컬렉션을 쓰지 않는다)
 - 레이아웃 추가/변경 시 이 문서와 `docs/architecture.md`를 갱신한다
