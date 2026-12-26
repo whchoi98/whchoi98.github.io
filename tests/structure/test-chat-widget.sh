@@ -25,3 +25,22 @@ if grep -rnE 'cloudfront\.net|lambda-url\.|amazonaws\.com' _config.yml _layouts/
 else
     pass "no server address other than the public name"
 fi
+
+# --- Functions that need no page ---
+# stderr is kept: a syntax error in the chat block shows up below as unexpected output.
+if command -v node >/dev/null 2>&1; then
+    CHAT_WIDGET_STATUS=0
+    CHAT_WIDGET_CHECKS=$(node tests/structure/chat_widget_checks.mjs 2>&1) || CHAT_WIDGET_STATUS=$?
+    assert_eq "chat_widget_checks.mjs ran to the end" "0" "$CHAT_WIDGET_STATUS"
+    [ -n "$CHAT_WIDGET_CHECKS" ] || fail "chat_widget_checks.mjs produced results" "no output"
+    while IFS='|' read -r status desc reason; do
+        case "$status" in
+            PASS) pass "chat window: $desc" ;;
+            FAIL) fail "chat window: $desc" "$reason" ;;
+            "") ;;
+            *) fail "chat window: unexpected output" "$status $desc $reason" ;;
+        esac
+    done <<< "$CHAT_WIDGET_CHECKS"
+else
+    skip "chat window checks" "node is not installed"
+fi
