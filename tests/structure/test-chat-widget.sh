@@ -60,7 +60,7 @@ INNER_COUNT=$(printf '%s' "$CHAT_BLOCK" | grep -c 'innerHTML\|outerHTML\|insertA
 RENDER_COUNT=$(printf '%s' "$CHAT_BLOCK" | grep -c 'innerHTML = BlogChat.renderAnswer\|innerHTML = ""' || true)
 assert_eq "innerHTML is used only for rendered answers" "$INNER_COUNT" "$RENDER_COUNT"
 [ "$RENDER_COUNT" -ge 1 ] && pass "the answer is drawn through renderAnswer" || fail "the answer is drawn through renderAnswer" "no innerHTML = BlogChat.renderAnswer line"
-if printf '%s' "$CHAT_BLOCK" | grep -qE 'localStorage|document\.cookie|eval\(|new Function'; then
+if grep -qE 'localStorage|document\.cookie|eval\(|new Function' <<< "$CHAT_BLOCK"; then
     fail "the chat block keeps nothing beyond the tab" "localStorage, a cookie or eval was found"
 else
     pass "the chat block keeps nothing beyond the tab"
@@ -75,12 +75,12 @@ assert_contains "main.css styles the chat button" "$CHAT_CSS" ".chat-fab"
 assert_contains "main.css styles the chat panel" "$CHAT_CSS" ".chat-panel"
 assert_contains "the chat follows reduced motion" "$CHAT_CSS" "prefers-reduced-motion"
 assert_contains "the chat is hidden in print" "$CHAT_CSS" "@media print"
-if printf '%s' "$CHAT_CSS" | grep -qE '#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\('; then
+if grep -qE '#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(' <<< "$CHAT_CSS"; then
     fail "chat colors come from CSS variables" "a literal color was found in the chat section"
 else
     pass "chat colors come from CSS variables"
 fi
-if printf '%s' "$CHAT_CSS" | grep -qE 'border-(left|right)(-width)?:\s*[2-9]px|border-radius:\s*(999|9999)px'; then
+if grep -qE 'border-(left|right)(-width)?:\s*[2-9]px|border-radius:\s*(999|9999)px' <<< "$CHAT_CSS"; then
     fail "no side accent bar or pill badge in the chat" "a thick side border or a pill radius was found"
 else
     pass "no side accent bar or pill badge in the chat"
