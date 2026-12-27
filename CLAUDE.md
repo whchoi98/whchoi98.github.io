@@ -34,7 +34,7 @@ docs/reference/   - 구현 레퍼런스 문서 (빌드 제외)
 index.md          - 홈 (home 레이아웃)
 tags.md, about.md - 태그 필터 / 소개 페이지
 .claude/          - settings.json, hooks/, skills/, commands/, agents/
-scripts/          - setup.sh, install-hooks.sh, fetch_popular.py(홈의 인기 글 순위) (빌드 제외)
+scripts/          - setup.sh, install-hooks.sh, fetch_popular.py(홈의 인기 글 순위), build_chat_index.py(블로그 챗의 색인) (빌드 제외)
 tests/            - 구조/훅 테스트 (빌드 제외)
 tools/prompts/    - 프롬프트 자산 (빌드 제외)
 ccw-hands-on-lab/ - Claude Code Workshop 핸즈온 랩 (자립형 HTML 아카이브)
@@ -90,6 +90,11 @@ bash scripts/build-lab-zip.sh
 
 # 홈의 인기 글 순위 생성 (배포 워크플로가 jekyll build 전에 실행; 산출물 _data/popular.json은 gitignore, 없으면 홈이 인기 글 영역을 숨김)
 python3 scripts/fetch_popular.py
+
+# 블로그 챗의 색인 생성 (배포 워크플로가 jekyll build 전에 실행; docs/techblog의 리포트를 챕터 단위 조각으로 나눠 assets/chat/index.json 생성. 산출물은 gitignore, 이 단계가 실패해도 배포는 계속됨)
+python3 scripts/build_chat_index.py
+# 파일을 만들지 않고 검사만 실행 (색인하지 못한 글이 있으면 exit 1)
+python3 scripts/build_chat_index.py --check
 
 # 하네스 테스트
 bash tests/run-all.sh
