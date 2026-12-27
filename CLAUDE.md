@@ -22,7 +22,7 @@ _layouts/         - 레이아웃 8종: default, home, post, report, tags, listin
 _includes/        - topbar.html (상단 네비게이션 + 테마/언어 토글)
 assets/
   css/main.css    - 전체 스타일 (CSS 변수 테마)
-  js/main.js      - 테마/언어 토글, 홈 검색, 태그 필터, 목차
+  js/main.js      - 테마/언어 토글, 홈 검색, 태그 필터, 목차, 블로그에 질문하기 창(chat:begin 블록)
   icons/          - 카테고리 SVG 아이콘 (bedrock, eks, lambda 등)
   fonts/          - 리포트가 쓰는 글꼴 (NanumSquare_ac, D2Coding woff2, NOTICE.txt)
 docs/
@@ -55,6 +55,13 @@ ccw-hands-on-lab/ - Claude Code Workshop 핸즈온 랩 (자립형 HTML 아카이
 - 사이트 크롬은 `.l-ko`/`.l-en` 스팬 + `html.lang-en` 클래스 토글로 전환 (`assets/js/main.js`)
 - 리포트 HTML은 문서 내부에 KO/EN 페이지를 모두 내장한다
 - 한/영 정보 동등성 유지: 제목, 발췌, 본문 모두 양 언어 제공
+
+### 블로그에 질문하기 (챗 창)
+- 설정은 `_config.yml`의 `chat`이다. `enabled`가 `false`이면 주소에 `?chat=preview`를 붙인 때에만 버튼이 보인다. 끄려면 `enabled`를 `false`로 바꾸고 배포한다
+- `_layouts/default.html`이 설정을 `#chat-config` JSON으로 출력하고 `assets/js/main.js`의 `/* chat:begin */` 블록이 버튼과 창을 만든다. 구조와 규칙은 `assets/CLAUDE.md`의 "블로그에 질문하기"에 있다
+- 지킬 규칙: 답의 글에서 링크를 만들지 않는다 (링크는 서버가 보낸 출처 목록에서만 만든다). 버튼을 누르기 전에는 서버로 요청을 보내지 않는다. 저장소에 적는 서버 주소는 `chat.endpoint` 하나다
+- 이 저장소에는 색인(`scripts/build_chat_index.py`)과 창만 있다. 답을 만드는 서버의 코드는 이 저장소에 없다
+- 테스트: `bash tests/run-all.sh chat-widget` (`tests/structure/test-chat-widget.sh`)
 
 ### 가독성 헌장 (요지)
 - 한 문단 하나의 주장. 짧은 문장. 사실 보존 우선, 수사 최소화
@@ -98,6 +105,8 @@ python3 scripts/build_chat_index.py --check
 
 # 하네스 테스트
 bash tests/run-all.sh
+# 챗 창 테스트만 실행 (함수 검사는 Node.js로 실행하고, Node.js가 없으면 건너뛴다)
+bash tests/run-all.sh chat-widget
 
 # 배포 = main push (GitHub Actions가 빌드/배포)
 git push origin main

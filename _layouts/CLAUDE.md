@@ -9,7 +9,7 @@ Jekyll Liquid 레이아웃. 모든 페이지의 HTML 골격과 사이트 크롬(
 
 | 파일 | 역할 |
 |------|------|
-| `default.html` | 최상위 골격. head(SEO, 폰트, 첫 페인트 전 테마/언어 확정 스크립트), footer, main.js 로드. 다른 모든 레이아웃의 부모 |
+| `default.html` | 최상위 골격. head(SEO, 폰트, 첫 페인트 전 테마/언어 확정 스크립트), footer, 챗 설정(`#chat-config`), main.js 로드. 다른 모든 레이아웃의 부모 |
 | `home.html` | 홈. 히어로, 카테고리 카드 그리드, 검색 입력, 최신 글 목록, 인기 글(조회수 상위 5편) |
 | `post.html` | 마크다운 본문 게시물. 목차, 이전/다음 글 네비게이션 |
 | `report.html` | **게시물 표준 레이아웃.** front matter의 `report_src` 자립형 HTML을 iframe으로 격리 렌더링. 브레드크럼, 인쇄 버튼, 문서만 보기 링크, 이전/다음 글 |
@@ -23,6 +23,8 @@ Jekyll Liquid 레이아웃. 모든 페이지의 HTML 골격과 사이트 크롬(
 - 레이아웃 텍스트는 `.l-ko`/`.l-en` 스팬 쌍으로 이중 언어를 제공한다 (html.lang-en 클래스로 전환)
 - report.html의 iframe 격리를 깨지 말 것 - 리포트 HTML을 인라인 삽입하면 사이트 CSS와 충돌한다
 - report.html은 글 주소 끝의 `#sN`(N은 챕터 번호, `#s0`은 리포트의 맨 위)을 읽어 iframe 안의 `ko-sN`이나 `en-sN` 위치로 바깥 창을 스크롤한다 (`chapterTarget`, `scrollToChapter`). 블로그 챗의 출처 링크와 색인(`scripts/build_chat_index.py`)의 조각 id가 이 형식을 사용하므로 리포트의 `section` id 규칙을 바꾸면 함께 고친다
+- default.html은 `_config.yml`의 `chat`을 `<script type="application/json" id="chat-config">`로 main.js 앞에 출력한다. 챗 창에 전달하는 값은 이 JSON뿐이고 레이아웃에 챗의 마크업을 두지 않는다 (버튼과 창은 `assets/js/main.js`의 `chat:begin` 블록이 만든다)
+- 챗 버튼이 있는 페이지는 `body.chat-ready`가 붙고 푸터(`.footer-row`)가 버튼 자리를 비운다. 푸터의 구조를 바꾸면 페이지 끝에서 버튼이 푸터의 링크를 가리지 않는지 확인한다
 - 스타일은 `assets/css/main.css`에만 추가. 레이아웃 내 인라인 `<style>` 금지 (default.html의 첫 페인트 스크립트는 예외적 허용)
 - 게시물 순서는 `date` 내림차순 정렬 (`site.pages` 기반 - 이 사이트는 `_posts/` 컬렉션을 쓰지 않는다)
 - 레이아웃 추가/변경 시 이 문서와 `docs/architecture.md`를 갱신한다

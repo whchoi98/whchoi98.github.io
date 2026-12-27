@@ -45,9 +45,12 @@ assert_eq() {
     [ "$expected" = "$actual" ] && pass "$desc" || fail "$desc" "expected '$expected', got '$actual'"
 }
 
+# The text goes to grep as a here-string, not through a pipe: under pipefail a writer that is still
+# writing when `grep -q` leaves at the first match ends with SIGPIPE and the pipe counts as failed
+# (tests/structure/test-runner-helpers.sh).
 assert_contains() {
     local desc="$1" haystack="$2" needle="$3"
-    echo "$haystack" | grep -q "$needle" && pass "$desc" || fail "$desc" "output does not contain '$needle'"
+    grep -q "$needle" <<< "$haystack" && pass "$desc" || fail "$desc" "output does not contain '$needle'"
 }
 
 assert_file_exists() {
@@ -72,12 +75,12 @@ assert_bash_syntax() {
 
 assert_grep_match() {
     local desc="$1" pattern="$2" input="$3"
-    echo "$input" | grep -qP "$pattern" 2>/dev/null && pass "$desc" || fail "$desc" "pattern '$pattern' did not match"
+    grep -qP "$pattern" <<< "$input" 2>/dev/null && pass "$desc" || fail "$desc" "pattern '$pattern' did not match"
 }
 
 assert_grep_no_match() {
     local desc="$1" pattern="$2" input="$3"
-    echo "$input" | grep -qP "$pattern" 2>/dev/null && fail "$desc" "pattern '$pattern' matched (expected no match)" || pass "$desc"
+    grep -qP "$pattern" <<< "$input" 2>/dev/null && fail "$desc" "pattern '$pattern' matched (expected no match)" || pass "$desc"
 }
 
 export -f pass fail skip assert_eq assert_contains assert_file_exists
