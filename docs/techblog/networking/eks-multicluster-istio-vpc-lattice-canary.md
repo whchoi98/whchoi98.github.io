@@ -1,6 +1,6 @@
 ---
-title: "VPC Lattice로 연결하는 EKS 멀티 클러스터 Istio: mTLS와 카나리 배포"
-title_en: "Multi-cluster Istio on EKS over VPC Lattice: mTLS and canary deployments"
+title: "NLB 없는 EKS 멀티 클러스터 Istio: VPC Lattice 기반 mTLS와 카나리 배포"
+title_en: "Multi-cluster Istio on EKS without an NLB: mTLS and canary over VPC Lattice"
 layout: report
 report_src: /docs/techblog/networking/eks-multicluster-istio-vpc-lattice-canary-report.html
 date: 2027-01-03
