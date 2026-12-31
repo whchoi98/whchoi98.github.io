@@ -240,7 +240,7 @@ I recommend letting Lattice only pass encrypted connections on and applying the 
 <p>클러스터 사이의 경로를 Amazon VPC Lattice로 바꾸면 이 준비를 줄이면서 사이드카끼리의 mTLS를 유지합니다. 앱이 부르는 서비스 이름과 서버의 접근 정책도 그대로 사용합니다. 카나리 배포는 그대로 옮겨지지 않습니다. Lattice는 암호화된 요청을 읽지 못하므로 요청마다 버전을 정할 수 없습니다.</p>
 <figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig01-mtls-through-lattice.png" alt="클러스터 1의 앱이 shop을 이름으로 호출하면 사이드카가 메시 인증서로 mTLS 연결을 만들어 VPC Lattice로 보낸다. VPC Lattice는 SNI로 서비스를 찾아 암호화된 바이트를 그대로 전달하고 클러스터 2의 사이드카가 인증서와 신원을 확인한 뒤 앱에 전달한다. 두 사이드카가 하나의 TLS 세션을 사용하며 두 클러스터 사이에 NLB와 게이트웨이가 없다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 1.</b> VPC Lattice를 지나는 사이드카 사이의 mTLS</figcaption></figure>
 <p>그림 1에서 VPC Lattice는 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/tls-listeners.html" target="_blank" rel="noopener">TLS passthrough 리스너</a>로 동작합니다. 이 리스너는 TLS를 풀지 않고 SNI만 읽어 연결을 전달합니다. SNI는 클라이언트가 TLS 연결을 시작할 때 암호화하지 않고 보내는 서버 이름입니다. 인증서를 제시하고 확인하는 일은 두 사이드카가 합니다.</p>
-<p><a href="https://whchoi98.github.io/docs/techblog/networking/eks-cross-cluster-istio-east-west-vpc-lattice-architecture-security/" target="_blank" rel="noopener">앞선 비교 글</a>에서는 인증서를 직접 처리하는 앱으로 이 리스너를 확인했고 Istio 사이드카의 mTLS는 확인하지 못한 항목으로 남겼습니다. 이번에는 이 경로를 만드는 설정과 서비스를 FQDN으로 부르는 방법, mTLS가 유지되는 범위를 확인하고 카나리 비율을 어디에서 적용해야 하는지 정리합니다.</p>
+<p><a href="https://whchoi98.github.io/docs/techblog/networking/eks-cross-cluster-istio-east-west-vpc-lattice-architecture-security/" target="_blank" rel="noopener">앞선 비교 글</a>에서는 인증서를 직접 처리하는 앱으로 이 리스너를 확인했고 Istio 사이드카의 mTLS는 확인하지 못한 항목으로 남겼습니다. 이번에 확인할 것은 사이드카의 mTLS가 이 경로에서 어디까지 유지되고 카나리 비율을 어디에서 적용해야 하는지입니다.</p>
 <details class="more"><summary><span>테스트 환경</span></summary><div class="more-body prose">
 <p>클러스터 두 개는 서울 리전의 서로 다른 VPC에 있고 Amazon EKS 1.37, Istio 1.32.2(사이드카 방식), AWS Gateway API Controller 2.4.0을 사용합니다. 두 VPC는 같은 VPC Lattice service network에 연결했고 두 클러스터의 istiod는 같은 root CA에서 발급한 인증서를 사용합니다. 카나리는 Argo Rollouts 1.11.0과 Gateway API 플러그인 0.18.0으로 진행했습니다.</p>
 <p>두 클러스터는 앞선 테스트에서 하나의 메시로 묶어 두었으므로 상대 클러스터의 EKS API를 읽는 secret과 east-west 게이트웨이가 남아 있습니다. 이번 경로는 이 구성을 사용하지 않습니다. secret을 삭제한 클러스터에서 처음부터 다시 만들어 보지는 않았습니다.</p>
@@ -262,6 +262,7 @@ I recommend letting Lattice only pass encrypted connections on and applying the 
 <p>앱의 코드는 바꾸지 않습니다. 클러스터 1에 <code>shop</code>이라는 빈 Service를 만들고 VirtualService로 이 이름의 요청을 Lattice 주소로 보내면 앱은 <code>http://shop:8080</code>을 계속 부릅니다.</p>
 <p>상태 확인도 별도로 설정합니다. TCP 대상 그룹은 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/tls-listeners.html" target="_blank" rel="noopener">상태 확인이 기본으로 꺼져 있고</a> mTLS만 받는 앱 포트에는 인증서가 없는 상태 확인 요청이 들어가지 못합니다. 사이드카는 <a href="https://istio.io/latest/docs/ops/configuration/mesh/app-health-check/" target="_blank" rel="noopener">kubelet의 상태 확인을 15020 포트에서 대신 받으므로</a> Lattice도 이 포트를 사용하게 했습니다. mTLS를 필수(STRICT)로 둔 서버의 대상이 모두 정상으로 표시됐습니다.</p>
 <details class="more"><summary><span>설정: 서버 클러스터의 TLSRoute, 상태 확인, 접근 정책</span></summary><div class="more-body prose">
+<p>클러스터 2에서 <code>shop</code>을 Lattice에 공개하고 상태 확인을 15020 포트로 보내며 <code>caller</code>의 호출만 허용하는 설정입니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 클러스터 2: 서비스를 VPC Lattice에 공개한다
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -338,7 +339,7 @@ spec:
       subjectAltNames: ["spiffe://cluster.local/ns/shop-ns/sa/shop"]   # 서버의 신원
     connectionPool:
       tcp: { maxConnectionDuration: 540s }                     # Lattice의 10분 제한보다 먼저 연결을 바꾼다
-      http: { idleTimeout: 50s }                               # 기본 유휴 제한 60초보다 짧게
+      http: { idleTimeout: 50s }                               # 문서의 기본 유휴 시간 60초보다 짧게. 서비스마다 60~600초로 바꿀 수 있다
 ---
 apiVersion: networking.istio.io/v1
 kind: VirtualService
@@ -349,7 +350,7 @@ spec:
 </div></details>
 <details class="more"><summary><span>명령: 보안 그룹</span></summary><div class="more-body prose">
 <p>Lattice에서 오는 연결의 출발지는 link-local 주소입니다. 상대 VPC의 CIDR 대신 Lattice의 관리형 prefix list를 허용합니다.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># VPC Lattice의 관리형 prefix list만 상태 확인 포트로 허용한다
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># VPC Lattice의 관리형 prefix list만 앱 포트(8080)와 상태 확인 포트로 허용한다
 PL=$(aws ec2 describe-managed-prefix-lists \
   --filters Name=prefix-list-name,Values=com.amazonaws.ap-northeast-2.vpc-lattice \
   --query 'PrefixLists[0].PrefixListId' --output text)
@@ -360,10 +361,13 @@ done</code></pre></div>
 </div></details>
 <details class="more"><summary><span>오류 원문: 도메인으로 등록하지 못한 이름</span></summary><div class="more-body prose">
 <p>와일드카드를 사용한 TLSRoute는 상태가 정상으로 표시되고 주소 annotation만 생기지 않습니다. 원인은 이벤트에서 확인합니다.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># TLSRoute의 hostnames에 Istio의 SNI를 쓴 경우
-The TLSRoute "shop" is invalid: spec.hostnames: Hostnames must be valid based on RFC-1123
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 첫 두 오류의 네임스페이스와 TLSRoute 이름은 이 글의 예시 이름으로 바꿈
+# TLSRoute의 hostnames에 Istio의 SNI를 사용한 경우(kubectl의 server dry run)
+The TLSRoute "shop" is invalid: 
+* spec.hostnames[0]: Invalid value: "outbound_.8080_._.shop.shop-ns.svc.cluster.local": spec.hostnames[0] in body should match '^(\*\.)?[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+* spec.hostnames: Invalid value: Hostnames must be valid based on RFC-1123
 
-# API로 직접 만든 경우
+# API로 직접 만든 경우. 응답의 코드와 메시지만 한 줄로 적음
 aws vpc-lattice create-service --name test --custom-domain-name 'outbound_.8080_._.shop.shop-ns.svc.cluster.local'
 ValidationException: Domain name must be a valid FQDN: outbound_.8080_._.shop.shop-ns.svc.cluster.local.
 
@@ -373,7 +377,7 @@ Warning  FailedDeployModel  tlsroute/wild  ... ValidationException: Domain name 
 </div></section>
 
 <section class="sec" id="ko-s3"><header class="sec-head"><h2>2. PHZ에 등록한 FQDN으로 부르는 서비스 메시</h2><p class="lede">서비스의 FQDN을 PHZ에 등록하면 호출하는 클러스터에 Lattice가 만든 주소를 적지 않아도 됩니다.</p></header><div class="prose">
-<p>앞의 설정에서는 Lattice가 만든 주소를 호출하는 클러스터마다 적어야 합니다. 앱이 부르는 <code>shop</code>도 그 클러스터 안에서만 쓰는 이름이어서 클러스터마다 빈 Service와 VirtualService가 필요합니다.</p>
+<p>앞의 설정에서는 Lattice가 만든 주소를 호출하는 클러스터마다 적어야 합니다. 앱이 부르는 <code>shop</code>도 그 클러스터 안에서만 사용하는 이름이어서 클러스터마다 빈 Service와 VirtualService가 필요합니다.</p>
 <p>서비스의 이름을 Route 53의 <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/hosted-zones-private.html" target="_blank" rel="noopener">프라이빗 호스팅 영역(PHZ)</a>에 등록하면 이 설정이 줄어듭니다. PHZ는 연결한 VPC 안에서만 조회되는 DNS 영역입니다. 두 클러스터의 VPC를 PHZ 하나에 연결하고 <code>shop.mesh.anycompany.internal</code>을 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/service-custom-domain-name.html" target="_blank" rel="noopener">Lattice service를 가리키는 별칭 레코드</a>로 등록합니다.</p>
 <figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig02-fqdn-private-hosted-zone.png" alt="Route 53 프라이빗 호스팅 영역에 등록한 FQDN으로 서비스를 부르는 경로. 클러스터 1의 앱이 FQDN으로 HTTP 요청을 보내면 사이드카가 두 VPC를 연결한 호스팅 영역에서 이름을 조회해 VPC Lattice의 주소를 찾고 SNI에 같은 FQDN을 적어 mTLS 연결을 시작한다. VPC Lattice는 SNI로 서비스를 정해 클러스터 2의 사이드카에 전달한다. PHZ 레코드, ServiceEntry의 hosts, DestinationRule의 sni, TLSRoute의 hostnames가 같은 FQDN을 사용한다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 2.</b> PHZ에 등록한 FQDN으로 부르는 경로와 같은 이름을 사용하는 설정</figcaption></figure>
 <p>그림 2에서 앱은 FQDN을 직접 부르고 사이드카도 같은 이름을 조회해 Lattice에 연결합니다. ServiceEntry의 <code>hosts</code>에 FQDN을 적고 <code>endpoints</code>를 지우면 됩니다.</p>
@@ -391,6 +395,7 @@ Warning  FailedDeployModel  tlsroute/wild  ... ValidationException: Domain name 
 <p>레코드를 먼저 등록하고 ServiceEntry를 적용해야 합니다. 순서를 바꾸자 등록한 뒤에도 약 4분 30초 동안 이름을 찾지 못했습니다. 사이드카가 설정을 받자마자 조회한 결과가 DNS resolver에 남았기 때문입니다. 문서의 기본값으로는 <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/SOA-NSrecords.html" target="_blank" rel="noopener">이름이 없다는 응답이 최대 15분 동안 보관</a>됩니다.</p>
 <p>레코드는 카나리에 사용할 수 없습니다. 테스트한 Lattice service의 주소는 모두 같은 IP로 해석됐고 SNI가 같으면 어느 service의 주소로 연결해도 같은 서버가 응답했습니다. SNI가 서비스를 정하므로 Route 53의 가중치 레코드로는 요청이 나뉘지 않습니다.</p>
 <details class="more"><summary><span>명령: PHZ와 레코드 등록</span></summary><div class="more-body prose">
+<p>PHZ를 만들어 두 VPC에 연결하고 <code>shop</code>의 별칭 레코드를 등록하는 명령입니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># VPC1과 VPC2에 두 클러스터의 VPC ID를 먼저 설정한다
 # PHZ를 만들고 두 VPC를 연결한다
 ZONE=$(aws route53 create-hosted-zone --name mesh.anycompany.internal --caller-reference mesh-$(date +%s) \
@@ -406,6 +411,7 @@ aws vpc-lattice get-service --service-identifier $SVC --query dnsEntry --output 
 aws route53 change-resource-record-sets --hosted-zone-id $ZONE --change-batch file://record.json</code></pre></div>
 </div></details>
 <details class="more"><summary><span>설정: FQDN으로 부르는 클러스터의 라우팅</span></summary><div class="more-body prose">
+<p>클러스터 1의 앱이 부르는 FQDN을 Lattice로 보내는 ServiceEntry와 DestinationRule입니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 클러스터 1: Service와 VirtualService 없이 FQDN을 VPC Lattice로 보낸다
 apiVersion: networking.istio.io/v1
 kind: ServiceEntry
@@ -432,7 +438,7 @@ spec:
       tcp: { maxConnectionDuration: 540s }
       http: { idleTimeout: 50s }</code></pre></div>
 </div></details>
-<details class="more"><summary><span>설정: 뒤에서 설명하는 L7 게이트웨이와 함께 쓰는 FQDN</span></summary><div class="more-body prose">
+<details class="more"><summary><span>설정: 뒤에서 설명하는 L7 게이트웨이와 함께 사용하는 FQDN</span></summary><div class="more-body prose">
 <p>여러 FQDN의 레코드가 게이트웨이의 Lattice service 하나를 가리키게 하고 SNI에는 게이트웨이의 이름을 적습니다. 서비스를 추가할 때 Lattice service를 만들지 않고 레코드만 더합니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 클러스터 1: shop과 cart의 레코드는 게이트웨이의 Lattice service를 가리키고 SNI는 게이트웨이의 이름이다. cart도 같은 형식으로 만든다
 apiVersion: networking.istio.io/v1
@@ -469,7 +475,7 @@ spec:
 <p class="cap">새 버전이 응답한 비율(%)</p>
 </div></details>
 <details class="more"><summary><span>테스트하지 않은 구성: 레코드 자동 등록과 다른 계정의 VPC</span></summary><div class="more-body prose">
-<p>AWS Gateway API Controller는 <a href="https://www.gateway-api-controller.eks.aws.dev/latest/guides/custom-domain-name/" target="_blank" rel="noopener">ExternalDNS가 읽는 DNSEndpoint 리소스</a>를 만들어 줍니다. ExternalDNS를 함께 설치하면 TLSRoute의 <code>hostnames</code>가 PHZ에 자동으로 등록됩니다. Lattice가 PHZ를 직접 만드는 기능은 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/service-network-associations.html" target="_blank" rel="noopener">resource configuration의 도메인에만 적용</a>되므로 service에는 사용할 수 없습니다.</p>
+<p>AWS Gateway API Controller는 <a href="https://www.gateway-api-controller.eks.aws.dev/latest/guides/custom-domain-name/" target="_blank" rel="noopener">ExternalDNS가 읽는 DNSEndpoint 리소스</a>를 만들어 줍니다. DNSEndpoint CRD를 설치하고 ExternalDNS가 이 CRD를 읽도록 실행하면 <a href="https://www.gateway-api-controller.eks.aws.dev/latest/api-types/tls-route/" target="_blank" rel="noopener">TLSRoute</a>의 <code>hostnames</code>도 PHZ에 자동으로 등록됩니다. Lattice가 PHZ를 직접 만드는 기능은 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/service-network-associations.html" target="_blank" rel="noopener">resource configuration의 도메인에만 적용</a>되므로 service에는 사용할 수 없습니다.</p>
 <p>PHZ에는 <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/hosted-zone-private-associate-vpcs-different-accounts.html" target="_blank" rel="noopener">다른 AWS 계정의 VPC</a>도 연결할 수 있습니다. 연결하지 않은 VPC에서는 이름이 조회되지 않습니다. 테스트에서도 PHZ에 연결하지 않은 세 번째 VPC의 Pod는 이름을 찾지 못했습니다.</p>
 </div></details>
 </div></section>
@@ -485,9 +491,10 @@ spec:
 <tr><td>등록하지 않은 SNI 또는 SNI 없음</td><td><span class="pill good">연결 종료</span></td><td>VPC Lattice</td></tr>
 </tbody></table></div>
 <p class="cap"><b>표 3.</b> 클러스터 1에서 클러스터 2를 호출한 결과. 반대 방향의 인증서 비교도 50건 모두 같음</p>
-<p>서버의 <a href="https://istio.io/latest/docs/reference/config/security/authorization-policy/" target="_blank" rel="noopener">AuthorizationPolicy</a>는 같은 클러스터의 호출자에게 쓰던 형식 그대로 다른 클러스터의 ServiceAccount를 허용하거나 거부했습니다. 호출자를 제한하는 정책은 여기에 두어야 합니다. 문서에 따르면 TLS passthrough에서 Lattice의 auth policy는 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/tls-listeners.html" target="_blank" rel="noopener">익명 호출자만 다루므로</a> IAM 역할이나 ServiceAccount를 구분하지 못합니다.</p>
+<p>서버의 <a href="https://istio.io/latest/docs/reference/config/security/authorization-policy/" target="_blank" rel="noopener">AuthorizationPolicy</a>는 같은 클러스터의 호출자에게 사용하던 형식 그대로 다른 클러스터의 ServiceAccount를 허용하거나 거부했습니다. 호출자를 제한하는 정책은 여기에 두어야 합니다. 문서에 따르면 TLS passthrough에서 Lattice의 auth policy는 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/tls-listeners.html" target="_blank" rel="noopener">익명 호출자만 다루므로</a> IAM 역할이나 ServiceAccount를 구분하지 못합니다.</p>
 <p>서버에 들어온 연결의 출발지는 모두 Lattice의 link-local 주소였습니다. 기존 메시의 east-west 게이트웨이를 거친 연결은 없었습니다. 연결을 재사용할 때의 응답 시간은 두 경로가 비슷했으므로 이 경로를 선택할 때 성능은 큰 기준이 되지 않습니다.</p>
 <details class="more"><summary><span>명령: 보내는 곳과 인증서 확인</span></summary><div class="more-body prose">
+<p>클러스터 1의 사이드카가 요청을 보내는 주소를 확인하고 호출자의 인증서를 서버가 받은 인증서와 비교하는 명령입니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># Lattice가 만든 주소 확인
 kubectl --context c2 -n shop-ns get tlsroute shop \
   -o jsonpath='{.metadata.annotations.application-networking\.k8s\.aws/lattice-assigned-domain-name}'
@@ -503,9 +510,10 @@ istioctl --context c1 -n shop-ns pc secret deploy/caller -o json |
   base64 -d | openssl x509 -outform der | sha256sum
 # 9636e128a754ad75...
 
-# 서버가 받은 인증서의 해시와 신원(X-Forwarded-Client-Cert)
+# 서버가 받은 인증서의 해시와 신원. 테스트 앱은 받은 X-Forwarded-Client-Cert 헤더를 JSON 응답의 xfcc에 적어 준다
 kubectl --context c1 -n shop-ns exec deploy/caller -- wget -qO- http://shop:8080/
-# By=spiffe://cluster.local/ns/shop-ns/sa/shop;Hash=9636e128a754ad75...;URI=spiffe://cluster.local/ns/shop-ns/sa/caller</code></pre></div>
+# 응답의 xfcc 값(해시는 앞부분만 적음)
+# By=spiffe://cluster.local/ns/shop-ns/sa/shop;Hash=9636e128a754ad75...;Subject="";URI=spiffe://cluster.local/ns/shop-ns/sa/caller</code></pre></div>
 </div></details>
 <details class="more"><summary><span>전체 결과: 두 경로의 응답 시간</span></summary><div class="more-body prose">
 <p>클러스터 1의 같은 Pod에서 클러스터 2의 같은 서버를 초당 50건씩 번갈아 호출했습니다. 값에는 테스트 클라이언트와 두 사이드카의 처리 시간이 포함됩니다. 요청마다 새로 연결하면 TLS 연결을 만드는 시간이 매번 더해집니다.</p>
@@ -524,23 +532,23 @@ kubectl --context c1 -n shop-ns exec deploy/caller -- wget -qO- http://shop:8080
 <section class="sec" id="ko-s5"><header class="sec-head"><h2>4. 10분마다 종료되는 연결과 교체 설정</h2><p class="lede">연결을 9분마다 바꾸도록 설정하면 Lattice의 10분 제한 때문에 생기던 503이 없어집니다.</p></header><div class="prose">
 <p>사이드카는 한 번 만든 연결을 계속 재사용합니다. 그런데 Lattice는 TLS passthrough 연결을 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/tls-listeners.html" target="_blank" rel="noopener">사용 중이어도 10분이 지나면 종료합니다</a>. 이때 응답을 기다리던 요청은 실패합니다. 응답에 0.4초가 걸리는 서버를 초당 50건씩 25분 동안 호출해 영향을 확인했습니다.</p>
 <div class="scroll"><table>
-<thead><tr><th>호출하는 클러스터의 설정</th><th>요청</th><th>503</th></tr></thead>
+<thead><tr><th>호출하는 클러스터의 설정</th><th>요청</th><th>오류</th></tr></thead>
 <tbody>
 <tr><td>Istio 기본값</td><td>75,000</td><td><span class="pill bad">39</span></td></tr>
 <tr><td>Istio 기본값에서 재시도만 끔</td><td>75,000</td><td><span class="pill bad">40</span></td></tr>
 <tr><td>9분마다 연결을 교체하고 재시도를 끔</td><td>75,000</td><td><span class="pill good">0</span></td></tr>
 </tbody></table></div>
-<p class="cap"><b>표 4.</b> 연결 제한 시간을 두 번 지나는 동안의 오류</p>
+<p class="cap"><b>표 4.</b> 연결 제한 시간을 두 번 지나는 동안의 오류. 첫 두 행의 1건씩은 응답 도중 끊긴 연결이고 나머지는 503</p>
 <p>오류는 10분과 20분 부근에 모였고 재시도를 켜도 줄지 않았습니다. Istio의 <a href="https://github.com/istio/istio/blob/release-1.32/pilot/pkg/networking/core/route/retry/retry.go" target="_blank" rel="noopener">기본 재시도 조건</a>에는 요청을 보낸 뒤 종료된 연결이 없기 때문입니다. 서버가 이미 처리했을 수 있는 요청을 다시 보내면 같은 주문이 두 번 처리될 수 있으므로 재시도 조건을 넓히는 것보다 연결을 먼저 교체하는 것을 권고합니다.</p>
-<p>Lattice로 보내는 모든 <a href="https://istio.io/latest/docs/reference/config/networking/destination-rule/" target="_blank" rel="noopener">DestinationRule</a>에 <code>maxConnectionDuration: 540s</code>를 설정합니다. 요청이 드문 서비스에는 <code>idleTimeout: 50s</code>도 함께 설정합니다. Lattice가 60초 동안 데이터가 없는 연결도 종료하기 때문입니다. 응답이 10분 넘게 이어지는 스트리밍은 이 설정으로 해결되지 않으므로 다른 경로를 선택해야 합니다.</p>
+<p>Lattice로 보내는 모든 <a href="https://istio.io/latest/docs/reference/config/networking/destination-rule/" target="_blank" rel="noopener">DestinationRule</a>에 <code>maxConnectionDuration: 540s</code>를 설정합니다. 요청이 드문 서비스에는 <code>idleTimeout: 50s</code>도 설정합니다. Lattice가 데이터 없는 연결을 종료하는 시간(<a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/services.html" target="_blank" rel="noopener">문서의 기본값 60초</a>, <a href="https://whchoi98.github.io/docs/techblog/networking/eks-cross-cluster-istio-east-west-vpc-lattice-architecture-security/" target="_blank" rel="noopener">앞선 비교 글</a>의 측정 120초)보다 짧은 값입니다. 응답이 10분 넘게 이어지는 스트리밍은 이 설정으로 해결되지 않으므로 다른 경로를 선택해야 합니다.</p>
 </div></section>
 
 <section class="sec" id="ko-s6"><header class="sec-head"><h2>5. 연결마다 정해지는 Lattice의 카나리 비율</h2><p class="lede">Lattice의 비율은 새로 만든 연결에만 적용되므로 연결을 재사용하는 호출자는 100% 단계에서도 이전 버전을 사용했습니다.</p></header><div class="prose">
 <p>Lattice는 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/listener-rules.html" target="_blank" rel="noopener">대상 그룹마다 비율을 지정</a>할 수 있고 TLSRoute에도 비율을 적을 수 있습니다. 설정만 보면 HTTP 요청을 나누는 카나리와 같습니다. 차이는 비율을 적용하는 시점에 있습니다.</p>
-<figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig03-lattice-tlsroute-weight.png" alt="TLSRoute의 비율로 나누는 카나리의 구성. 클러스터 2의 Argo Rollouts가 TLSRoute의 비율을 90과 10으로 바꾸면 AWS Gateway API Controller가 이 값을 VPC Lattice에 설정한다. VPC Lattice는 SNI로 서비스를 구분하고 연결마다 비율을 적용한 뒤 복호화하지 않고 전달하며 서버 Pod의 사이드카가 mTLS를 복호화한다. 비율을 바꾸기 전에 만든 연결은 전부 기존 버전으로 가고 새로 만든 연결만 90%와 10%로 나뉜다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 3.</b> TLSRoute의 비율로 나누는 카나리의 구성. 테스트에서는 플러그인 버전의 제한 때문에 Argo Rollouts가 정한 비율을 스크립트로 TLSRoute에 옮김</figcaption></figure>
-<p>그림 3에서 비율을 적용하는 곳은 클러스터 밖의 Lattice입니다. AWS Gateway API Controller가 TLSRoute를 읽어 비율을 Lattice에 설정하고 mTLS는 서버 Pod의 사이드카까지 하나로 이어집니다.</p>
-<p>암호화된 연결에서 Lattice가 볼 수 있는 것은 연결을 시작할 때의 SNI뿐입니다. 그래서 버전도 이때 한 번 정하고 그 연결로 오는 요청은 모두 같은 버전으로 보냅니다. 사이드카가 연결을 재사용할수록 비율은 실제 요청과 멀어집니다. 그림 4은 비율을 바꾼 시점의 앞과 뒤를 비교한 것입니다.</p>
-<figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig04-weight-per-connection.png" alt="비율을 10%로 바꾼 시점의 앞과 뒤를 세 가지 구성으로 비교한 그림. Lattice의 비율에서 연결을 재사용하면 비율을 바꾼 뒤에도 모든 요청이 기존 버전으로 간다. 요청마다 새로 연결하면 새로 맺은 연결부터 비율이 적용된다. L7 게이트웨이의 비율은 연결을 재사용해도 다음 요청부터 적용된다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 4.</b> 비율을 적용하는 시점에 따라 달라지는 결과. 요청 수는 설명을 위해 줄여서 표현함</figcaption></figure>
+<figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig03-lattice-tlsroute-weight.png" alt="TLSRoute의 비율로 나누는 카나리의 구성. 클러스터 2의 Argo Rollouts가 TLSRoute의 비율을 90과 10으로 바꾸면 AWS Gateway API Controller가 이 값을 VPC Lattice에 설정한다. VPC Lattice는 SNI로 서비스를 구분하고 연결마다 비율을 적용한 뒤 복호화하지 않고 전달하며 서버 Pod의 사이드카가 mTLS를 복호화한다. 비율을 바꾸기 전에 만든 연결은 전부 이전 버전으로 가고 새로 만든 연결만 90%와 10%로 나뉜다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 3.</b> TLSRoute의 비율로 나누는 카나리의 구성. 테스트에서는 플러그인 버전의 제한 때문에 Argo Rollouts가 정한 비율을 스크립트로 TLSRoute에 옮김</figcaption></figure>
+<p>그림 3에서 비율을 적용하는 곳은 클러스터 밖의 Lattice입니다. AWS Gateway API Controller가 TLSRoute의 비율을 Lattice에 설정하고 mTLS는 서버 Pod의 사이드카까지 하나로 이어집니다.</p>
+<p>암호화된 연결에서 Lattice가 볼 수 있는 것은 연결을 시작할 때의 SNI뿐입니다. 그래서 버전도 이때 한 번 정하고 그 연결로 오는 요청은 모두 같은 버전으로 보냅니다. 사이드카가 연결을 재사용할수록 비율은 실제 요청과 멀어집니다. 그림 4는 비율을 바꾼 시점의 앞과 뒤를 비교한 것입니다.</p>
+<figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig04-weight-per-connection.png" alt="비율을 10%로 바꾼 시점의 앞과 뒤를 세 가지 구성으로 비교한 그림. Lattice의 비율에서 연결을 재사용하면 비율을 바꾼 뒤에도 모든 요청이 이전 버전으로 간다. 요청마다 새로 연결하면 새로 맺은 연결부터 비율이 적용된다. L7 게이트웨이의 비율은 연결을 재사용해도 다음 요청부터 적용된다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 4.</b> 비율을 적용하는 시점에 따라 달라지는 결과. 요청 수는 설명을 위해 줄여서 표현함</figcaption></figure>
 <div class="scroll"><table>
 <thead><tr><th>설정한 비율</th><th>연결 재사용(Istio 기본값)</th><th>HTTP/2로 연결 재사용</th><th>요청마다 새로 연결</th></tr></thead>
 <tbody>
@@ -549,12 +557,14 @@ kubectl --context c1 -n shop-ns exec deploy/caller -- wget -qO- http://shop:8080
 <tr><td>50%</td><td><span class="pill bad">0.0%</span></td><td><span class="pill bad">0.0%</span></td><td>48.1%</td></tr>
 <tr><td>100%</td><td><span class="pill bad">0.0%</span></td><td><span class="pill bad">0.0%</span></td><td>99.9%</td></tr>
 </tbody></table></div>
-<p class="cap"><b>표 5.</b> TLSRoute로 비율을 나눴을 때 새 버전이 응답한 비율. 클러스터 1의 호출이고 배포 전에 만든 연결을 유지함</p>
+<p class="cap"><b>표 5.</b> TLSRoute로 비율을 나눴을 때 새 버전이 응답한 비율. 2차의 클러스터 1 호출이고 배포 전에 만든 연결을 유지함. 전체 값은 접는 상자에 있음</p>
 <p>연결을 재사용한 호출은 100% 단계에서도 모두 이전 버전의 응답을 받았고 두 번 반복해도 같았습니다. 이 상태에서는 단계마다 지표를 확인해도 문제를 찾지 못합니다. 새 버전이 받은 요청이 없기 때문입니다. 배포를 마치면서 이전 버전의 연결이 종료되자 503도 발생했습니다.</p>
-<p>단계를 오래 유지해도 해결되지 않았습니다. 50% 단계를 12분 동안 유지하자 처음 10분은 새 버전의 응답이 거의 없었고 Lattice가 오래된 연결을 종료한 뒤에야 나오기 시작했습니다. 그 뒤의 비율도 호출하는 클러스터와 연결 방식에 따라 11%에서 100%까지 달랐습니다. 테스트의 호출량이면 동시에 쓰는 연결이 계산상 서너 개뿐이어서 연결 하나가 어느 버전으로 정해지는지에 따라 비율이 크게 달라집니다.</p>
+<p>단계를 오래 유지해도 해결되지 않았습니다. 50% 단계를 12분 동안 유지하자 처음 10분은 새 버전의 응답이 거의 없었고 Lattice가 오래된 연결을 종료한 뒤에야 늘기 시작했습니다. 그 뒤의 비율도 호출하는 클러스터와 연결 방식에 따라 11%에서 100%까지 달랐습니다. 테스트의 호출량이면 동시에 사용하는 연결이 계산상 서너 개뿐이어서 연결 하나의 버전에 따라 비율이 크게 달라집니다.</p>
 <p>HTTP/2는 연결 하나에 많은 요청을 함께 보내므로 결과가 더 극단적입니다. 50% 단계에서 새로 만든 호출 Pod도 새 버전이 응답한 비율이 실행에 따라 0%에서 100%까지 달랐습니다.</p>
-<p>요청마다 새로 연결하면 비율은 맞지만 응답 시간이 늘고 비율을 바꾼 뒤 약 30초가 지나야 반영됐습니다. <a href="https://aws.amazon.com/vpc/lattice/pricing/" target="_blank" rel="noopener">TLS 리스너의 요금은 연결 수로 계산</a>하므로 연결이 늘면 비용도 늘 수 있습니다. 연결을 짧게 쓰는 클라이언트만 있는 서비스가 아니라면 TLSRoute의 비율을 카나리에 사용하지 않는 것을 권고합니다.</p>
+<p>요청마다 새로 연결하면 비율은 맞지만 응답 시간이 늘고 비율을 바꾼 뒤 약 30초가 지나야 반영됐습니다. <a href="https://aws.amazon.com/vpc/lattice/pricing/" target="_blank" rel="noopener">TLS 리스너의 요금은 연결 수로 계산</a>하므로 연결이 늘면 비용도 늘 수 있습니다. 연결을 짧게 사용하는 클라이언트만 있는 서비스가 아니라면 TLSRoute의 비율을 카나리에 사용하지 않는 것을 권고합니다.</p>
 <details class="more"><summary><span>설정: TLSRoute의 비율과 Argo Rollouts 플러그인</span></summary><div class="more-body prose">
+<p>클러스터 2에서 연결을 두 버전의 Service로 나누는 TLSRoute입니다. <code>shop-stable</code>과 <code>shop-canary</code>의 Service와 TargetGroupPolicy는 앞의 서버 클러스터 설정과 같은 형식으로 버전마다 만듭니다.</p>
+<p>호출하는 클러스터에서는 Lattice의 주소와 SNI를 이 TLSRoute의 값으로 바꿉니다. 이 챕터에서 연결을 재사용하는 호출은 <code>connectionPool</code>을 뺀 Istio 기본값으로 측정했습니다. HTTP/2 호출에는 <code>h2UpgradePolicy: UPGRADE</code>를, 요청마다 새로 연결하는 호출에는 <code>maxRequestsPerConnection: 1</code>을 설정했습니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 클러스터 2: 연결을 나누는 TLSRoute
 apiVersion: gateway.networking.k8s.io/v1
 kind: TLSRoute
@@ -575,7 +585,7 @@ v1 served=true
 v1alpha2 served=false
 v1alpha3 served=false</code></pre></div>
 <p>테스트에서는 공용 CRD를 바꾸지 않고 플러그인이 아무 곳에도 연결하지 않은 HTTPRoute의 비율을 바꾸게 한 뒤 그 값을 TLSRoute로 옮겼습니다.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 플러그인은 parentRefs가 없는 HTTPRoute(shop-weight)에 비율을 쓰고 이 스크립트가 TLSRoute로 옮긴다
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 플러그인은 parentRefs가 없는 HTTPRoute(shop-weight)에 비율을 적고 이 스크립트가 TLSRoute로 옮긴다. watch가 끊기면 다시 실행하는 반복은 줄임
 kubectl -n shop-ns get httproute shop-weight -o json --watch |
   jq -c --unbuffered '[.spec.rules[0].backendRefs | to_entries[] |
     {op: "replace", path: "/spec/rules/0/backendRefs/\(.key)/weight", value: .value.weight}]' |
@@ -618,7 +628,7 @@ kubectl -n shop-ns get httproute shop-weight -o json --watch |
 
 <section class="sec" id="ko-s7"><header class="sec-head"><h2>6. 요청마다 비율을 적용하는 L7 게이트웨이</h2><p class="lede">Lattice 뒤에 Istio 게이트웨이를 두면 연결을 재사용하는 호출자에게도 설정한 비율이 적용됩니다.</p></header><div class="prose">
 <p>요청마다 버전을 정하려면 요청을 읽을 수 있는 곳에서 비율을 적용해야 합니다. 서버 클러스터에 <a href="https://istio.io/latest/docs/reference/config/networking/gateway/" target="_blank" rel="noopener">메시 인증서로 mTLS를 받는 Istio 게이트웨이</a>를 두고 Lattice의 대상을 이 게이트웨이로 바꿉니다. <a href="https://whchoi98.github.io/docs/techblog/networking/eks-multicluster-istio-argo-rollouts-canary/" target="_blank" rel="noopener">앞선 카나리 글</a>에서 권고한 구성에서 NLB만 Lattice로 바꾼 것입니다.</p>
-<figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig05-lattice-l7-gateway.png" alt="VPC Lattice 뒤에 Istio L7 게이트웨이를 둔 요청 경로. 클러스터 1의 사이드카가 shop과 cart의 요청을 Lattice service 하나로 보내면 클러스터 2의 게이트웨이가 mTLS를 받아 복호화하고 호출자의 신원을 확인한 뒤 HTTP Host로 서비스를 구분한다. Argo Rollouts가 클러스터 2의 VirtualService에 적은 비율 90과 10으로 기존 버전과 새 버전에 요청을 나눠 보낸다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 5.</b> VPC Lattice 뒤에 L7 게이트웨이를 둔 요청 경로</figcaption></figure>
+<figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig05-lattice-l7-gateway.png" alt="VPC Lattice 뒤에 Istio L7 게이트웨이를 둔 요청 경로. 클러스터 1의 사이드카가 shop과 cart의 요청을 Lattice service 하나로 보내면 클러스터 2의 게이트웨이가 mTLS를 받아 복호화하고 호출자의 신원을 확인한 뒤 HTTP Host로 서비스를 구분한다. Argo Rollouts가 클러스터 2의 VirtualService에 적은 비율 90과 10으로 이전 버전과 새 버전에 요청을 나눠 보낸다" width="1280" height="720" loading="lazy"></div><figcaption><b>그림 5.</b> VPC Lattice 뒤에 L7 게이트웨이를 둔 요청 경로</figcaption></figure>
 <p>Lattice는 여전히 TLS를 풀지 않습니다. 암호화를 푸는 곳은 서버 클러스터 안의 게이트웨이이고 게이트웨이와 서버 Pod 사이는 새 mTLS 연결입니다. 원래 호출자의 신원은 게이트웨이에서 확인하고 서버에는 헤더로 전달됩니다.</p>
 <p>게이트웨이가 HTTP Host로 서비스를 구분하므로 SNI와 Lattice service는 하나면 됩니다. 테스트에서는 <code>shop</code>과 <code>cart</code>가 같은 Lattice service를 사용했습니다. 서비스를 추가해도 Lattice의 시간 요금이 늘지 않습니다.</p>
 <div class="scroll"><table>
@@ -628,14 +638,15 @@ kubectl -n shop-ns get httproute shop-weight -o json --watch |
 <tr><td><b>서버 클러스터의 L7 게이트웨이</b></td><td>9.8%</td><td>29.7%</td><td>51.4%</td><td>100.0%</td><td><span class="pill good">0.7초</span></td></tr>
 <tr><td>호출하는 쪽의 VirtualService</td><td>9.9%</td><td>29.9%</td><td>51.3%</td><td>100.0%</td><td>10.6초</td></tr>
 </tbody></table></div>
-<p class="cap"><b>표 6.</b> 클러스터 1의 호출에서 새 버전이 응답한 비율. 마지막 열은 모든 요청에 오류를 응답하는 버전을 50% 단계에서 중단한 결과이고 방법마다 따로 진행함</p>
+<p class="cap"><b>표 6.</b> 클러스터 1의 호출에서 새 버전이 응답한 비율. 마지막 열은 모든 요청에 오류를 응답하는 버전을 50% 단계에서 하나씩 중단한 결과. 비율은 2차, 중단 시간은 3차이고 전체 값은 접는 상자에 있음</p>
 <p>L7 게이트웨이에서는 Lattice의 연결을 재사용하면서도 비율이 설정값과 맞았습니다. 비율을 바꾼 뒤 0.3초 안에 반영됐고 배포하는 동안 오류가 없었습니다. 클러스터 2에서 직접 부르는 호출도 같은 VirtualService를 사용하므로 비율이 같습니다.</p>
 <h3>게이트웨이에서도 복호화할 수 없는 서비스</h3>
-<p>서버 Pod까지 하나의 TLS 세션을 유지해야 하면 호출하는 쪽에서 비율을 적용합니다. 기존 버전과 새 버전에 Lattice service를 하나씩 만들고 클러스터 1의 VirtualService가 요청마다 둘 중 하나를 선택합니다. 비율은 클러스터 2의 Argo Rollouts가 정하므로 비율만 클러스터 1에 복사하는 Pod가 필요합니다.</p>
-<p>이 방법도 비율은 정확했지만 배포가 끝나는 시점을 조정해야 했습니다. Argo Rollouts는 배포를 마치면 비율을 기존 버전 100%로 되돌리고 기존 버전의 Service가 새 Pod를 가리키게 합니다. 클러스터 1에는 이전 Pod로 만든 연결이 남아 있어 약 30초 동안 모든 호출이 이전 버전으로 돌아갔습니다. 마지막 복사만 60초 늦추자 이 구간이 없어졌습니다.</p>
+<p>서버 Pod까지 하나의 TLS 세션을 유지해야 하면 호출하는 쪽에서 비율을 적용합니다. 이전 버전과 새 버전에 Lattice service를 하나씩 만들고 클러스터 1의 VirtualService가 요청마다 둘 중 하나를 선택합니다. 비율은 클러스터 2의 Argo Rollouts가 정하므로 비율만 클러스터 1에 복사하는 Pod가 필요합니다.</p>
+<p>이 방법도 비율은 정확했지만 배포가 끝나는 시점을 조정해야 했습니다. Argo Rollouts는 배포를 마치면 비율을 stable 100%로 되돌리고 이전 버전을 가리키던 stable Service가 새 Pod를 가리키게 합니다. 클러스터 1에는 이전 Pod로 만든 연결이 남아 있어 약 30초 동안 모든 호출이 이전 버전으로 돌아갔습니다. 마지막 복사만 60초 늦추자 이 구간이 없어졌습니다.</p>
 <p>문제가 있는 버전을 중단할 때도 시간이 더 걸립니다. 버전을 Service로 나눈 Rollout을 중단하면 Argo Rollouts 1.11.0은 새 버전의 Pod를 지울 때까지 <a href="https://github.com/argoproj/argo-rollouts/issues/5259" target="_blank" rel="noopener">canary Service의 대상을 두 버전 사이에서 계속 바꿉니다</a>. 테스트에서는 30초 동안 1,233번 바뀌었습니다. istiod는 변경이 이어지면 <a href="https://istio.io/latest/docs/reference/commands/pilot-discovery/" target="_blank" rel="noopener">최대 10초까지 모았다가</a> 보내므로 되돌린 비율도 그만큼 늦게 적용됐습니다.</p>
-<p>이 지연은 같은 클러스터의 다른 서비스에도 생깁니다. 세 방법의 배포를 동시에 중단하자 0.7초였던 L7 게이트웨이의 시간이 10.1초까지 늘었습니다. 새 버전의 Pod를 지우기까지의 시간(<code>abortScaleDownDelaySeconds</code>)을 5초로 줄이면 호출하는 쪽에서 나누는 방법의 중단은 5.4초로 짧아집니다. L7 게이트웨이 구성은 버전을 Service 대신 DestinationRule의 subset으로 나누므로 이런 변경을 만들지 않습니다.</p>
+<p>이 지연은 같은 클러스터의 다른 서비스에도 생깁니다. 호출하는 쪽에서 나누는 배포를 중단하고 12초 뒤에 L7 게이트웨이의 배포를 중단하자 0.7초였던 시간이 10.1초까지 늘었습니다. L7 게이트웨이 구성은 버전을 Service 대신 DestinationRule의 subset으로 나누므로 이런 변경을 만들지 않습니다.</p>
 <details class="more"><summary><span>설정: 클러스터 2의 게이트웨이와 라우팅</span></summary><div class="more-body prose">
+<p>클러스터 2에 적용하는 게이트웨이, <code>shop</code>의 라우팅과 접근 정책, Lattice의 상태 확인과 TLSRoute입니다. <code>my-service-network</code>는 앞의 서버 클러스터 설정에서 만든 것을 그대로 사용합니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 클러스터 2: 메시 인증서로 mTLS를 받는 L7 게이트웨이. Pod는 Istio의 gateway 차트로 만들고 Service는 ClusterIP다
 apiVersion: networking.istio.io/v1
 kind: Gateway
@@ -652,14 +663,24 @@ kind: VirtualService
 metadata: { name: shop, namespace: shop-ns }
 spec:
   hosts: [shop.shop-ns.svc.cluster.local]
-  gateways: [mesh, mesh-gateway]          # 같은 클러스터의 호출과 게이트웨이가 같은 비율을 쓴다
+  gateways: [mesh, mesh-gateway]          # 같은 클러스터의 호출과 게이트웨이가 같은 비율을 사용한다
   http:
     - name: primary                       # Argo Rollouts가 이 비율을 바꾼다
       route:
         - { destination: { host: shop.shop-ns.svc.cluster.local, subset: stable }, weight: 100 }
         - { destination: { host: shop.shop-ns.svc.cluster.local, subset: canary }, weight: 0 }
+# cart의 VirtualService도 만든다. gateways는 [mesh-gateway]이고 목적지는 cart의 Service 하나다
 ---
-# 원래 호출자는 게이트웨이가 확인하고 앱은 게이트웨이를 허용한다
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata: { name: shop, namespace: shop-ns }
+spec:
+  host: shop.shop-ns.svc.cluster.local
+  subsets:                                # Argo Rollouts가 두 subset에 버전을 구분하는 라벨을 더한다
+    - { name: stable, labels: { app: shop } }
+    - { name: canary, labels: { app: shop } }
+---
+# 원래 호출자는 게이트웨이가 확인하고 앱은 게이트웨이와 클러스터 2의 호출자를 허용한다
 apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata: { name: mesh-gateway, namespace: shop-ns }
@@ -667,6 +688,14 @@ spec:
   selector: { matchLabels: { istio: mesh-gateway } }
   action: ALLOW
   rules: [{ from: [{ source: { principals: [cluster.local/ns/shop-ns/sa/caller] } }] }]
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: { name: shop, namespace: shop-ns }
+spec:
+  selector: { matchLabels: { app: shop } }
+  action: ALLOW
+  rules: [{ from: [{ source: { principals: [cluster.local/ns/shop-ns/sa/mesh-gateway, cluster.local/ns/shop-ns/sa/caller] } }] }]
 ---
 apiVersion: application-networking.k8s.aws/v1alpha1
 kind: TargetGroupPolicy
@@ -694,7 +723,8 @@ spec:
   rules: [{ backendRefs: [{ name: mesh-gateway, kind: Service, port: 8080 }] }]</code></pre></div>
 </div></details>
 <details class="more"><summary><span>설정: 클러스터 1의 라우팅</span></summary><div class="more-body prose">
-<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 클러스터 1: 두 서비스가 Lattice 주소 하나와 SNI 하나를 함께 쓴다
+<p>클러스터 1에서 <code>shop</code>과 <code>cart</code>의 요청을 게이트웨이의 Lattice service로 보내는 설정입니다.</p>
+<div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 클러스터 1: 두 서비스가 Lattice 주소 하나와 SNI 하나를 함께 사용한다
 apiVersion: networking.istio.io/v1
 kind: ServiceEntry
 metadata: { name: c2-gateway, namespace: shop-ns }
@@ -723,6 +753,7 @@ spec:
 # shop과 cart라는 빈 Service도 클러스터 1에 만든다</code></pre></div>
 </div></details>
 <details class="more"><summary><span>설정: 호출하는 쪽에서 나누는 라우팅과 비율 복사</span></summary><div class="more-body prose">
+<p>클러스터 1에서 두 버전의 Lattice 주소로 요청을 나누는 VirtualService입니다. 버전마다 클러스터 2에는 Service, TargetGroupPolicy, TLSRoute를, 클러스터 1에는 ServiceEntry와 DestinationRule을 앞의 설정과 같은 형식으로 만듭니다. Argo Rollouts가 비율을 바꾸는 <code>shop</code>의 VirtualService는 클러스터 2에 따로 있습니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 클러스터 1: 버전마다 있는 Lattice 주소로 요청을 나눈다
 apiVersion: networking.istio.io/v1
 kind: VirtualService
@@ -735,7 +766,7 @@ spec:
         - { destination: { host: shop-stable.shop-ns.lattice.internal, port: { number: 8080 } }, weight: 90 }
         - { destination: { host: shop-canary.shop-ns.lattice.internal, port: { number: 8080 } }, weight: 10 }</code></pre></div>
 <p>복사하는 Pod는 비율만 옮기고 목적지는 클러스터 1의 것을 유지합니다. 배포가 끝났을 때와 중단했을 때 모두 새 버전의 비율이 0이 되므로 Rollout의 상태로 둘을 구분합니다.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 클러스터 2의 복사 Pod. shop VirtualService의 비율을 읽어 클러스터 1에 적용한다
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 클러스터 2의 복사 Pod. shop VirtualService의 비율을 읽어 클러스터 1에 적용한다. watch가 끊기면 다시 실행하는 반복은 줄임
 last=0
 while read -r p; do
   w=$(jq '.[1].value' &lt;&lt;&lt;"$p")
@@ -766,9 +797,9 @@ done &lt; &lt;(kubectl -n shop-ns get virtualservice shop -o json --watch |
 <p>2차에서 클러스터 1의 p50은 L7 게이트웨이 61.6ms, 호출하는 쪽에서 나눈 구성 61.4ms였습니다. 게이트웨이 없이 TLSRoute로 연결을 재사용한 호출과의 차이는 1ms 미만입니다. 서버의 응답에 걸리는 50ms가 포함된 값입니다.</p>
 </div></details>
 <details class="more"><summary><span>전체 결과와 로그: 문제가 있는 버전을 중단한 뒤의 오류</span></summary><div class="more-body prose">
-<p>모든 요청에 500을 응답하는 버전을 50%까지 올린 뒤 중단했습니다. 호출 Pod는 50% 단계에서 새로 만들어 연결이 두 버전에 나뉜 상태로 시작했습니다. 1차와 2차에서는 세 방법을 동시에 중단했고 3차에서는 하나씩 중단했습니다.</p>
+<p>모든 요청에 500을 응답하는 버전을 50%까지 올린 뒤 중단했습니다. 호출 Pod는 50% 단계에서 새로 만들어 연결도 50% 비율이 적용된 뒤에 맺게 했습니다. 1차와 2차에서는 세 방법의 배포를 약 40초 안에 이어서 중단했고 3차에서는 하나씩 중단했습니다.</p>
 <div class="scroll"><table>
-<thead><tr><th>방법과 호출</th><th>1차, 동시에 중단</th><th>2차, 동시에 중단</th><th>3차, 하나씩 중단</th></tr></thead>
+<thead><tr><th>방법과 호출</th><th>1차, 이어서 중단</th><th>2차, 이어서 중단</th><th>3차, 하나씩 중단</th></tr></thead>
 <tbody>
 <tr><td>TLSRoute, 연결 재사용</td><td>30.6 / 30.3</td><td>30.4 / 30.3</td><td>30.4 / 30.2</td></tr>
 <tr><td>TLSRoute, HTTP/2</td><td>30.2 / 30.2</td><td>30.2 / 30.3</td><td>1.5 / 30.2</td></tr>
@@ -778,7 +809,8 @@ done &lt; &lt;(kubectl -n shop-ns get virtualservice shop -o json --watch |
 <tr><td>호출하는 쪽, <code>abortScaleDownDelaySeconds: 5</code></td><td>실행하지 않음</td><td>실행하지 않음</td><td>5.4 / 5.3</td></tr>
 </tbody></table></div>
 <p class="cap">중단한 뒤 마지막 오류까지의 시간(초). 앞은 클러스터 1, 뒤는 클러스터 2의 호출. L7 게이트웨이의 3차는 두 번 실행했고 값이 같음</p>
-<p>TLSRoute의 30초는 새 버전의 Pod가 지워지면서 그 Pod로 가던 연결이 종료될 때까지의 시간입니다. HTTP/2 호출에서는 500 다음에 502(<code>protocol error</code>)가 이어진 경우가 많았고 원인은 찾지 못했습니다. 2차에서 호출하는 쪽의 시간이 짧았던 이유는 istiod가 변경을 모아 보내는 시점의 차이로 추정합니다.</p>
+<p>TLSRoute의 30초는 새 버전의 Pod가 지워지면서 그 Pod로 가던 연결이 종료될 때까지의 시간입니다. HTTP/2 호출 여섯 번 가운데 다섯 번에서 502(<code>protocol error</code>)가 이어졌고 이 중 두 번은 중단하기 전에 500이 없던 호출이었습니다. 502의 원인은 찾지 못했습니다. 2차에서 호출하는 쪽의 시간이 짧았던 이유는 istiod가 변경을 모아 보내는 시점의 차이로 추정합니다.</p>
+<p>새 버전의 Pod를 지우기까지의 시간(<code>abortScaleDownDelaySeconds</code>)을 5초로 줄이면 호출하는 쪽에서 나누는 방법의 중단은 5.4초로 짧아집니다.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">복사</span><span class="ok">복사됨</span></button></div><pre><code># 하나만 중단한 직후 istiod의 로그(클러스터 2). 변경 691건을 모아 10초 만에 보냈다
 Push debounce stable[817] 691 for config ServiceEntry/shop-ns/shop-canary... and 2 more configs: 848.958µs since last change, 10.024153571s since last push
 
@@ -802,7 +834,7 @@ Switched selector for service 'shop-canary' from '7d4b889cdc' to '6cf74996cf'</c
 <p>Lattice의 시간 요금은 service마다 부과되므로 구성에 따라 비용이 달라집니다. 서울 리전의 <a href="https://aws.amazon.com/vpc/lattice/pricing/" target="_blank" rel="noopener">시간당 0.0325 USD</a>로 계산하면 서비스 10개를 공개할 때 서비스마다 TLSRoute를 두는 구성은 월 237 USD, 게이트웨이 하나로 받는 구성은 월 24 USD입니다. 처리한 데이터의 요금은 두 구성이 같고 게이트웨이 Pod의 비용은 포함하지 않았습니다.</p>
 <p>Lattice로 연결한 서비스는 메시의 자동 장애 전환에 포함되지 않습니다. 클러스터 1의 설정이 요청을 클러스터 2의 Lattice service로만 보내기 때문입니다. 같은 서비스를 두 클러스터에 두고 가까운 쪽을 먼저 사용하려면 메시를 묶는 구성이 맞습니다.</p>
 <p>적용한 뒤에는 두 가지를 확인합니다. 새 버전의 응답 비율은 오래 실행한 호출 Pod에서 측정해야 합니다. 새로 만든 Pod로만 측정하면 연결을 재사용하는 호출자의 문제가 드러나지 않습니다. 연결 교체 설정은 10분이 넘는 부하로 확인합니다.</p>
-<p>서로 다른 AWS 계정의 클러스터, CIDR가 겹치는 VPC, 사이드카를 쓰지 않는 ambient 방식에서는 이 구성을 테스트하지 않았습니다. CIDR가 겹치는 VPC는 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/what-is-vpc-lattice.html" target="_blank" rel="noopener">문서에서 지원한다고 설명</a>하지만 운영에 적용하기 전에 직접 확인해야 합니다.</p>
+<p>서로 다른 AWS 계정의 클러스터, CIDR가 겹치는 VPC, 사이드카를 사용하지 않는 ambient 방식에서는 이 구성을 테스트하지 않았습니다. CIDR가 겹치는 VPC는 <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/what-is-vpc-lattice.html" target="_blank" rel="noopener">문서에서 지원한다고 설명</a>하지만 운영에 적용하기 전에 직접 확인해야 합니다.</p>
 <details class="more"><summary><span>계산: 구성별 월 요금</span></summary><div class="more-body prose">
 <div class="scroll"><table>
 <thead><tr><th>서비스 10개를 공개하는 구성</th><th>Lattice service</th><th>월 시간 요금</th></tr></thead>
@@ -822,7 +854,7 @@ Switched selector for service 'shop-canary' from '7d4b889cdc' to '6cf74996cf'</c
 <p>If the path between the clusters goes through Amazon VPC Lattice instead, much of this preparation goes away and the mTLS between the sidecars stays. The service names that apps call and the access policies of the servers stay the same too. Canary deployments do not carry over as they are: Lattice cannot read encrypted requests, so it cannot choose a version for each request.</p>
 <figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig01-mtls-through-lattice-en.png" alt="When the app in cluster 1 calls shop by name, its sidecar opens an mTLS connection with the mesh certificate and sends it to VPC Lattice. VPC Lattice finds the service by SNI and passes the encrypted bytes on unchanged, and the sidecar in cluster 2 checks the certificate and the identity before it hands the request to the app. Both sidecars share one TLS session, and there is no NLB and no gateway between the clusters" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 1.</b> mTLS between sidecars through VPC Lattice</figcaption></figure>
 <p>In Figure 1, VPC Lattice works as a <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/tls-listeners.html" target="_blank" rel="noopener">TLS passthrough listener</a>. This listener does not decrypt TLS. It reads only the SNI and passes the connection on. The SNI is the server name that a client sends unencrypted when it opens a TLS connection. The two sidecars present and check the certificates.</p>
-<p>In <a href="https://whchoi98.github.io/docs/techblog/networking/eks-cross-cluster-istio-east-west-vpc-lattice-architecture-security/" target="_blank" rel="noopener">an earlier comparison</a> I tested this listener with an app that handles certificates by itself and listed the mTLS of Istio sidecars as not tested. This post covers the configuration of that path, how to call services by FQDN, how far mTLS holds, and where to apply canary weights.</p>
+<p>In <a href="https://whchoi98.github.io/docs/techblog/networking/eks-cross-cluster-istio-east-west-vpc-lattice-architecture-security/" target="_blank" rel="noopener">an earlier comparison</a> I tested this listener with an app that handles certificates by itself and listed the mTLS of Istio sidecars as not tested. What remains to be checked is how far the mTLS of the sidecars holds on this path and where canary weights must be applied.</p>
 <details class="more"><summary><span>Test environment</span></summary><div class="more-body prose">
 <p>The two clusters are in different VPCs in the Seoul Region and run Amazon EKS 1.37, Istio 1.32.2 with sidecars, and AWS Gateway API Controller 2.4.0. Both VPCs are associated with the same VPC Lattice service network, and the istiod of both clusters uses certificates issued by the same root CA. The canaries ran with Argo Rollouts 1.11.0 and its Gateway API plugin 0.18.0.</p>
 <p>Earlier tests had joined the two clusters into one mesh, so the secrets for reading the EKS API of the other cluster and the east-west gateways are still there. The path in this post does not use them. I did not rebuild everything from scratch in clusters without those secrets.</p>
@@ -844,6 +876,7 @@ Switched selector for service 'shop-canary' from '7d4b889cdc' to '6cf74996cf'</c
 <p>The app code does not change. Create an empty Service named <code>shop</code> in cluster 1 and send requests for this name to the Lattice address with a VirtualService. The app keeps calling <code>http://shop:8080</code>.</p>
 <p>Health checks need their own setting. For a TCP target group, <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/tls-listeners.html" target="_blank" rel="noopener">health checks are off by default</a>, and a health check without a certificate cannot enter an app port that accepts only mTLS. Because the sidecar <a href="https://istio.io/latest/docs/ops/configuration/mesh/app-health-check/" target="_blank" rel="noopener">takes the health checks of the kubelet on port 15020</a>, I let Lattice use this port too. All targets of a server that requires mTLS (STRICT) were then healthy.</p>
 <details class="more"><summary><span>Configuration: TLSRoute, health check and access policy in the server cluster</span></summary><div class="more-body prose">
+<p>In cluster 2, this configuration publishes <code>shop</code> on Lattice, sends the health check to port 15020 and allows only calls from <code>caller</code>.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Cluster 2: publish the service on VPC Lattice
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -920,7 +953,7 @@ spec:
       subjectAltNames: ["spiffe://cluster.local/ns/shop-ns/sa/shop"]   # the identity of the server
     connectionPool:
       tcp: { maxConnectionDuration: 540s }                     # replace connections before the 10 minute limit of Lattice
-      http: { idleTimeout: 50s }                               # shorter than the default idle limit of 60 seconds
+      http: { idleTimeout: 50s }                               # shorter than the documented default idle timeout of 60 seconds, adjustable from 60 to 600 seconds per service
 ---
 apiVersion: networking.istio.io/v1
 kind: VirtualService
@@ -931,7 +964,7 @@ spec:
 </div></details>
 <details class="more"><summary><span>Commands: security group</span></summary><div class="more-body prose">
 <p>Connections from Lattice come from a link-local address. Allow the managed prefix list of Lattice instead of the CIDR of the other VPC.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Allow only the managed prefix list of VPC Lattice to reach the health check ports
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Allow only the managed prefix list of VPC Lattice to reach the app port (8080) and the health check ports
 PL=$(aws ec2 describe-managed-prefix-lists \
   --filters Name=prefix-list-name,Values=com.amazonaws.ap-northeast-2.vpc-lattice \
   --query 'PrefixLists[0].PrefixListId' --output text)
@@ -942,10 +975,13 @@ done</code></pre></div>
 </div></details>
 <details class="more"><summary><span>Original errors: names that could not be registered</span></summary><div class="more-body prose">
 <p>A TLSRoute with a wildcard shows a normal status, and only the address annotation is missing. The reason is in the events.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># The SNI of Istio in hostnames of a TLSRoute
-The TLSRoute "shop" is invalid: spec.hostnames: Hostnames must be valid based on RFC-1123
+<div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># In the first two errors, the namespace and the name of the TLSRoute are replaced with the example names of this post
+# The SNI of Istio in hostnames of a TLSRoute (server dry run of kubectl)
+The TLSRoute "shop" is invalid: 
+* spec.hostnames[0]: Invalid value: "outbound_.8080_._.shop.shop-ns.svc.cluster.local": spec.hostnames[0] in body should match '^(\*\.)?[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+* spec.hostnames: Invalid value: Hostnames must be valid based on RFC-1123
 
-# Created directly through the API
+# Created directly through the API. Only the code and the message of the response, on one line
 aws vpc-lattice create-service --name test --custom-domain-name 'outbound_.8080_._.shop.shop-ns.svc.cluster.local'
 ValidationException: Domain name must be a valid FQDN: outbound_.8080_._.shop.shop-ns.svc.cluster.local.
 
@@ -973,6 +1009,7 @@ Warning  FailedDeployModel  tlsroute/wild  ... ValidationException: Domain name 
 <p>Register the record in the PHZ first and apply the ServiceEntry after that. When I did it the other way round, the name could not be found for about 4 minutes 30 seconds after the record existed. The sidecar had looked up the missing name as soon as it received the configuration, and the DNS resolver kept that answer. With the documented defaults, <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/SOA-NSrecords.html" target="_blank" rel="noopener">the answer that a name does not exist is kept for up to 15 minutes</a>.</p>
 <p>The records cannot drive a canary. The addresses of all Lattice services in the test resolved to the same IP, and with the same SNI the same server answered no matter which service address I connected to. Because the SNI decides the service, weighted records in Route 53 do not split the requests.</p>
 <details class="more"><summary><span>Commands: PHZ and record</span></summary><div class="more-body prose">
+<p>These commands create a PHZ, associate it with both VPCs and register the alias record of <code>shop</code>.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Set VPC1 and VPC2 to the VPC IDs of the two clusters first
 # Create the PHZ and associate both VPCs
 ZONE=$(aws route53 create-hosted-zone --name mesh.anycompany.internal --caller-reference mesh-$(date +%s) \
@@ -988,6 +1025,7 @@ aws vpc-lattice get-service --service-identifier $SVC --query dnsEntry --output 
 aws route53 change-resource-record-sets --hosted-zone-id $ZONE --change-batch file://record.json</code></pre></div>
 </div></details>
 <details class="more"><summary><span>Configuration: routing in a cluster that calls by FQDN</span></summary><div class="more-body prose">
+<p>In cluster 1, this ServiceEntry and this DestinationRule send requests for the FQDN to Lattice.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Cluster 1: send the FQDN to VPC Lattice without a Service or a VirtualService
 apiVersion: networking.istio.io/v1
 kind: ServiceEntry
@@ -1051,7 +1089,7 @@ spec:
 <p class="cap">Share of responses from the new version (%)</p>
 </div></details>
 <details class="more"><summary><span>Not tested: automatic records and VPCs of other accounts</span></summary><div class="more-body prose">
-<p>The AWS Gateway API Controller can create <a href="https://www.gateway-api-controller.eks.aws.dev/latest/guides/custom-domain-name/" target="_blank" rel="noopener">the DNSEndpoint resource that ExternalDNS reads</a>. With ExternalDNS installed, the <code>hostnames</code> of a TLSRoute are registered in the PHZ automatically. The feature that lets Lattice create a PHZ by itself <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/service-network-associations.html" target="_blank" rel="noopener">applies only to domain names of resource configurations</a>, so it does not work for services.</p>
+<p>The AWS Gateway API Controller can create <a href="https://www.gateway-api-controller.eks.aws.dev/latest/guides/custom-domain-name/" target="_blank" rel="noopener">the DNSEndpoint resource that ExternalDNS reads</a>. With the DNSEndpoint CRD installed and ExternalDNS running with this CRD as its source, the <code>hostnames</code> of a <a href="https://www.gateway-api-controller.eks.aws.dev/latest/api-types/tls-route/" target="_blank" rel="noopener">TLSRoute</a> are registered in the PHZ automatically too. The feature that lets Lattice create a PHZ by itself <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/service-network-associations.html" target="_blank" rel="noopener">applies only to domain names of resource configurations</a>, so it does not work for services.</p>
 <p>A PHZ can also be associated with <a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/hosted-zone-private-associate-vpcs-different-accounts.html" target="_blank" rel="noopener">VPCs of other AWS accounts</a>. In a VPC without the association, the name does not resolve. In the test, a Pod in a third VPC that is not associated with the PHZ could not find the name.</p>
 </div></details>
 </div></section>
@@ -1070,6 +1108,7 @@ spec:
 <p>The <a href="https://istio.io/latest/docs/reference/config/security/authorization-policy/" target="_blank" rel="noopener">AuthorizationPolicy</a> of the server allowed or rejected ServiceAccounts of the other cluster in the same format as for callers in its own cluster. This is where a policy that limits callers belongs. According to the documentation, the auth policy of Lattice <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/tls-listeners.html" target="_blank" rel="noopener">handles only anonymous callers</a> with TLS passthrough, so it cannot tell IAM roles or ServiceAccounts apart.</p>
 <p>All connections that arrived at the server came from the link-local address of Lattice. None had passed the east-west gateway of the existing mesh. With reused connections, both paths had similar response times, so performance is not a major criterion for choosing this path.</p>
 <details class="more"><summary><span>Commands: destination and certificate check</span></summary><div class="more-body prose">
+<p>These commands show the address to which the sidecar in cluster 1 sends requests and compare the certificate of the caller with the one that the server received.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># The address made by VPC Lattice
 kubectl --context c2 -n shop-ns get tlsroute shop \
   -o jsonpath='{.metadata.annotations.application-networking\.k8s\.aws/lattice-assigned-domain-name}'
@@ -1085,9 +1124,10 @@ istioctl --context c1 -n shop-ns pc secret deploy/caller -o json |
   base64 -d | openssl x509 -outform der | sha256sum
 # 9636e128a754ad75...
 
-# Hash and identity that the server received (X-Forwarded-Client-Cert)
+# Hash and identity that the server received. The test app returns the X-Forwarded-Client-Cert header that it received as xfcc in its JSON response
 kubectl --context c1 -n shop-ns exec deploy/caller -- wget -qO- http://shop:8080/
-# By=spiffe://cluster.local/ns/shop-ns/sa/shop;Hash=9636e128a754ad75...;URI=spiffe://cluster.local/ns/shop-ns/sa/caller</code></pre></div>
+# The value of xfcc in the response (only the start of the hash)
+# By=spiffe://cluster.local/ns/shop-ns/sa/shop;Hash=9636e128a754ad75...;Subject="";URI=spiffe://cluster.local/ns/shop-ns/sa/caller</code></pre></div>
 </div></details>
 <details class="more"><summary><span>Full results: response times of both paths</span></summary><div class="more-body prose">
 <p>The same Pod in cluster 1 called the same server in cluster 2 over both paths in turn, 50 requests per second. The values include the time spent in the test client and in both sidecars. With a new connection per request, the time to open a TLS connection is added every time.</p>
@@ -1106,23 +1146,23 @@ kubectl --context c1 -n shop-ns exec deploy/caller -- wget -qO- http://shop:8080
 <section class="sec" id="en-s5"><header class="sec-head"><h2>4. Connections that end after 10 minutes and how to replace them</h2><p class="lede">Replacing connections every 9 minutes removes the 503s that the 10-minute limit of Lattice causes.</p></header><div class="prose">
 <p>A sidecar keeps reusing a connection once it is open. Lattice, however, <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/tls-listeners.html" target="_blank" rel="noopener">ends a TLS passthrough connection after 10 minutes</a>, even while it is in use. Requests that wait for a response at that moment fail. To see the effect, I called a server that takes 0.4 seconds to respond, 50 times per second for 25 minutes.</p>
 <div class="scroll"><table>
-<thead><tr><th>Setting in the calling cluster</th><th>Requests</th><th>503</th></tr></thead>
+<thead><tr><th>Setting in the calling cluster</th><th>Requests</th><th>Errors</th></tr></thead>
 <tbody>
 <tr><td>Istio defaults</td><td>75,000</td><td><span class="pill bad">39</span></td></tr>
 <tr><td>Istio defaults with retries turned off</td><td>75,000</td><td><span class="pill bad">40</span></td></tr>
 <tr><td>Connections replaced every 9 minutes, retries turned off</td><td>75,000</td><td><span class="pill good">0</span></td></tr>
 </tbody></table></div>
-<p class="cap"><b>Table 4.</b> Errors while the connection limit passed twice</p>
+<p class="cap"><b>Table 4.</b> Errors while the connection limit passed twice. In each of the first two rows, one error is a connection that ended while the response was arriving, and the rest are 503s</p>
 <p>The errors gathered around 10 and 20 minutes, and retries did not reduce them. The <a href="https://github.com/istio/istio/blob/release-1.32/pilot/pkg/networking/core/route/retry/retry.go" target="_blank" rel="noopener">default retry conditions</a> of Istio do not include connections that end after a request was sent. Sending a request again that the server may already have processed can create the same order twice, so I recommend replacing connections early over widening the retry conditions.</p>
-<p>Set <code>maxConnectionDuration: 540s</code> in every <a href="https://istio.io/latest/docs/reference/config/networking/destination-rule/" target="_blank" rel="noopener">DestinationRule</a> that points to Lattice. For services with few requests, also set <code>idleTimeout: 50s</code>, because Lattice also ends connections without data for 60 seconds. Streaming responses that last longer than 10 minutes are not solved by this setting and need another path.</p>
+<p>Set <code>maxConnectionDuration: 540s</code> in every <a href="https://istio.io/latest/docs/reference/config/networking/destination-rule/" target="_blank" rel="noopener">DestinationRule</a> that points to Lattice. For services with few requests, also set <code>idleTimeout: 50s</code>. This is shorter than the time after which Lattice ends a connection without data (<a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/services.html" target="_blank" rel="noopener">60 seconds by default in the documentation</a>, 120 seconds as measured in <a href="https://whchoi98.github.io/docs/techblog/networking/eks-cross-cluster-istio-east-west-vpc-lattice-architecture-security/" target="_blank" rel="noopener">the earlier comparison</a>). Streaming responses that last longer than 10 minutes are not solved by this setting and need another path.</p>
 </div></section>
 
 <section class="sec" id="en-s6"><header class="sec-head"><h2>5. Canary weights of Lattice, set per connection</h2><p class="lede">Lattice weights apply only to new connections, so callers that reuse connections stayed on the old version even at the 100% step.</p></header><div class="prose">
 <p>Lattice lets you <a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/listener-rules.html" target="_blank" rel="noopener">set a weight for each target group</a>, and a TLSRoute can hold weights too. From the configuration alone, this looks like a canary that splits HTTP requests. The difference is when the weight is applied.</p>
-<figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig03-lattice-tlsroute-weight-en.png" alt="A canary split by the weights of a TLSRoute. Argo Rollouts in cluster 2 changes the weights in the TLSRoute to 90 and 10, and the AWS Gateway API Controller sets them in VPC Lattice. VPC Lattice picks the service by SNI, applies the weights per connection and forwards without decrypting, and the sidecar of the server Pod decrypts the mTLS. All connections opened before the change go to the current version, and only new connections are split 90% and 10%" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 3.</b> A canary split by the weights of a TLSRoute. In the test, a script moved the weights chosen by Argo Rollouts to the TLSRoute because of a limit in the plugin version</figcaption></figure>
-<p>In Figure 3, the weights are applied in Lattice, outside the clusters. The AWS Gateway API Controller reads the TLSRoute and sets the weights in Lattice, and one mTLS session runs all the way to the sidecar of the server Pod.</p>
+<figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig03-lattice-tlsroute-weight-en.png" alt="A canary split by the weights of a TLSRoute. Argo Rollouts in cluster 2 changes the weights in the TLSRoute to 90 and 10, and the AWS Gateway API Controller sets them in VPC Lattice. VPC Lattice picks the service by SNI, applies the weights per connection and forwards without decrypting, and the sidecar of the server Pod decrypts the mTLS. All connections opened before the change go to the old version, and only new connections are split 90% and 10%" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 3.</b> A canary split by the weights of a TLSRoute. In the test, a script moved the weights chosen by Argo Rollouts to the TLSRoute because of a limit in the plugin version</figcaption></figure>
+<p>In Figure 3, the weights are applied in Lattice, outside the clusters. The AWS Gateway API Controller sets the weights of the TLSRoute in Lattice, and one mTLS session runs all the way to the sidecar of the server Pod.</p>
 <p>In an encrypted connection, Lattice can see only the SNI at the start. So it chooses the version once at that moment and sends every request on that connection to the same version. The more a sidecar reuses connections, the further the weight is from the real requests. Figure 4 compares the requests before and after a weight change.</p>
-<figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig04-weight-per-connection-en.png" alt="Three setups before and after the weight changes to 10%. With Lattice weights and a reused connection, all requests keep going to the current version after the change. With a new connection per request, the weight applies from the next connection. With the weights of an L7 gateway, the change applies from the next request even when the connection is reused" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 4.</b> The result depends on when the weight is applied. The number of requests is reduced for the drawing</figcaption></figure>
+<figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig04-weight-per-connection-en.png" alt="Three setups before and after the weight changes to 10%. With Lattice weights and a reused connection, all requests keep going to the old version after the change. With a new connection per request, the weight applies from the next connection. With the weights of an L7 gateway, the change applies from the next request even when the connection is reused" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 4.</b> The result depends on when the weight is applied. The number of requests is reduced for the drawing</figcaption></figure>
 <div class="scroll"><table>
 <thead><tr><th>Configured weight</th><th>Reused connections (Istio default)</th><th>Reused connections with HTTP/2</th><th>New connection per request</th></tr></thead>
 <tbody>
@@ -1131,12 +1171,14 @@ kubectl --context c1 -n shop-ns exec deploy/caller -- wget -qO- http://shop:8080
 <tr><td>50%</td><td><span class="pill bad">0.0%</span></td><td><span class="pill bad">0.0%</span></td><td>48.1%</td></tr>
 <tr><td>100%</td><td><span class="pill bad">0.0%</span></td><td><span class="pill bad">0.0%</span></td><td>99.9%</td></tr>
 </tbody></table></div>
-<p class="cap"><b>Table 5.</b> Share of responses from the new version with weights in a TLSRoute. Calls from cluster 1 that kept the connections opened before the rollout</p>
+<p class="cap"><b>Table 5.</b> Share of responses from the new version with weights in a TLSRoute. Calls from cluster 1 in run 2 that kept the connections opened before the rollout. The full results are in the collapsed box</p>
 <p>Calls on reused connections got every response from the old version even at the 100% step, and a second run gave the same result. In this state, checking metrics at each step does not find problems, because the new version has received no requests. When the rollout finished and the connections to the old version ended, 503s occurred as well.</p>
-<p>Staying at a step for longer did not solve this. When I held the 50% step for 12 minutes, there were almost no responses from the new version for the first 10 minutes. They began only after Lattice ended the old connections. Even then, the share ranged from 11% to 100% depending on the calling cluster and the type of connection. At the request rate of the test, only three or four connections are in use at a time by calculation, so the share changes a lot with the version that a single connection gets.</p>
+<p>Staying at a step for longer did not solve this. When I held the 50% step for 12 minutes, there were almost no responses from the new version for the first 10 minutes. They increased only after Lattice ended the old connections. Even then, the share ranged from 11% to 100% depending on the calling cluster and the type of connection. At the request rate of the test, only three or four connections are in use at a time by calculation, so the share changes a lot with the version of a single connection.</p>
 <p>HTTP/2 sends many requests at the same time over one connection, so its results are more extreme. For calling Pods created during the 50% step, the share of the new version ranged from 0% to 100% depending on the run.</p>
 <p>With a new connection per request, the weights are right, but responses take longer, and a changed weight took about 30 seconds to apply. <a href="https://aws.amazon.com/vpc/lattice/pricing/" target="_blank" rel="noopener">A TLS listener is charged by the number of connections</a>, so more connections can also cost more. I recommend not using TLSRoute weights for canaries unless all clients of the service keep connections short.</p>
 <details class="more"><summary><span>Configuration: TLSRoute weights and the Argo Rollouts plugin</span></summary><div class="more-body prose">
+<p>This TLSRoute in cluster 2 splits connections between the Services of the two versions. Create a Service and a TargetGroupPolicy for each of <code>shop-stable</code> and <code>shop-canary</code> in the same format as in the configuration of the server cluster above.</p>
+<p>In the calling cluster, replace the Lattice address and the SNI with the values of this TLSRoute. In this section, the calls that reuse connections were measured with the Istio defaults, without <code>connectionPool</code>. The HTTP/2 calls had <code>h2UpgradePolicy: UPGRADE</code>, and the calls with a new connection for each request had <code>maxRequestsPerConnection: 1</code>.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Cluster 2: a TLSRoute that splits connections
 apiVersion: gateway.networking.k8s.io/v1
 kind: TLSRoute
@@ -1157,7 +1199,7 @@ v1 served=true
 v1alpha2 served=false
 v1alpha3 served=false</code></pre></div>
 <p>In the test I left the shared CRD unchanged. The plugin changed the weights of an HTTPRoute that is attached to nothing, and a script moved the values to the TLSRoute.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># The plugin writes weights to an HTTPRoute without parentRefs (shop-weight) and this script moves them to the TLSRoute
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># The plugin writes weights to an HTTPRoute without parentRefs (shop-weight) and this script moves them to the TLSRoute. The loop that restarts the watch when it ends is omitted
 kubectl -n shop-ns get httproute shop-weight -o json --watch |
   jq -c --unbuffered '[.spec.rules[0].backendRefs | to_entries[] |
     {op: "replace", path: "/spec/rules/0/backendRefs/\(.key)/weight", value: .value.weight}]' |
@@ -1200,7 +1242,7 @@ kubectl -n shop-ns get httproute shop-weight -o json --watch |
 
 <section class="sec" id="en-s7"><header class="sec-head"><h2>6. An L7 gateway that applies the weights to every request</h2><p class="lede">With an Istio gateway behind Lattice, the configured weights also apply to callers that reuse connections.</p></header><div class="prose">
 <p>To choose a version for each request, the weights must be applied where the request can be read. Put an <a href="https://istio.io/latest/docs/reference/config/networking/gateway/" target="_blank" rel="noopener">Istio gateway that accepts mTLS with mesh certificates</a> in the server cluster and make it the target of Lattice. This is the setup that <a href="https://whchoi98.github.io/docs/techblog/networking/eks-multicluster-istio-argo-rollouts-canary/" target="_blank" rel="noopener">the earlier canary post</a> recommended, with Lattice in place of the NLB.</p>
-<figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig05-lattice-l7-gateway-en.png" alt="Request path with an Istio L7 gateway behind VPC Lattice. The sidecar in cluster 1 sends requests for shop and cart through one Lattice service, and the gateway in cluster 2 accepts mTLS, decrypts, checks who the caller is and picks the service by HTTP Host. It splits requests between the current and the new version by the weights 90 and 10 that Argo Rollouts wrote into the VirtualService of cluster 2" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 5.</b> Request path with an L7 gateway behind VPC Lattice</figcaption></figure>
+<figure class="fig"><div class="canvas wide"><img src="eks-multicluster-istio-vpc-lattice-canary-assets/fig05-lattice-l7-gateway-en.png" alt="Request path with an Istio L7 gateway behind VPC Lattice. The sidecar in cluster 1 sends requests for shop and cart through one Lattice service, and the gateway in cluster 2 accepts mTLS, decrypts, checks who the caller is and picks the service by HTTP Host. It splits requests between the old and the new version by the weights 90 and 10 that Argo Rollouts wrote into the VirtualService of cluster 2" width="1280" height="720" loading="lazy"></div><figcaption><b>Figure 5.</b> Request path with an L7 gateway behind VPC Lattice</figcaption></figure>
 <p>Lattice still does not decrypt TLS. The gateway inside the server cluster decrypts, and a new mTLS connection runs between the gateway and the server Pod. The gateway checks the identity of the original caller, and the server receives it in a header.</p>
 <p>The gateway tells services apart by HTTP Host, so one SNI and one Lattice service are enough. In the test, <code>shop</code> and <code>cart</code> used the same Lattice service. Adding services does not increase the hourly charge of Lattice.</p>
 <div class="scroll"><table>
@@ -1210,14 +1252,15 @@ kubectl -n shop-ns get httproute shop-weight -o json --watch |
 <tr><td><b>L7 gateway in the server cluster</b></td><td>9.8%</td><td>29.7%</td><td>51.4%</td><td>100.0%</td><td><span class="pill good">0.7 s</span></td></tr>
 <tr><td>VirtualService on the calling side</td><td>9.9%</td><td>29.9%</td><td>51.3%</td><td>100.0%</td><td>10.6 s</td></tr>
 </tbody></table></div>
-<p class="cap"><b>Table 6.</b> Share of responses from the new version for calls from cluster 1. The last column shows a version that answers every request with an error, aborted at the 50% step, one method at a time</p>
+<p class="cap"><b>Table 6.</b> Share of responses from the new version for calls from cluster 1. The last column shows a version that answers every request with an error, aborted at the 50% step, one method at a time. The shares are from run 2, the abort times from run 3, and the full results are in the collapsed boxes</p>
 <p>With the L7 gateway, the weights matched the configured values while the connections to Lattice were reused. A changed weight applied within 0.3 seconds, and there were no errors during the rollout. Direct calls inside cluster 2 use the same VirtualService, so they follow the same weights.</p>
 <h3>Services that even the gateway must not decrypt</h3>
-<p>If one TLS session must reach the server Pod, apply the weights on the calling side. Create one Lattice service for the current version and one for the new version, and let the VirtualService in cluster 1 choose between them for each request. Argo Rollouts in cluster 2 still decides the weights, so you need a Pod that copies only the weights to cluster 1.</p>
-<p>The weights were accurate with this method too, but the end of the rollout needed an adjustment. When a rollout finishes, Argo Rollouts sets the weights back to 100% for the current version and points the Service of the current version to the new Pods. Cluster 1 still held connections to the old Pods, so for about 30 seconds all calls went back to the old version. Delaying only the last copy by 60 seconds removed this period.</p>
+<p>If one TLS session must reach the server Pod, apply the weights on the calling side. Create one Lattice service for the old version and one for the new version, and let the VirtualService in cluster 1 choose between them for each request. Argo Rollouts in cluster 2 still decides the weights, so you need a Pod that copies only the weights to cluster 1.</p>
+<p>The weights were accurate with this method too, but the end of the rollout needed an adjustment. When a rollout finishes, Argo Rollouts sets the weights back to 100% for stable and points the stable Service, which selected the old version until then, to the new Pods. Cluster 1 still held connections to the old Pods, so for about 30 seconds all calls went back to the old version. Delaying only the last copy by 60 seconds removed this period.</p>
 <p>Aborting a faulty version takes longer as well. When you abort a Rollout that separates versions by Service, Argo Rollouts 1.11.0 <a href="https://github.com/argoproj/argo-rollouts/issues/5259" target="_blank" rel="noopener">keeps switching the canary Service between the two versions</a> until the Pods of the new version are removed. In the test, it switched 1,233 times in 30 seconds. While changes keep coming, istiod <a href="https://istio.io/latest/docs/reference/commands/pilot-discovery/" target="_blank" rel="noopener">collects them for up to 10 seconds</a> before it sends them, so the restored weights were applied that much later.</p>
-<p>This delay also affects other services in the same cluster. When I aborted the rollouts of all three methods at the same time, the L7 gateway, which needs 0.7 seconds alone, took up to 10.1 seconds. With 5 seconds before the Pods of the new version are removed (<code>abortScaleDownDelaySeconds</code>), an abort with weights on the calling side takes 5.4 seconds. The L7 gateway setup separates versions with subsets of a DestinationRule instead of Services, so it does not produce these changes.</p>
+<p>This delay also affects other services in the same cluster. When I aborted the rollout of the L7 gateway 12 seconds after the rollout with weights on the calling side, its time grew from 0.7 seconds to 10.1 seconds. The L7 gateway setup separates versions with subsets of a DestinationRule instead of Services, so it does not produce these changes.</p>
 <details class="more"><summary><span>Configuration: gateway and routing in cluster 2</span></summary><div class="more-body prose">
+<p>This is the configuration for cluster 2: the gateway, the routing and access policies of <code>shop</code>, and the health check and TLSRoute for Lattice. <code>my-service-network</code> is the one from the configuration of the server cluster above.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Cluster 2: an L7 gateway that accepts mTLS with mesh certificates. The Pods come from the Istio gateway chart, with a ClusterIP Service
 apiVersion: networking.istio.io/v1
 kind: Gateway
@@ -1240,8 +1283,18 @@ spec:
       route:
         - { destination: { host: shop.shop-ns.svc.cluster.local, subset: stable }, weight: 100 }
         - { destination: { host: shop.shop-ns.svc.cluster.local, subset: canary }, weight: 0 }
+# Also create a VirtualService for cart, with gateways set to [mesh-gateway] and the Service of cart as its only destination
 ---
-# The gateway checks the original caller and the app allows the gateway
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata: { name: shop, namespace: shop-ns }
+spec:
+  host: shop.shop-ns.svc.cluster.local
+  subsets:                                # Argo Rollouts adds the label that tells the versions apart to both subsets
+    - { name: stable, labels: { app: shop } }
+    - { name: canary, labels: { app: shop } }
+---
+# The gateway checks the original caller, and the app allows the gateway and the callers in cluster 2
 apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata: { name: mesh-gateway, namespace: shop-ns }
@@ -1249,6 +1302,14 @@ spec:
   selector: { matchLabels: { istio: mesh-gateway } }
   action: ALLOW
   rules: [{ from: [{ source: { principals: [cluster.local/ns/shop-ns/sa/caller] } }] }]
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: { name: shop, namespace: shop-ns }
+spec:
+  selector: { matchLabels: { app: shop } }
+  action: ALLOW
+  rules: [{ from: [{ source: { principals: [cluster.local/ns/shop-ns/sa/mesh-gateway, cluster.local/ns/shop-ns/sa/caller] } }] }]
 ---
 apiVersion: application-networking.k8s.aws/v1alpha1
 kind: TargetGroupPolicy
@@ -1276,6 +1337,7 @@ spec:
   rules: [{ backendRefs: [{ name: mesh-gateway, kind: Service, port: 8080 }] }]</code></pre></div>
 </div></details>
 <details class="more"><summary><span>Configuration: routing in cluster 1</span></summary><div class="more-body prose">
+<p>In cluster 1, this configuration sends requests for <code>shop</code> and <code>cart</code> to the Lattice service of the gateway.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Cluster 1: two services share one Lattice address and one SNI
 apiVersion: networking.istio.io/v1
 kind: ServiceEntry
@@ -1305,6 +1367,7 @@ spec:
 # Also create empty Services named shop and cart in cluster 1</code></pre></div>
 </div></details>
 <details class="more"><summary><span>Configuration: routing that splits on the calling side, and copying the weights</span></summary><div class="more-body prose">
+<p>This VirtualService in cluster 1 splits requests between the Lattice addresses of the two versions. In the same format as the configurations above, create a Service, a TargetGroupPolicy and a TLSRoute per version in cluster 2, and a ServiceEntry and a DestinationRule per version in cluster 1. The VirtualService of <code>shop</code> whose weights Argo Rollouts changes is a separate one in cluster 2.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">yaml</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Cluster 1: split requests between the Lattice addresses of the two versions
 apiVersion: networking.istio.io/v1
 kind: VirtualService
@@ -1317,7 +1380,7 @@ spec:
         - { destination: { host: shop-stable.shop-ns.lattice.internal, port: { number: 8080 } }, weight: 90 }
         - { destination: { host: shop-canary.shop-ns.lattice.internal, port: { number: 8080 } }, weight: 10 }</code></pre></div>
 <p>The copying Pod moves only the weights and keeps the destinations of cluster 1. The weight of the new version becomes 0 both when a rollout finishes and when it is aborted, so the Pod uses the status of the Rollout to tell the two apart.</p>
-<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># The copier Pod in cluster 2 reads the weights of the shop VirtualService and applies them to cluster 1
+<div class="snippet"><div class="snippet-bar"><span class="lang">bash</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># The copier Pod in cluster 2 reads the weights of the shop VirtualService and applies them to cluster 1. The loop that restarts the watch when it ends is omitted
 last=0
 while read -r p; do
   w=$(jq '.[1].value' &lt;&lt;&lt;"$p")
@@ -1348,9 +1411,9 @@ done &lt; &lt;(kubectl -n shop-ns get virtualservice shop -o json --watch |
 <p>In run 2, the p50 from cluster 1 was 61.6 ms with the L7 gateway and 61.4 ms with weights on the calling side. The difference from calls that reused connections through the TLSRoute without a gateway is less than 1 ms. The values include the 50 ms that the server takes to respond.</p>
 </div></details>
 <details class="more"><summary><span>Full results and logs: errors after aborting a faulty version</span></summary><div class="more-body prose">
-<p>I raised a version that answers every request with 500 to 50% and then aborted it. The calling Pods were created during the 50% step, so their connections were split between the two versions at the start. Runs 1 and 2 aborted all three methods at the same time, and run 3 aborted them one at a time.</p>
+<p>I raised a version that answers every request with 500 to 50% and then aborted it. The calling Pods were created during the 50% step, so they opened their connections after the 50% weight was in place. In runs 1 and 2, I aborted the rollouts of the three methods one after another within about 40 seconds. In run 3, I aborted them one at a time.</p>
 <div class="scroll"><table>
-<thead><tr><th>Method and calls</th><th>Run 1, at the same time</th><th>Run 2, at the same time</th><th>Run 3, one at a time</th></tr></thead>
+<thead><tr><th>Method and calls</th><th>Run 1, in quick succession</th><th>Run 2, in quick succession</th><th>Run 3, one at a time</th></tr></thead>
 <tbody>
 <tr><td>TLSRoute, reused connections</td><td>30.6 / 30.3</td><td>30.4 / 30.3</td><td>30.4 / 30.2</td></tr>
 <tr><td>TLSRoute, HTTP/2</td><td>30.2 / 30.2</td><td>30.2 / 30.3</td><td>1.5 / 30.2</td></tr>
@@ -1360,7 +1423,8 @@ done &lt; &lt;(kubectl -n shop-ns get virtualservice shop -o json --watch |
 <tr><td>Calling side, <code>abortScaleDownDelaySeconds: 5</code></td><td>Not run</td><td>Not run</td><td>5.4 / 5.3</td></tr>
 </tbody></table></div>
 <p class="cap">Seconds from the abort to the last error. The first value is for calls from cluster 1, the second for cluster 2. I ran the L7 gateway twice in run 3 with the same values</p>
-<p>The 30 seconds of the TLSRoute are the time until the Pods of the new version were removed and the connections to them ended. With HTTP/2, 502s (<code>protocol error</code>) often followed the 500s, and I did not find the cause. I assume that the short time of the calling side in run 2 comes from the moment at which istiod sent the collected changes.</p>
+<p>The 30 seconds of the TLSRoute are the time until the Pods of the new version were removed and the connections to them ended. In five of the six HTTP/2 calls, 502s (<code>protocol error</code>) followed, and two of these had no 500s before the abort. I did not find the cause of the 502s. I assume that the short time of the calling side in run 2 comes from the moment at which istiod sent the collected changes.</p>
+<p>With 5 seconds before the Pods of the new version are removed (<code>abortScaleDownDelaySeconds</code>), an abort with weights on the calling side takes 5.4 seconds.</p>
 <div class="snippet"><div class="snippet-bar"><span class="lang">text</span><button type="button" class="copy"><span class="i">Copy</span><span class="ok">Copied</span></button></div><pre><code># Log of istiod in cluster 2 right after a single abort: 691 changes collected and sent after 10 seconds
 Push debounce stable[817] 691 for config ServiceEntry/shop-ns/shop-canary... and 2 more configs: 848.958µs since last change, 10.024153571s since last push
 
@@ -1408,11 +1472,11 @@ Switched selector for service 'shop-canary' from '7d4b889cdc' to '6cf74996cf'</c
 <tr id="src-5"><td class="num"><b>5</b></td><td class="t"><a href="https://www.gateway-api-controller.eks.aws.dev/latest/api-types/target-group-policy/" target="_blank" rel="noopener">TargetGroupPolicy API Reference | AWS Gateway API Controller</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-31</td></tr>
 <tr id="src-6"><td class="num"><b>6</b></td><td class="t"><a href="https://docs.aws.amazon.com/vpc-lattice/latest/ug/service-custom-domain-name.html" target="_blank" rel="noopener">Configure a custom domain name for your VPC Lattice service</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-31</td></tr>
 <tr id="src-7"><td class="num"><b>7</b></td><td class="t"><a href="https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/hosted-zones-private.html" target="_blank" rel="noopener">Working with private hosted zones | Amazon Route 53</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-31</td></tr>
-<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://istio.io/latest/docs/reference/config/networking/destination-rule/" target="_blank" rel="noopener">Destination Rule reference | Istio</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-31</td></tr>
+<tr id="src-8"><td class="num"><b>8</b></td><td class="t"><a href="https://istio.io/latest/docs/reference/config/networking/destination-rule/" target="_blank" rel="noopener">Destination Rule | Istio</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-31</td></tr>
 <tr id="src-9"><td class="num"><b>9</b></td><td class="t"><a href="https://istio.io/latest/docs/ops/configuration/mesh/app-health-check/" target="_blank" rel="noopener">Health Checking of Istio Services | Istio</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-31</td></tr>
 <tr id="src-10"><td class="num"><b>10</b></td><td class="t"><a href="https://argo-rollouts.readthedocs.io/en/stable/features/traffic-management/istio/" target="_blank" rel="noopener">Istio traffic management | Argo Rollouts</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-31</td></tr>
-<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://rollouts-plugin-trafficrouter-gatewayapi.readthedocs.io/en/latest/" target="_blank" rel="noopener">Gateway API plugin for Argo Rollouts</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-31</td></tr>
-<tr id="src-12"><td class="num"><b>12</b></td><td class="t"><a href="https://github.com/argoproj/argo-rollouts/issues/5259" target="_blank" rel="noopener">Canary Service selector flips after an abort, issue 5259 | Argo Rollouts</a></td><td class="nowrap"><span class="l-ko">이슈</span><span class="l-en">Issue</span></td><td class="nowrap num">2026-12-31</td></tr>
+<tr id="src-11"><td class="num"><b>11</b></td><td class="t"><a href="https://rollouts-plugin-trafficrouter-gatewayapi.readthedocs.io/en/latest/" target="_blank" rel="noopener">Argo Rollouts Gateway API plugin</a></td><td class="nowrap"><span class="l-ko">공식 문서</span><span class="l-en">Documentation</span></td><td class="nowrap num">2026-12-31</td></tr>
+<tr id="src-12"><td class="num"><b>12</b></td><td class="t"><a href="https://github.com/argoproj/argo-rollouts/issues/5259" target="_blank" rel="noopener">Canary Service selector flips between canary and stable for the whole abortScaleDownDelaySeconds..., issue 5259 | Argo Rollouts</a></td><td class="nowrap"><span class="l-ko">이슈</span><span class="l-en">Issue</span></td><td class="nowrap num">2026-12-31</td></tr>
 </tbody></table></div>
 </div></section>
 <footer class="foot">
