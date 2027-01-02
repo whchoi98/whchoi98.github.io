@@ -21,7 +21,7 @@ docs/workshop/              - 워크샵 문서 50여 개 (layout: doc, 사이드
 ## 게시 규약 (report 패턴)
 
 1. **작성**: `my-plugins:techblogs` 스킬로 작업 폴더(`meta.json`, `ko.body.html`, `en.body.html`, `images/`)를 만들고 `build_post.py`로 `<slug>-report.html`, `<slug>.md`, `<slug>-assets/`를 빌드한다. 리포트 HTML을 직접 고치지 않는다
-2. **front matter**: `<slug>.md` 생성 - `layout: report`, `report_src`, `title`/`title_en`, `date`, `category`(_config.yml blog_categories의 name과 일치), `tags`, `icon`, `minutes`, `excerpt`/`excerpt_en`
+2. **front matter**: `<slug>.md` 생성 - `layout: report`, `report_src`, `title`/`title_en`, `date`, `category`(_config.yml blog_categories의 name과 일치), `tags`, `icon`, `minutes`, `excerpt`/`excerpt_en`. 2027-01-02부터 만드는 글에는 `rail: true`(따라오는 목차)도 있다. 스킬이 쓰는 값이고 직접 더하지 않는다 (이전 리포트에는 목차 자리가 없다)
 3. **그림**: 작업 폴더의 `images/`에 두면 빌드가 `<slug>-assets/`로 옮긴다. 리포트는 상대 경로로 가리킨다
 4. **검사**: 스킬의 `check_post.py <slug>-report.html --blog .` - ERROR 0이어야 게시 가능. 배치는 `place_post.py`가 한다
 5. **canonical**: 리포트 HTML의 `<link rel="canonical">`은 게시물 pretty URL(`/docs/techblog/<카테고리>/<slug>/`)을 가리킨다. 다른 곳에 먼저 게시한 글을 옮겨 실으면 원문 URL을 가리키고 머리와 끝에 원문 링크를 둔다

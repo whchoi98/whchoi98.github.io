@@ -44,7 +44,7 @@ ccw-hands-on-lab/ - Claude Code Workshop 핸즈온 랩 (자립형 HTML 아카이
 
 ### 게시물 (report 패턴)
 - 새 게시물 = `docs/techblog/<카테고리>/<slug>.md` (front matter만) + `<slug>-report.html` (한영 리포트) + `<slug>-assets/` (그림). 세 가지 모두 `my-plugins:techblogs` 스킬이 작업 폴더에서 빌드해 배치한다. 리포트 HTML을 직접 고치지 않는다
-- md front matter: `layout: report`, `report_src: /docs/techblog/.../<slug>-report.html`, `title`/`title_en`, `date`, `category`, `tags`, `icon`, `minutes`, `excerpt`/`excerpt_en`
+- md front matter: `layout: report`, `report_src: /docs/techblog/.../<slug>-report.html`, `title`/`title_en`, `date`, `category`, `tags`, `icon`, `minutes`, `excerpt`/`excerpt_en`, 새 글은 `rail: true`(따라오는 목차, 스킬이 쓴다)
 - report 레이아웃은 리포트 HTML을 iframe으로 격리 렌더링한다 (사이트 CSS와 문서 CSS 충돌 방지). 리포트의 `.page`, `.theme-bar`, `data-theme`, `data-lang`, 저장 키 `techblogs-theme`와 `techblogs-lang`에 의존한다
 - 리포트 HTML은 한국어와 영어를 한 파일에 담는다. `<link rel="canonical">`은 게시물 URL을 가리키고, 다른 곳에 먼저 게시한 글을 옮겨 실은 경우에는 원문 URL을 가리킨다
 - 리포트의 디자인(나눔스퀘어, D2Coding, 최대 1440px 한 컬럼)은 스킬의 템플릿이 정한다. 글꼴 파일은 `assets/fonts/`에서 받는다

@@ -18,7 +18,11 @@ layout: default
 
 <main class="report-main">
   <a href="#after-report" class="skip-link"><span class="l-ko">임베드 문서 건너뛰고 하단으로 이동</span><span class="l-en">Skip embedded document</span></a>
-  <iframe id="report-frame" src="{{ page.report_src }}" title="{{ page.title }}" loading="eager"></iframe>
+  {% if page.rail %}<div class="report-stage">
+  <div class="report-bar" id="report-bar" hidden><button type="button" aria-expanded="false"><span class="bar-now"></span><span class="bar-open"><span class="l-ko">목차</span><span class="l-en">Contents</span></span></button><div class="rail-prog"><i></i></div></div>
+  {% endif %}<iframe id="report-frame" src="{{ page.report_src }}{% if page.rail %}?embed=rail{% endif %}" title="{{ page.title }}" loading="eager"></iframe>
+  {% if page.rail %}<div class="report-rail" id="report-rail" hidden></div>
+  </div>{% endif %}
   <noscript>
     <p class="report-fallback"><a href="{{ page.report_src }}"><span class="l-ko">전체 문서를 새 창에서 열기</span><span class="l-en">Open the full document</span></a></p>
   </noscript>
@@ -60,6 +64,13 @@ layout: default
 (function () {
   var frame = document.getElementById("report-frame");
   if (!frame) return;
+  var rail = document.getElementById("report-rail"), bar = document.getElementById("report-bar"), railPaint = function () {};
+  /* 좁은 화면의 목차 줄에 제목이 가려지지 않게 그 높이만큼 더 띄운다 */
+  function gap() { return 16 + (bar && !bar.hidden ? bar.querySelector("button").offsetHeight + 2 : 0); }
+  function goTo(el) {
+    var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.scrollTo({ top: el.getBoundingClientRect().top + frame.getBoundingClientRect().top + window.scrollY - gap(), behavior: reduce ? "auto" : "smooth" });
+  }
 
   /* 문서의 자체 테마/언어 초기화가 처음부터 블로그와 일치하도록 심어둔다. */
   try {
@@ -95,6 +106,7 @@ layout: default
     if (!d || !d.body) return;
     /* documentElement.scrollHeight는 뷰포트에 클램프되어 줄어들지 않으므로 body 실측을 쓴다. */
     frame.style.height = (Math.ceil(d.body.getBoundingClientRect().height) + 6) + "px";
+    railPaint();
   }
 
   /* 글 주소의 #sN은 N번 챕터를 가리킨다 (블로그 챗의 출처 링크가 쓴다). 화면 언어의 챕터를 찾고
@@ -115,7 +127,7 @@ layout: default
     if (!el) return;
     /* 문서 내 앵커와 같은 계산식. 숨겨진 언어의 챕터는 위치가 0이라 리포트의 맨 위로 간다. */
     var inside = el === frame ? 0 : el.getBoundingClientRect().top;
-    var top = inside + frame.getBoundingClientRect().top + window.scrollY - 16;
+    var top = inside + frame.getBoundingClientRect().top + window.scrollY - gap();
     window.scrollTo({ top: Math.max(0, top), behavior: smooth ? "smooth" : "auto" });
   }
 
@@ -160,9 +172,48 @@ layout: default
       var el = d.getElementById(href.slice(1));
       if (!el) return;
       e.preventDefault();
-      var top = el.getBoundingClientRect().top + frame.getBoundingClientRect().top + window.scrollY - 16;
-      window.scrollTo({ top: top, behavior: "smooth" });
+      goTo(el);
     });
+
+    /* 따라오는 목차. 리포트 안에는 자리만 있고 목록은 이 화면이 표시한다 */
+    var win = frame.contentWindow, src = d.querySelector(".rail .rail-box");
+    if (rail && src && win.readingState) {
+      var names = function (en) { return src.querySelectorAll(".rail-links." + (en ? "l-en" : "l-ko") + " a"); };
+      rail.innerHTML = ""; rail.appendChild(src.cloneNode(true));
+      var list = bar.querySelector(".rail-box"); if (list) list.remove();
+      bar.appendChild(src.cloneNode(true));
+      var place = function () {
+        var a = d.querySelector(".rail").getBoundingClientRect(), c = d.querySelector(".cols").getBoundingClientRect(), wide = a.width > 0;
+        rail.hidden = !wide; bar.hidden = wide;
+        rail.style.cssText = "left:" + a.left + "px;top:" + (frame.offsetTop + c.top) + "px;width:" + a.width + "px;height:" + c.height + "px";
+      };
+      var paint = function () {
+        var en = document.documentElement.classList.contains("lang-en");
+        var s = win.readingState(-frame.getBoundingClientRect().top + (bar.hidden ? 0 : bar.offsetHeight), window.innerHeight);
+        win.paintRail(rail.firstChild, s, en); win.paintRail(bar.querySelector(".rail-box"), s, en);
+        bar.querySelector(":scope > .rail-prog i").style.width = (s.progress * 100).toFixed(1) + "%";
+        bar.querySelector(".bar-now").textContent = s.on < 0 ? d.querySelector(en ? "h1 .l-en" : "h1 .l-ko").textContent : names(en)[s.on].textContent;
+      };
+      var raf = 0;
+      railPaint = function () { cancelAnimationFrame(raf); raf = requestAnimationFrame(function () { place(); paint(); }); };
+      window.addEventListener("scroll", railPaint, { passive: true });
+      window.addEventListener("resize", railPaint);
+      bar.querySelector("button").addEventListener("click", function () {
+        this.setAttribute("aria-expanded", String(bar.classList.toggle("open")));
+      });
+      [rail, bar].forEach(function (box) {
+        box.addEventListener("click", function (e) {
+          var t = e.target.closest ? e.target.closest("a") : null;
+          if (!t) return;
+          var el = d.getElementById(t.getAttribute("href").slice(1));
+          if (!el) return;
+          e.preventDefault();
+          bar.classList.remove("open"); bar.querySelector("button").setAttribute("aria-expanded", "false");
+          goTo(el);
+        });
+      });
+      railPaint();
+    }
 
     syncTheme();
     syncLang();

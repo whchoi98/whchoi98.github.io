@@ -23,6 +23,7 @@ Jekyll Liquid 레이아웃. 모든 페이지의 HTML 골격과 사이트 크롬(
 - 레이아웃 텍스트는 `.l-ko`/`.l-en` 스팬 쌍으로 이중 언어를 제공한다 (html.lang-en 클래스로 전환)
 - report.html의 iframe 격리를 깨지 말 것 - 리포트 HTML을 인라인 삽입하면 사이트 CSS와 충돌한다
 - report.html은 글 주소 끝의 `#sN`(N은 챕터 번호, `#s0`은 리포트의 맨 위)을 읽어 iframe 안의 `ko-sN`이나 `en-sN` 위치로 바깥 창을 스크롤한다 (`chapterTarget`, `scrollToChapter`). 블로그 챗의 출처 링크와 색인(`scripts/build_chat_index.py`)의 조각 id가 이 형식을 사용하므로 리포트의 `section` id 규칙을 바꾸면 함께 고친다
+- report.html은 front matter에 `rail: true`가 있는 글에서 따라오는 목차를 그린다. 리포트는 본문 높이 그대로인 iframe이라 안에서는 스크롤을 알 수 없으므로 리포트에는 자리만 두고(`?embed=rail`) 목차는 바깥의 `#report-rail`(넓은 화면의 오른쪽 칸)과 `#report-bar`(좁은 화면의 위쪽 한 줄)에 그린다. 리포트의 `.cols`, `.rail`, `.rail-box`, `.rail-links`와 `window.readingState`, `window.paintRail`을 사용하므로 `my-plugins:techblogs`의 템플릿에서 이 이름을 바꾸면 함께 고친다. `rail`이 없는 글은 이전과 같다
 - default.html은 `_config.yml`의 `chat`을 `<script type="application/json" id="chat-config">`로 main.js 앞에 출력한다. 챗 창에 전달하는 값은 이 JSON뿐이고 레이아웃에 챗의 마크업을 두지 않는다 (버튼과 창은 `assets/js/main.js`의 `chat:begin` 블록이 만든다)
 - 챗 버튼이 있는 페이지는 `body.chat-ready`가 붙고 푸터(`.footer-row`)가 버튼 자리를 비운다. 푸터의 구조를 바꾸면 페이지 끝에서 버튼이 푸터의 링크를 가리지 않는지 확인한다
 - 스타일은 `assets/css/main.css`에만 추가. 레이아웃 내 인라인 `<style>` 금지 (default.html의 첫 페인트 스크립트는 예외적 허용)
